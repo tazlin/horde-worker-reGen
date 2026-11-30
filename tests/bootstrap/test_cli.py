@@ -779,6 +779,94 @@ def test_sync_amd_windows_profile_uses_rocm_path(
     assert calls == [("rocm", "rocm-windows")]
 
 
+# --- installed torch build against the backend token (after a successful sync) ---------------------
+
+
+@pytest.fixture(autouse=True)
+def _unread_torch_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the torch version probe to "unread" so tests do not spawn `uv run python -c import torch`."""
+    monkeypatch.setattr(cli.runner, "query_torch_version", lambda uv, **kw: None)
+
+
+@pytest.mark.parametrize(
+    ("token", "torch_version", "expected"),
+    [
+        ("rocm-windows", "2.9.1+rocm7.2.1", cli._TorchBuildAgreement.MATCHES),
+        ("rocm-windows", "2.9.1+cpu", cli._TorchBuildAgreement.CONTRADICTS),
+        ("rocm-windows", "2.9.1", cli._TorchBuildAgreement.UNKNOWN),
+        ("rocm", "2.9.1+cu130", cli._TorchBuildAgreement.CONTRADICTS),
+        ("cu130", "2.12.0+cu130", cli._TorchBuildAgreement.MATCHES),
+        ("cu130", "2.12.0+cpu", cli._TorchBuildAgreement.CONTRADICTS),
+        ("cu130", "2.9.1+rocm7.2.1", cli._TorchBuildAgreement.CONTRADICTS),
+        ("cpu", "2.12.0+cpu", cli._TorchBuildAgreement.UNKNOWN),
+        ("cpu", "2.12.0+cu130", cli._TorchBuildAgreement.UNKNOWN),
+        ("rocm-windows", None, cli._TorchBuildAgreement.UNKNOWN),
+        ("cu130", None, cli._TorchBuildAgreement.UNKNOWN),
+    ],
+)
+def test_compare_torch_build(token: str, torch_version: str | None, expected: cli._TorchBuildAgreement) -> None:
+    """Only a CPU tag or the other GPU family's tag contradicts a GPU token. Any other unmatched case is unknown."""
+    assert cli._compare_torch_build(token, torch_version) == expected
+
+
+def _stub_rocm_sync(monkeypatch: pytest.MonkeyPatch, root: Path, torch_version: str | None) -> list[str]:
+    """Make the ROCm sync succeed with *torch_version* installed, and return a record of prune calls."""
+    from worker_bootstrap import rocm
+
+    (root / "uv.lock").write_text("lock-current", encoding="utf-8")
+    monkeypatch.setattr(rocm, "sync_rocm", lambda uv, **kw: 0)
+    monkeypatch.setattr(cli.runner, "query_torch_version", lambda uv, **kw: torch_version)
+    prunes: list[str] = []
+    monkeypatch.setattr(cli, "_maybe_prune", lambda uv, root, options: prunes.append("prune"))
+    return prunes
+
+
+def test_rocm_sync_fails_when_cpu_torch_remains(
+    env: tuple[Path, list], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ROCm sync whose venv ends with the CPU build fails, and does not prune or write the sync stamp."""
+    root, _ = env
+    prunes = _stub_rocm_sync(monkeypatch, root, "2.9.1+cpu")
+    assert cli.main(["sync", "--backend", "rocm-windows"]) != 0
+    err = capsys.readouterr().err
+    assert "rocm-windows" in err
+    assert "2.9.1+cpu" in err
+    assert "Run the installer again" in err
+    assert prunes == []
+    assert not paths.sync_stamp_file(root).exists()
+
+
+@pytest.mark.parametrize("torch_version", ["2.9.1+rocm7.2.1", "2.9.1", None])
+def test_rocm_sync_succeeds_on_match_or_unknown(
+    env: tuple[Path, list],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    torch_version: str | None,
+) -> None:
+    """With a ROCm build, or a version without a readable build tag, the sync completes and writes the stamp."""
+    root, _ = env
+    prunes = _stub_rocm_sync(monkeypatch, root, torch_version)
+    assert cli.main(["sync", "--backend", "rocm-windows"]) == 0
+    assert "ERROR" not in capsys.readouterr().err
+    assert prunes == ["prune"]
+    assert paths.sync_stamp_file(root).read_text(encoding="utf-8").strip() == cli._lock_fingerprint(root)
+
+
+def test_locked_sync_warns_without_failing_on_contradicting_torch(
+    env: tuple[Path, list], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When a locked token's venv holds another family's torch, the sync warns, succeeds and writes the stamp."""
+    root, calls = env
+    (root / "uv.lock").write_text("lock-current", encoding="utf-8")
+    monkeypatch.setattr(cli.runner, "query_torch_version", lambda uv, **kw: "2.12.0+cpu")
+    assert cli.main(["sync", "--backend", "cu130"]) == 0
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "2.12.0+cpu" in err
+    assert calls == [("sync", "cu130")]
+    assert paths.sync_stamp_file(root).read_text(encoding="utf-8").strip() == cli._lock_fingerprint(root)
+
+
 # --- utilities-venv provisioning wire-in (after a successful sync) ---------------------------------
 
 

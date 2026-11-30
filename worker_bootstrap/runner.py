@@ -330,3 +330,29 @@ def query_torch_arch_list(uv: str, *, root: Path | None = None) -> list[str] | N
         return None
     tokens = [token.strip() for token in result.stdout.strip().split(",") if token.strip()]
     return tokens or None
+
+
+def query_torch_version(uv: str, *, root: Path | None = None) -> str | None:
+    """Return the installed ``torch.__version__`` string, or None when it cannot be read.
+
+    The local version tag (``+rocm7.2.1``, ``+cu130``, ``+cpu``) shows which build the venv holds. The
+    probe is best-effort like :func:`query_torch_arch_list`. A missing torch install, a timeout or any snippet
+    error returns None.
+    """
+    root = root or paths.install_root()
+    snippet = "import torch; print(torch.__version__)"
+    try:
+        result = subprocess.run(
+            [uv, "run", "--no-sync", "python", "-c", snippet],
+            cwd=str(root),
+            env=build_child_env(root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None

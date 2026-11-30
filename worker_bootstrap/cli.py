@@ -9,6 +9,7 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum, auto
 from pathlib import Path
 
 from worker_bootstrap import backend as backend_mod
@@ -600,6 +601,88 @@ def _verify_installed_torch_arch(uv: str, root: Path, token: str) -> None:
     )
 
 
+class _TorchBuildAgreement(StrEnum):
+    """Represents how the installed torch build compares with the backend token used for the install."""
+
+    MATCHES = auto()
+    CONTRADICTS = auto()
+    UNKNOWN = auto()
+
+
+_ROCM_LOCAL_TAG_PREFIX = "rocm"
+_CUDA_LOCAL_TAG_PREFIX = "cu"
+_CPU_LOCAL_TAG = "cpu"
+
+
+def _expected_local_tag_prefix(token: str) -> str | None:
+    """Return the torch local version tag prefix for the build of *token*, or None when *token* is not compared."""
+    from worker_bootstrap import rocm
+
+    if rocm.is_rocm_token(token):
+        return _ROCM_LOCAL_TAG_PREFIX
+    is_cuda_token = token.startswith(_CUDA_LOCAL_TAG_PREFIX) and token[len(_CUDA_LOCAL_TAG_PREFIX) :].isdigit()
+    if is_cuda_token:
+        return _CUDA_LOCAL_TAG_PREFIX
+    return None
+
+
+def _compare_torch_build(token: str, torch_version: str | None) -> _TorchBuildAgreement:
+    """Return whether the local tag of *torch_version* matches or contradicts the build for *token*.
+
+    Only a CPU tag or a tag of the other GPU family contradicts. Any other tag, a version without one, an
+    unread version and a token outside the ROCm and CUDA families give ``UNKNOWN``, and callers do not act on it.
+    """
+    expected_prefix = _expected_local_tag_prefix(token)
+    if expected_prefix is None or torch_version is None:
+        return _TorchBuildAgreement.UNKNOWN
+    local_tag = torch_version.partition("+")[2]
+    if not local_tag:
+        return _TorchBuildAgreement.UNKNOWN
+    if local_tag.startswith(expected_prefix):
+        return _TorchBuildAgreement.MATCHES
+    other_family_prefix = (
+        _CUDA_LOCAL_TAG_PREFIX if expected_prefix == _ROCM_LOCAL_TAG_PREFIX else _ROCM_LOCAL_TAG_PREFIX
+    )
+    if local_tag == _CPU_LOCAL_TAG or local_tag.startswith(other_family_prefix):
+        return _TorchBuildAgreement.CONTRADICTS
+    return _TorchBuildAgreement.UNKNOWN
+
+
+def _rocm_torch_build_confirmed(uv: str, root: Path, token: str) -> bool:
+    """Return False, after printing an error, when the venv holds a torch build that is not a ROCm build.
+
+    The ROCm overlay comes from outside the lockfile, so a successful pip exit does not prove that the GPU
+    build replaced the CPU build installed by the base sync.
+    """
+    torch_version = runner.query_torch_version(uv, root=root)
+    if _compare_torch_build(token, torch_version) != _TorchBuildAgreement.CONTRADICTS:
+        return True
+    print(
+        f"ERROR: the {token} install finished, but the environment holds torch {torch_version}, which is not a "
+        f"ROCm build. The worker does not use the GPU with this build. Run the installer again to retry the "
+        f"ROCm torch install.",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _warn_on_contradicting_torch_build(uv: str, root: Path, token: str) -> None:
+    """Print a warning when the venv holds a torch build from a different family than the locked *token* selects.
+
+    Never fatal, for the same reason as :func:`_verify_installed_torch_arch`. The lockfile fixes the build for
+    these tokens and the install already succeeded on disk.
+    """
+    torch_version = runner.query_torch_version(uv, root=root)
+    if _compare_torch_build(token, torch_version) != _TorchBuildAgreement.CONTRADICTS:
+        return
+    print(
+        f"WARNING: the {token} install finished, but the environment holds torch {torch_version}, which is "
+        f"not a {token} build. The worker may not use the GPU. Run the installer again, and if this "
+        f"warning repeats, report it with this message at https://github.com/Haidra-Org/horde-worker-reGen/issues .",
+        file=sys.stderr,
+    )
+
+
 def _sync(uv: str, root: Path, *, cli_flag: str | None, options: _SyncOptions) -> int:
     """Disclose, gain consent, ensure git, seed config, then run the sync (with preview) or ROCm path.
 
@@ -654,10 +737,13 @@ def _sync(uv: str, root: Path, *, cli_flag: str | None, options: _SyncOptions) -
 
     if rocm.is_rocm_token(token):
         rc = rocm.sync_rocm(uv, root=root, hold=options.hold, token=token)
-        if rc == 0:
-            _maybe_prune(uv, root, options)
-            _write_sync_stamp(root)
-        return rc
+        if rc != 0:
+            return rc
+        if not _rocm_torch_build_confirmed(uv, root, token):
+            return 1
+        _maybe_prune(uv, root, options)
+        _write_sync_stamp(root)
+        return 0
     try:
         backend_mod.validate_locked_extra(token, paths.pyproject_path(root))
         feature_extras = backend_mod.desired_feature_extras(token, env_value=os.environ.get(_FEATURES_ENV))
@@ -682,6 +768,7 @@ def _sync(uv: str, root: Path, *, cli_flag: str | None, options: _SyncOptions) -
         # Verify the prediction against ground truth now that torch is on disk: an arch mismatch here
         # means the build map is stale, which the user cannot fix by reinstalling the same build.
         _verify_installed_torch_arch(uv, root, token)
+        _warn_on_contradicting_torch_build(uv, root, token)
         _write_sync_stamp(root)
         # Build the utilities venv while the uv cache is still warm, then prune once. `uv cache prune`
         # reclaims the reusable unpacked wheels the main sync just fetched (torch and its multi-GB CUDA

@@ -955,8 +955,8 @@ horde-log replay-fixture logs/external_logs/<box>/horde_support_<stamp> --sessio
 | `HORDE_WORKER_ENABLE_LONG_PATHS` | Opt in to Windows system-wide long-path support (changes an HKLM setting; needs administrator). |
 | `HORDE_WORKER_ROCM_TORCH` | Override the Linux ROCm torch version/spec installed by the ad-hoc ROCm path. |
 | `HORDE_WORKER_ROCM_INDEX` | Override the Linux ROCm wheel index used by the ad-hoc ROCm path. |
-| `HORDE_WORKER_ROCM_WINDOWS_VERSION` | Override the AMD ROCm Windows wheel version (default `7.2.1`). |
-| `HORDE_WORKER_ROCM_WINDOWS_BASE` | Override the AMD ROCm Windows wheel URL base. |
+| `HORDE_WORKER_ROCM_WINDOWS_VERSION` | Select the AMD ROCm Windows release to install from the installer's manifest (default `7.2.1`). For a version that does not have a manifest entry, the installer stops and lists the known versions. |
+| `HORDE_WORKER_ROCM_WINDOWS_BASE` | Point the selected AMD ROCm Windows release at a mirror by replacing its directory URL. The installer keeps the release's file names. |
 | `CUDA_VISIBLE_DEVICES` | Pin a worker to a specific GPU (see [Run multiple GPUs](../how-to/run-multiple-gpus.md)). |
 
 ### Behaviour

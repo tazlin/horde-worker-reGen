@@ -1,0 +1,20 @@
+name: ROCm Windows Manifest
+
+# The Windows ROCm installer takes a fixed list of files from AMD's server for each supported release.
+# AMD renames and moves those files between releases, and the unit tests fake the network, so this job is
+# the only check that the list still matches what the server holds. The job fails when a file is missing.
+# When the server cannot be reached, the job prints the error and still passes.
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+
+jobs:
+  rocm-manifest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      # worker_bootstrap imports the standard library only, so the runner's own Python is enough.
+      - name: Request every file in the manifest
+        run: python3 -c "import sys; from worker_bootstrap import rocm; sys.exit(rocm.check_windows_releases())"

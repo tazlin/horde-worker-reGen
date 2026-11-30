@@ -22,8 +22,17 @@ Everything else (config, models, the dashboard) works as on any Linux install. S
 ## Windows AMD ROCm
 
 The Windows installer detects supported AMD adapter names and installs the `rocm-windows` profile. That
-profile syncs the universal base environment, then overlays AMD's official ROCm Windows wheels for
-`amd_smi`, `hip_sdk`, `torch`, `torchvision`, and `torchaudio`.
+profile syncs the universal base environment, then overlays one AMD ROCm Windows release, which consists of
+AMD's ROCm SDK wheels and AMD's `torch`, `torchvision` and `torchaudio` builds. The installer lists the
+files of each supported release and installs ROCm 7.2.1 by default. If the environment still has the CPU
+build of `torch` after the overlay, the installer stops with an error. Run the installer again to retry the
+overlay.
+
+Before it installs anything, the installer checks that AMD's server still holds every file of the release.
+If it reports a missing file, the installer has not installed anything and your current environment is
+unchanged. Set `HORDE_WORKER_ROCM_WINDOWS_VERSION` to another release in the installer's manifest, or point
+`HORDE_WORKER_ROCM_WINDOWS_BASE` at a mirror that holds the same files, then run the installer again. The
+[CLI reference](../reference/cli.md) describes both variables.
 
 Current auto-detection is intentionally conservative and covers the device names in AMD's Radeon/Ryzen
 AI Windows compatibility tables, including:

@@ -135,6 +135,10 @@ than ComfyUI?"): DirectML and *locked* ROCm/XPU builds are blocked upstream in P
 pins), so those torch builds are installed ad-hoc rather than from the lockfile. AMD Windows uses the
 same rule: the installer detects supported Radeon/Ryzen AI devices as `rocm-windows` and overlays AMD's
 official ROCm Windows torch stack after syncing the universal base.
+Because the overlay comes from outside the lockfile, the installer reads `torch.__version__` in the venv after
+the overlay. If the local version tag shows the CPU build or a CUDA build, the sync fails and does not write
+the sync stamp. A locked CUDA sync runs the same comparison and only prints a warning, because the lockfile
+already fixes its build.
 The runtime itself no longer hard-codes NVIDIA, and the heavy optional features are no longer in the base
 install (see below), so a base worker installs and runs on the accelerators ComfyUI supports.
 
