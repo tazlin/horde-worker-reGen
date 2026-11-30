@@ -452,7 +452,10 @@ memory reports carry.
   admitted into that room and the card drains to it as running jobs finish.
 - **It has waited as long as a CPU check takes.** The booking is dropped and the check is sent with
   `evaluate_on_cpu`, which the child runs on the CPU in process. The bound is the measured cost of a CPU check
-  on this worker (`WorkerState.avg_safety_cpu_seconds`), seeded until one has run.
+  on this worker (`WorkerState.avg_safety_cpu_seconds`). A safety process that starts while that average is zero
+  times two CPU checks of a synthetic image before it reports ready, and the second, warm figure seeds the average.
+  If that timing fails, the bound is `SAFETY_CHECK_CPU_SECONDS_SEED` until a later start or a real check on the CPU
+  measures one.
 
 Nothing is booked while safety is off the card or mid-rebuild, and every booking is dropped when it leaves, so a
 claim never stands against the safety process's own start. A check that still finds the card full falls back to

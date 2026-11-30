@@ -19,8 +19,11 @@ from loguru import logger
 from horde_worker_regen.process_management.ipc.messages import (
     HordeControlFlag,
     HordeControlMessage,
+    HordeProcessHeartbeatMessage,
     HordeProcessState,
+    HordeProcessStateChangeMessage,
     HordeSafetyControlMessage,
+    HordeSafetyCpuCheckTimedMessage,
     HordeSafetyResultMessage,
 )
 from horde_worker_regen.process_management.simulation._dummy_images import make_dummy_png_bytes
@@ -469,3 +472,144 @@ def test_a_fallen_back_check_reports_that_it_ran_on_the_cpu(monkeypatch: pytest.
     child.evaluate()
 
     assert child.results()[0].evaluated_on_cpu is True
+
+
+_COLD_CHECK_SECONDS = 7.0
+_WARM_CHECK_SECONDS = 2.0
+
+
+class _CheckClock:
+    """Replaces the safety module's ``time``. Each check advances the clock by the next scripted duration."""
+
+    def __init__(self, checker: _ScriptedChecker, durations: list[float]) -> None:
+        self.now = 1000.0
+        self._durations = durations
+        check = checker.check_for_nsfw
+
+        def _timed_check(**kwargs: object) -> _Verdict:
+            self.now += self._durations.pop(0)
+            return check(**kwargs)
+
+        checker.check_for_nsfw = _timed_check  # type: ignore[method-assign]
+
+    def time(self) -> float:
+        return self.now
+
+
+def _start_with_clock(child: _Child, monkeypatch: pytest.MonkeyPatch, *, measure_cpu_check: bool) -> None:
+    """Announce the child's readiness with each check costing the scripted cold, then warm, figure."""
+    monkeypatch.setattr(
+        safety_process,
+        "time",
+        _CheckClock(child.checker, [_COLD_CHECK_SECONDS, _WARM_CHECK_SECONDS]),
+    )
+    child.process._announce_readiness(measure_cpu_check=measure_cpu_check)
+
+
+def _timings(child: _Child) -> list[HordeSafetyCpuCheckTimedMessage]:
+    return [m for m in child.queue.messages if isinstance(m, HordeSafetyCpuCheckTimedMessage)]
+
+
+def _cpu_child(monkeypatch: pytest.MonkeyPatch) -> _Child:
+    child = _Child(monkeypatch, safety_device="cpu")
+    child.interrogator.device = "cpu"
+    child.interrogator.clip_model.device = "cpu"
+    return child
+
+
+def test_a_cpu_child_times_two_checks_before_it_announces_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first run is the cold figure and the second the warm one, both sent before ``WAITING_FOR_JOB``."""
+    child = _cpu_child(monkeypatch)
+
+    _start_with_clock(child, monkeypatch, measure_cpu_check=True)
+
+    assert child.checks() == ["check:cpu:clip_on_cpu", "check:cpu:clip_on_cpu"]
+    timings = _timings(child)
+    assert len(timings) == 1
+    assert timings[0].cold_seconds == _COLD_CHECK_SECONDS
+    assert timings[0].warm_seconds == _WARM_CHECK_SECONDS
+    assert "device_cache_cleared" not in child.events, "a CPU child evaluates directly"
+
+    messages = child.queue.messages
+    timing_position = messages.index(timings[0])
+    ready_position = next(
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, HordeProcessStateChangeMessage)
+        and message.process_state == HordeProcessState.WAITING_FOR_JOB
+    )
+    assert timing_position < ready_position
+    assert any(isinstance(message, HordeProcessHeartbeatMessage) for message in messages[:timing_position]), (
+        "a slow host must not look like a hung start"
+    )
+    assert child.results() == [], "a timing is not a job result"
+
+
+def test_a_card_child_times_both_checks_in_one_cpu_entry_and_restores_its_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both runs share one entry, so the device is released once, and the child is back on the GPU afterwards."""
+    child = _Child(monkeypatch)
+    dtypes_at_rest = child.interrogator.clip_model.dtypes()
+
+    _start_with_clock(child, monkeypatch, measure_cpu_check=True)
+
+    assert child.checks() == ["check:cpu:clip_on_cpu", "check:cpu:clip_on_cpu"]
+    assert child.events.count("device_cache_cleared") == 1
+    timings = _timings(child)
+    assert [(timing.cold_seconds, timing.warm_seconds) for timing in timings] == [
+        (_COLD_CHECK_SECONDS, _WARM_CHECK_SECONDS),
+    ]
+    # The cold run builds the CPU side of the text caches, and the warm run reads it.
+    assert child.checker.cache_seen_per_check[0] == {}
+    assert child.checker.cache_seen_per_check[1] == {"embedding computed on cpu": "cpu"}
+
+    assert child.interrogator.device == "cuda"
+    assert child.interrogator.clip_model.dtypes() == dtypes_at_rest
+    assert child.text_features == {"embedding computed on cuda": "cuda"}
+    assert child.residency.resident is True
+    assert child.interrogator.clip_model.device == "cuda", "a resident CLIP is staged back before readiness"
+    assert child.interrogator.clip_offloaded is False
+    assert child.queue.state_changes()[-1] == HordeProcessState.WAITING_FOR_JOB
+
+
+def test_a_child_the_parent_did_not_ask_does_not_time_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without the request, the child does not evaluate anything and goes straight to ``WAITING_FOR_JOB``."""
+    child = _cpu_child(monkeypatch)
+
+    _start_with_clock(child, monkeypatch, measure_cpu_check=False)
+
+    assert child.checks() == []
+    assert _timings(child) == []
+    assert child.queue.state_changes() == [HordeProcessState.WAITING_FOR_JOB]
+
+
+def test_a_dry_run_child_does_not_time_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dry run does not evaluate anything, even when asked."""
+    child = _cpu_child(monkeypatch)
+    child.process._dry_run_skip_safety = True
+
+    _start_with_clock(child, monkeypatch, measure_cpu_check=True)
+
+    assert child.checks() == []
+    assert _timings(child) == []
+    assert child.queue.state_changes() == [HordeProcessState.WAITING_FOR_JOB]
+
+
+def test_a_failed_timing_still_announces_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The child logs the failure once, starts without a figure and restores the device state."""
+    child = _Child(monkeypatch)
+    child.checker.errors = [ValueError("the checker rejected the synthetic image")]
+    messages: list[str] = []
+    sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="WARNING")
+    try:
+        _start_with_clock(child, monkeypatch, measure_cpu_check=True)
+    finally:
+        logger.remove(sink_id)
+
+    assert child.process._end_process is False
+    assert _timings(child) == []
+    assert child.queue.state_changes() == [HordeProcessState.WAITING_FOR_JOB]
+    assert len([message for message in messages if "Timing a CPU safety check" in message]) == 1
+    assert child.interrogator.device == "cuda"
+    assert child.text_features == {"embedding computed on cuda": "cuda"}

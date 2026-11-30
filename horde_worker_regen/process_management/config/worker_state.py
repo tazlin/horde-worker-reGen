@@ -445,8 +445,6 @@ class WorkerState:
     """
 
     avg_safety_seconds: float = 0.0
-    avg_safety_cpu_seconds: float = 0.0
-    """The measured cost (seconds) of a safety check that ran on the CPU, 0.0 until one has."""
     """Exponential moving average of the measured wall-clock per safety check (0 until first sample).
 
     The safety stage is a single (often CPU-bound) process downstream of inference, and nothing bounded
@@ -455,6 +453,19 @@ class WorkerState:
     ``recent_job_ttl``) to apply post-inference backpressure: stop popping while the safety backlog
     can no longer clear within the deadline, so the pipeline self-limits to its slowest stage instead
     of spiralling into forced maintenance. See :meth:`record_safety_duration`."""
+    avg_safety_cpu_seconds: float = 0.0
+    """The measured cost (seconds) of a safety check that ran on the CPU, 0.0 until one has.
+
+    While it is 0.0, a starting safety process times a CPU check and the dispatcher seeds it with
+    :attr:`safety_cpu_check_warm_seconds`."""
+
+    safety_cpu_check_cold_seconds: float = 0.0
+    """The duration (seconds) of the first CPU check timed at a safety process start, 0.0 until one is timed.
+
+    It includes building the CPU side of the text-feature caches, so it is what the first CPU check of a
+    process costs."""
+    safety_cpu_check_warm_seconds: float = 0.0
+    """The duration (seconds) of the second CPU check timed at a safety process start, 0.0 until one is timed."""
 
     recent_job_ttl: float | None = None
     """The most recent horde-supplied job ttl (seconds before the horde aborts a job as stale), or None.

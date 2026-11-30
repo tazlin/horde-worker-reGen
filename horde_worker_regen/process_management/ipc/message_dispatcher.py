@@ -42,6 +42,7 @@ from horde_worker_regen.process_management.ipc.messages import (
     HordeProcessMessage,
     HordeProcessState,
     HordeProcessStateChangeMessage,
+    HordeSafetyCpuCheckTimedMessage,
     HordeSafetyResultMessage,
     HordeSampleResultMessage,
     HordeStripResultMessage,
@@ -802,6 +803,9 @@ class MessageDispatcher:
         elif isinstance(message, HordeSafetyResultMessage):
             self._record_completed_job(message.process_id)
             await self._handle_safety_result(message)
+        elif isinstance(message, HordeSafetyCpuCheckTimedMessage):
+            # A timing of a synthetic image, not a job, so it is not passed to ``_record_completed_job``.
+            self._handle_safety_cpu_check_timed(message)
         elif isinstance(message, HordeAlchemyResultMessage):
             self._record_completed_job(message.process_id)
             if self._on_alchemy_result is not None:
@@ -2367,6 +2371,17 @@ class MessageDispatcher:
         )
         logger.debug(
             f"Job data: {message.sdk_api_job_info.model_dump(exclude=_excludes_for_job_dump)}",  # type: ignore
+        )
+
+    def _handle_safety_cpu_check_timed(self, message: HordeSafetyCpuCheckTimedMessage) -> None:
+        """Seed the CPU check average with the warm figure from a starting safety process, and store both figures."""
+        self._state.safety_cpu_check_cold_seconds = message.cold_seconds
+        self._state.safety_cpu_check_warm_seconds = message.warm_seconds
+        self._state.record_safety_cpu_duration(message.warm_seconds)
+        logger.info(
+            f"A safety check on the CPU takes {message.warm_seconds:.2f} seconds on this host. The first CPU check "
+            f"of a safety process takes {message.cold_seconds:.2f} seconds, because the process also builds the "
+            "text-feature caches during it.",
         )
 
     async def _handle_safety_result(self, message: HordeSafetyResultMessage) -> None:

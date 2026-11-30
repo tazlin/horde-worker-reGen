@@ -30,6 +30,7 @@ from horde_worker_regen.process_management.ipc.messages import (
     HordeProcessMemoryMessage,
     HordeProcessState,
     HordeProcessStateChangeMessage,
+    HordeSafetyCpuCheckTimedMessage,
     ModelLoadState,
 )
 from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerEventKind
@@ -1842,3 +1843,88 @@ class TestJobSamplingPeakFold:
         assert observation is not None
         assert observation.observation_count == 1
         assert observation.watermark_mb == 10654.0
+
+
+def _safety_spawn_kwargs(*, avg_safety_cpu_seconds: float, dry_run_skip_safety: bool = False) -> dict[str, object]:
+    """Start a safety process with the CPU check average at ``avg_safety_cpu_seconds`` and return the spawn kwargs."""
+    from tests.process_management.lifecycle.test_process_lifecycle import _make_plm
+
+    fake_ctx = Mock()
+    fake_ctx.get_start_method.return_value = "spawn"
+    fake_ctx.Pipe.return_value = (Mock(), Mock())
+    fake_ctx.Process.return_value.pid = 4323
+
+    plm = _make_plm(ctx=fake_ctx)
+    plm._runtime_config.bridge_data.dry_run_skip_safety = dry_run_skip_safety
+    plm._state.avg_safety_cpu_seconds = avg_safety_cpu_seconds
+    plm.start_safety_processes()
+    return fake_ctx.Process.call_args.kwargs["kwargs"]
+
+
+class TestSafetyCpuCheckTimedAtStart:
+    """A safety process started while the CPU check average is unset times a check that seeds the average."""
+
+    async def test_the_timing_seeds_the_average_with_the_warm_figure_and_keeps_both(self) -> None:
+        """The warm figure is what a later CPU check costs, so it seeds the average that sets the patience."""
+        process_info = make_mock_process_info(
+            0,
+            model_name=None,
+            state=HordeProcessState.PROCESS_STARTING,
+            process_type=HordeProcessType.SAFETY,
+        )
+        state = WorkerState()
+        message_dispatcher = _make_dispatcher(state=state, process_map=ProcessMap({0: process_info}))
+        _enqueue(
+            message_dispatcher,
+            HordeSafetyCpuCheckTimedMessage(
+                process_id=0,
+                process_launch_identifier=0,
+                info="Timed a CPU safety check at start",
+                cold_seconds=41.0,
+                warm_seconds=12.5,
+            ),
+        )
+
+        await message_dispatcher.receive_and_handle_process_messages()
+
+        assert state.avg_safety_cpu_seconds == 12.5
+        assert state.safety_cpu_check_cold_seconds == 41.0
+        assert state.safety_cpu_check_warm_seconds == 12.5
+        assert state.avg_safety_seconds == 0.0, "a timing of a synthetic image is not a checked job"
+        assert process_info.num_jobs_completed == 0
+
+    async def test_the_timing_is_logged_once_with_both_figures(self) -> None:
+        """The parent logs one info line with both figures in seconds."""
+        message_dispatcher = _make_dispatcher()
+        messages: list[str] = []
+        sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="INFO")
+        try:
+            message_dispatcher._handle_safety_cpu_check_timed(
+                HordeSafetyCpuCheckTimedMessage(
+                    process_id=0,
+                    process_launch_identifier=0,
+                    info="Timed a CPU safety check at start",
+                    cold_seconds=41.0,
+                    warm_seconds=12.5,
+                ),
+            )
+        finally:
+            logger.remove(sink_id)
+
+        timing_lines = [message for message in messages if "safety check on the CPU" in message]
+        assert len(timing_lines) == 1
+        assert "12.50 seconds" in timing_lines[0]
+        assert "41.00 seconds" in timing_lines[0]
+
+    def test_the_parent_asks_for_a_timing_while_the_average_is_unset(self) -> None:
+        """The parent has not measured a CPU check yet, so it asks the start to time one."""
+        assert _safety_spawn_kwargs(avg_safety_cpu_seconds=0.0).get("measure_cpu_check") is True
+
+    def test_the_parent_does_not_ask_once_the_average_is_set(self) -> None:
+        """A replacement or a placement move after a measurement does not repeat it."""
+        assert "measure_cpu_check" not in _safety_spawn_kwargs(avg_safety_cpu_seconds=12.5)
+
+    def test_the_parent_does_not_ask_a_dry_run_start(self) -> None:
+        """A dry run does not evaluate anything, so it does not have a CPU check to time."""
+        kwargs = _safety_spawn_kwargs(avg_safety_cpu_seconds=0.0, dry_run_skip_safety=True)
+        assert "measure_cpu_check" not in kwargs

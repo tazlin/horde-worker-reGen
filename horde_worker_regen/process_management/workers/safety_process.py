@@ -13,8 +13,9 @@ import enum
 import gc
 import re
 import time
+import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import auto
 from io import BytesIO
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ from typing import override
 import PIL
 import PIL.Image
 from horde_sdk.ai_horde_api import GENERATION_STATE
+from horde_sdk.ai_horde_api.fields import GenerationID
 from horde_sdk.generation_parameters.alchemy.consts import (
     is_caption_form,
     is_interrogator_form,
@@ -49,11 +51,13 @@ from horde_worker_regen.process_management.ipc.messages import (
     HordeHeartbeatType,
     HordeProcessState,
     HordeSafetyControlMessage,
+    HordeSafetyCpuCheckTimedMessage,
     HordeSafetyEvaluation,
     HordeSafetyResultMessage,
     UnsupportedControlMessageError,
 )
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcess
+from horde_worker_regen.process_management.simulation._dummy_images import make_dummy_source_png_bytes
 from horde_worker_regen.utils.oom_signature import is_resource_class_exception
 
 if TYPE_CHECKING:
@@ -146,6 +150,21 @@ def _clear_safety_accelerator_cache() -> None:
 
 _DEVICE_FREE_FIGURE_RE = re.compile(r"of which (?P<free>[\d.]+ \w+) is free")
 """The device-free figure the CUDA allocator states in its out-of-memory text."""
+
+_CPU_CHECK_PROBE_SIDE_PIXELS = 1024
+"""The width and height of the synthetic image used to time a CPU check when a safety process starts."""
+
+
+def _cpu_check_probe_message() -> HordeSafetyControlMessage:
+    """Create the check that a starting safety process times on the CPU, on one deterministic image built in memory."""
+    return HordeSafetyControlMessage(
+        control_flag=HordeControlFlag.EVALUATE_SAFETY,
+        job_id=GenerationID(root=uuid.UUID(int=0)),
+        prompt="a landscape",
+        censor_nsfw=False,
+        sfw_worker=False,
+        images_bytes=[make_dummy_source_png_bytes(_CPU_CHECK_PROBE_SIDE_PIXELS, _CPU_CHECK_PROBE_SIDE_PIXELS)],
+    )
 
 
 class SafetyEvaluationStage(enum.StrEnum):
@@ -360,6 +379,7 @@ class HordeSafetyProcess(HordeProcess):
         cpu_only: bool = True,
         *,
         dry_run_skip_safety: bool = False,
+        measure_cpu_check: bool = False,
     ) -> None:
         """Initialise the safety process.
 
@@ -371,6 +391,7 @@ class HordeSafetyProcess(HordeProcess):
             process_launch_identifier (int): The unique identifier for this launch.
             cpu_only (bool, optional): Whether to only use the CPU. Defaults to True.
             dry_run_skip_safety (bool, optional): Skip real safety evaluation. Defaults to False.
+            measure_cpu_check (bool, optional): Time two CPU checks before announcing readiness. Defaults to False.
         """
         super().__init__(
             process_id=process_id,
@@ -437,6 +458,12 @@ class HordeSafetyProcess(HordeProcess):
         else:
             logger.info("Dry-run mode: skipping safety model initialisation")
 
+        self._announce_readiness(measure_cpu_check=measure_cpu_check)
+
+    def _announce_readiness(self, *, measure_cpu_check: bool) -> None:
+        """Send ``WAITING_FOR_JOB``, first timing two CPU checks when the parent asked and safety is not a dry run."""
+        cpu_check_timed = measure_cpu_check and not self._dry_run_skip_safety and self._report_cpu_check_time()
+
         info_message = "Horde safety process started."
 
         logger.info(info_message)
@@ -445,10 +472,65 @@ class HordeSafetyProcess(HordeProcess):
             info=info_message,
         )
 
-        if not dry_run_skip_safety:
+        if not self._dry_run_skip_safety and not cpu_check_timed:
             logger.info(
                 "The first job will always take several seconds longer when on CPU. Subsequent jobs will be faster.",
             )
+
+    def _report_cpu_check_time(self) -> bool:
+        """Time a CPU check and send the figures to the parent, returning whether that succeeded.
+
+        A failure is logged and does not fail the start, because the patience then falls back to
+        ``SAFETY_CHECK_CPU_SECONDS_SEED`` and the parent asks again at the next start.
+        """
+        try:
+            timed = self._time_cpu_check()
+        except Exception as e:  # noqa: BLE001 - the start continues without the figure after any failure
+            logger.warning(
+                f"Timing a CPU safety check at start failed ({type(e).__name__}: {e}). The process starts without "
+                "a measured CPU check time.",
+            )
+            return False
+        self.process_message_queue.put(timed)
+        return True
+
+    def _time_cpu_check(self) -> HordeSafetyCpuCheckTimedMessage:
+        """Return the timings of two CPU checks of one synthetic image, the first cold and the second warm.
+
+        Both runs share one ``_evaluating_on_cpu`` entry on a card, so the device state is restored once. A host
+        whose CPU check is slow can take minutes here, so the process sends heartbeats meanwhile.
+        """
+        probe = _cpu_check_probe_message()
+        cpu_route: AbstractContextManager[None] = (
+            nullcontext() if self._safety_device == "cpu" else self._evaluating_on_cpu()
+        )
+        with self.periodic_heartbeat(heartbeat_type=HordeHeartbeatType.PIPELINE_STATE_CHANGE):
+            with cpu_route:
+                cold_start = time.time()
+                self._evaluate_images(probe)
+                warm_start = time.time()
+                self._evaluate_images(probe)
+                warm_end = time.time()
+            self._restore_clip_residency()
+        return HordeSafetyCpuCheckTimedMessage(
+            process_id=self.process_id,
+            process_launch_identifier=self.process_launch_identifier,
+            info="Timed two CPU safety checks at start",
+            cold_seconds=warm_start - cold_start,
+            warm_seconds=warm_end - warm_start,
+        )
+
+    def _restore_clip_residency(self) -> None:
+        """Put a resident CLIP back on the device after a CPU run, leaving it in host RAM when the device is full.
+
+        ``_evaluating_on_cpu`` leaves CLIP in host RAM. This method stages it back, so the process announces
+        readiness with the same CLIP residency as a start without the timing.
+        """
+        if self._safety_device == "cpu" or self._clip_residency is None or not self._clip_residency.resident:
+            return
+        if self._stage_clip_for_evaluation() is not None:
+            self._park_clip_in_host_ram()
+        self.send_memory_report_message(include_vram=True)
 
     def _set_censor_image(self, reason: CensorReason, image_bytes: bytes) -> None:
         if reason == CensorReason.CSAM:

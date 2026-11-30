@@ -643,6 +643,19 @@ class HordeSafetyResultMessage(HordeProcessMessage):
     memory. ``time_elapsed`` is then what a CPU check costs on this machine."""
 
 
+class HordeSafetyCpuCheckTimedMessage(HordeProcessMessage):
+    """Represents the timing of a CPU check on a synthetic image, run by a starting safety process.
+
+    The child sends it before it announces ``WAITING_FOR_JOB``, so the parent has a CPU check time before the
+    first job is checked.
+    """
+
+    cold_seconds: float
+    """The duration (seconds) of the first run, which includes building the CPU side of the text-feature caches."""
+    warm_seconds: float
+    """The duration (seconds) of the second run, which is what each later CPU check costs."""
+
+
 class HordeControlFlag(enum.Enum):
     """Control flags are sent from the main process to the child processes."""
 

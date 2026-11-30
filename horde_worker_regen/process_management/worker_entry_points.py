@@ -526,6 +526,7 @@ def start_safety_process(
     directml: int | None = None,
     dry_run_skip_safety: bool = False,
     cpu_thread_cap: int | None = None,
+    measure_cpu_check: bool = False,
 ) -> None:
     """Start a safety process.
 
@@ -549,6 +550,8 @@ def start_safety_process(
             Defaults to False.
         cpu_thread_cap (int | None, optional): This child's share of the host's CPU threads, sizing its \
             OpenMP/MKL pools. None leaves them at their defaults. Defaults to None.
+        measure_cpu_check (bool, optional): If true, time two CPU checks on a synthetic image before announcing \
+            readiness and report the timings to the parent. Defaults to False.
     """
     _spawn_timing_mark(process_id, "safety", "entry")
     # The on-GPU safety model (cpu_only False) must be masked to its assigned card before torch loads, the
@@ -645,6 +648,7 @@ def start_safety_process(
                 process_launch_identifier=process_launch_identifier,
                 cpu_only=cpu_only,
                 dry_run_skip_safety=dry_run_skip_safety,
+                measure_cpu_check=measure_cpu_check,
             )
         except Exception as e:
             logger.critical(f"Failed to start the safety process: {type(e).__name__} {e}")

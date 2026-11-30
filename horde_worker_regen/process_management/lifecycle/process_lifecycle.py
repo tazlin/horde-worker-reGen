@@ -1966,6 +1966,20 @@ class ProcessLifecycleManager:
 
             pipe_connection, child_pipe_connection = self._ctx.Pipe(duplex=True)
 
+            safety_kwargs: dict[str, object] = {
+                "device_index": safety_card.device_index,
+                "accelerator_kind": safety_card.mask_kind,
+                "amd_gpu": self._amd_gpu,
+                "directml": self._directml,
+                "dry_run_skip_safety": bridge_data.dry_run_skip_safety,
+                "cpu_thread_cap": self._child_cpu_thread_cap,
+            }
+            # The parent asks for a timing only while the CPU check average is unset, so a replacement or a placement
+            # move after a measurement does not repeat it. The key is set only when the parent asks, because the fake
+            # safety entry point used in dry-run mode does not accept it.
+            if self._state.avg_safety_cpu_seconds <= 0 and bridge_data.dry_run_skip_safety is False:
+                safety_kwargs["measure_cpu_check"] = True
+
             process = self._new_process(
                 target=self._entry_points.safety_entry_point,
                 args=(
@@ -1976,14 +1990,7 @@ class ProcessLifecycleManager:
                     self.num_processes_launched,
                     cpu_only,
                 ),
-                kwargs={
-                    "device_index": safety_card.device_index,
-                    "accelerator_kind": safety_card.mask_kind,
-                    "amd_gpu": self._amd_gpu,
-                    "directml": self._directml,
-                    "dry_run_skip_safety": bridge_data.dry_run_skip_safety,
-                    "cpu_thread_cap": self._child_cpu_thread_cap,
-                },
+                kwargs=safety_kwargs,
             )
 
             process.start()
