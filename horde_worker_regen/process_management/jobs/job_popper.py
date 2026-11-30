@@ -59,6 +59,7 @@ from horde_worker_regen.process_management.jobs.pool_lanes import (
 from horde_worker_regen.process_management.jobs.source_image_downloader import SourceImageDownloader
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
+from horde_worker_regen.process_management.lifecycle.worker_recovery_coordinator import WorkerRecoveryCoordinator
 from horde_worker_regen.process_management.models.feature_readiness import (
     CONTROLNET_ANNOTATOR_FAILED_DETAIL,
     FeatureInputs,
@@ -660,6 +661,7 @@ class JobPopper:
         self._safety_off_gpu_provider = (
             safety_off_gpu_provider if safety_off_gpu_provider is not None else (lambda: False)
         )
+        self._slow_cpu_safety_disclosed = False
         self._deliberate_safety_rebuild_provider = (
             deliberate_safety_rebuild_provider if deliberate_safety_rebuild_provider is not None else (lambda: False)
         )
@@ -1682,6 +1684,33 @@ class JobPopper:
         capacity = int(budget_seconds * num_safety / avg_safety)
         return max(_MIN_POST_INFERENCE_BACKLOG * num_safety, capacity)
 
+    def _safety_cpu_check_outlasts_verdict_wait(self) -> bool:
+        """Return whether a job's safety check can run on the CPU and take longer than the baseline verdict wait.
+
+        The figure is the duration of the first CPU check timed at a safety process start, which is the slowest
+        CPU check that a job can wait on. Safety can run on the CPU when it is configured off the GPU or when a
+        whole-card residency may move it there. The first True result logs one CRITICAL line. After a config
+        reload keeps safety on the GPU, the next True result logs it again.
+        """
+        cold_seconds = self._state.safety_cpu_check_cold_seconds
+        verdict_wait_seconds = WorkerRecoveryCoordinator.ORPHAN_SAFETY_GRACE_SECONDS
+        if cold_seconds <= verdict_wait_seconds:
+            return False
+        bridge_data = self._runtime_config.bridge_data
+        residency_moves_safety = bridge_data.enable_vram_budget and bridge_data.whole_card_residency_safety_off_gpu
+        if bridge_data.safety_on_gpu and not residency_moves_safety:
+            self._slow_cpu_safety_disclosed = False
+            return False
+        if not self._slow_cpu_safety_disclosed:
+            self._slow_cpu_safety_disclosed = True
+            logger.critical(
+                f"The first safety check on the CPU took {cold_seconds:.0f} seconds on this host, longer than the "
+                f"{verdict_wait_seconds:.0f}-second baseline wait for a verdict. The worker will not pop jobs while "
+                "safety can run on the CPU. Set `safety_on_gpu: true` and "
+                "`whole_card_residency_safety_off_gpu: false` to keep safety on the GPU.",
+            )
+        return True
+
     def _safety_pool_admits_intake(self) -> bool:
         """Return whether the safety pool is serving, or is being rebuilt on purpose.
 
@@ -2164,6 +2193,13 @@ class JobPopper:
             # count each as a drop. Sticky for the session, since the repair is on the host.
             self._state.last_pop_no_jobs_available = False
             self._note_pop_gate(PopGate.ACCELERATOR_FAULT)
+            return
+
+        if self._safety_cpu_check_outlasts_verdict_wait():
+            # A job whose CPU check outlasts the baseline verdict wait can be requeued and then faulted, and the
+            # horde counts each fault as a drop. The hold lifts when a config reload keeps safety on the GPU.
+            self._state.last_pop_no_jobs_available = False
+            self._note_pop_gate(PopGate.SAFETY_CPU_TOO_SLOW)
             return
 
         if self._state.torch_build_cpu_only:

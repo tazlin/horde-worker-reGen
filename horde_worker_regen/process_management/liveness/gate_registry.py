@@ -484,6 +484,25 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         observable_at="WorkerState.accelerator_unusable and the last_pop_gate stamp",
     ),
     GateEntry(
+        key="safety_cpu_too_slow",
+        surface=GateSurface.POP_GATE,
+        kind=GateKind.HOLD,
+        subsystem="process_management.jobs.job_popper",
+        engaged_by=(
+            "the first CPU check timed at a safety process start takes longer than the orphan sweep's baseline "
+            "verdict wait, while safety is configured off the GPU or a whole-card residency may move it there"
+        ),
+        released_by="a config reload that keeps safety on the GPU, which takes effect on the popper's next cycle",
+        bound_seconds=None,
+        bound_source="",
+        backstop=(
+            "none by design, because a job whose CPU check outlasts the baseline verdict wait can be requeued and "
+            "then faulted. The worker logs the condition once when the hold engages, with the two config settings "
+            "that lift the hold"
+        ),
+        observable_at="WorkerState.safety_cpu_check_cold_seconds and the last_pop_gate stamp",
+    ),
+    GateEntry(
         key="consecutive_failure_pause",
         surface=GateSurface.POP_GATE,
         kind=GateKind.HOLD,

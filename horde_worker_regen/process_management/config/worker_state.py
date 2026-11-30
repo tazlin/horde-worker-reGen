@@ -34,6 +34,8 @@ class PopGate(enum.StrEnum):
     """The installed torch build cannot serve image work on this host (no kernels for the GPU, or CPU-only)."""
     ACCELERATOR_FAULT = "accelerator_fault"
     """An inference child found the accelerator refuses work, which is a host driver fault."""
+    SAFETY_CPU_TOO_SLOW = "safety_cpu_too_slow"
+    """A safety process's first CPU check outlasts the baseline verdict wait, and safety can run on the CPU."""
     CONSECUTIVE_FAILURE_PAUSE = "consecutive_failure_pause"
     """The consecutive-failure backoff is holding intake after a run of failed jobs."""
     QUEUE_FULL = "queue_full"
