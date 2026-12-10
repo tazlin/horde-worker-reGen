@@ -41,7 +41,6 @@ from horde_worker_regen.process_management.jobs.pool_lanes import PoolLaneState
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
 from horde_worker_regen.process_management.lifecycle.process_info import HordeProcessInfo
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
-from horde_worker_regen.process_management.lifecycle.worker_recovery_coordinator import WorkerRecoveryCoordinator
 from horde_worker_regen.process_management.models.model_availability import ModelAvailability
 from horde_worker_regen.process_management.resources.run_metrics import WorkerRunMetrics
 from horde_worker_regen.process_management.resources.vram_arbiter import DeviceVramState, MeasuredVramSnapshot
@@ -224,47 +223,26 @@ class TestApiJobPopGuardClauses:
         assert state.last_pop_no_jobs_available is False
         assert state.last_pop_gate == str(PopGate.ACCELERATOR_FAULT)
 
-    async def test_a_slow_cpu_safety_check_blocks_pop_while_safety_can_run_on_the_cpu(self) -> None:
-        """The popper holds pops after a slow CPU check when safety is off the GPU or a residency may move it."""
-        slow = WorkerRecoveryCoordinator.ORPHAN_SAFETY_GRACE_SECONDS + 1
-        for safety_on_gpu, residency_moves_safety in ((False, False), (True, True)):
-            state = WorkerState(safety_cpu_check_cold_seconds=slow, last_pop_no_jobs_available=True)
-            bridge_data = make_mock_bridge_data(
-                safety_on_gpu=safety_on_gpu,
-                enable_vram_budget=True,
-                whole_card_residency_safety_off_gpu=residency_moves_safety,
-            )
-            popper = _make_popper(
-                state=state,
-                bridge_data=bridge_data,
-                process_map=_make_process_map_with_available_processes(),
-            )
+    async def test_a_slow_cpu_safety_check_does_not_hold_pops(self) -> None:
+        """A slow CPU check slows jobs and does not stop intake.
 
-            await popper.api_job_pop()
+        The operator decides whether a slow CPU check is acceptable.
+        """
+        state = WorkerState(safety_cpu_check_cold_seconds=600.0, avg_safety_cpu_seconds=120.0)
+        bridge_data = make_mock_bridge_data(
+            safety_on_gpu=False,
+            enable_vram_budget=True,
+            whole_card_residency_safety_off_gpu=True,
+        )
+        popper = _make_popper(
+            state=state,
+            bridge_data=bridge_data,
+            process_map=_make_process_map_with_available_processes(),
+        )
 
-            assert state.last_pop_no_jobs_available is False
-            assert state.last_pop_gate == str(PopGate.SAFETY_CPU_TOO_SLOW)
+        await popper.api_job_pop()
 
-    async def test_pop_is_not_held_while_safety_stays_on_the_gpu_or_the_cpu_check_is_fast(self) -> None:
-        """The hold does not engage while safety stays on the GPU or the first CPU check is within the verdict wait."""
-        slow = WorkerRecoveryCoordinator.ORPHAN_SAFETY_GRACE_SECONDS + 1
-        fast = WorkerRecoveryCoordinator.ORPHAN_SAFETY_GRACE_SECONDS
-        for cold_seconds, safety_on_gpu, residency_moves_safety in ((slow, True, False), (fast, False, True)):
-            state = WorkerState(safety_cpu_check_cold_seconds=cold_seconds)
-            bridge_data = make_mock_bridge_data(
-                safety_on_gpu=safety_on_gpu,
-                enable_vram_budget=True,
-                whole_card_residency_safety_off_gpu=residency_moves_safety,
-            )
-            popper = _make_popper(
-                state=state,
-                bridge_data=bridge_data,
-                process_map=_make_process_map_with_available_processes(),
-            )
-
-            await popper.api_job_pop()
-
-            assert state.last_pop_gate != str(PopGate.SAFETY_CPU_TOO_SLOW)
+        assert state.last_pop_attempt_completed_at > 0, "the attempt reached the horde"
 
     async def test_cpu_only_torch_build_blocks_image_pop(self) -> None:
         """A CPU-only torch build stops the image popper even with a fully available process pool.

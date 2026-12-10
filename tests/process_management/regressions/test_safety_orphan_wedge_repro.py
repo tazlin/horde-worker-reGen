@@ -718,6 +718,50 @@ class TestOffGpuSafetyGraceAndPlacementRebuilds:
 
         assert coordinator._orphan_safety_grace_seconds() == coordinator.SAFETY_GRACE_MAX_SECONDS
 
+    async def test_off_gpu_grace_reads_cpu_checks_after_a_move_off_the_card(self) -> None:
+        """After a move off the card the overall average still reflects GPU checks, so the CPU average sets the grace.
+
+        A grace sized from sub-second GPU checks requeues the first checks that run on the CPU, each of which
+        was going to finish.
+        """
+        pm = make_testable_process_manager()
+        _add_idle_safety_process(pm)
+        coordinator = pm._recovery_coordinator
+        pm._process_lifecycle._safety_gpu_paused = True
+        pm._state.avg_safety_seconds = 0.5
+        pm._state.avg_safety_cpu_seconds = 30.0
+
+        job_info = _safety_job_info()
+        await _strand_in_safety_checking(pm, job_info)
+
+        assert coordinator._orphan_safety_grace_seconds() == 30.0 * (
+            coordinator.SAFETY_GRACE_OFF_GPU_CHECK_MULTIPLE + 1
+        )
+
+    async def test_off_gpu_grace_covers_the_first_check_of_a_process(self) -> None:
+        """A process's first CPU check builds its caches, so a job waiting on it is progressing and is not requeued."""
+        pm = make_testable_process_manager()
+        _add_idle_safety_process(pm)
+        coordinator = pm._recovery_coordinator
+        pm._process_lifecycle._safety_gpu_paused = True
+        pm._state.avg_safety_cpu_seconds = 12.0
+        pm._state.safety_cpu_check_cold_seconds = 90.0
+
+        job_info = _safety_job_info()
+        await _strand_in_safety_checking(pm, job_info)
+        job_id = job_info.sdk_api_job_info.id_
+        assert job_id is not None
+
+        assert coordinator._orphan_safety_grace_seconds() == 90.0 + 12.0
+
+        coordinator.orphan_safety_since[job_id] = time.time() - 95.0
+        await coordinator.reconcile_orphaned_safety_jobs()
+        assert pm._job_tracker.get_stage(job_id) == JobStage.SAFETY_CHECKING
+
+        coordinator.orphan_safety_since[job_id] = time.time() - 103.0
+        await coordinator.reconcile_orphaned_safety_jobs()
+        assert pm._job_tracker.get_stage(job_id) == JobStage.PENDING_SAFETY_CHECK
+
     async def test_an_intentional_placement_rebuild_is_not_forced_to_restart(self) -> None:
         """A requeue during a deliberate placement rebuild leaves that rebuild to finish on its own."""
         pm = make_testable_process_manager()

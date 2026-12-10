@@ -1845,8 +1845,16 @@ class TestJobSamplingPeakFold:
         assert observation.watermark_mb == 10654.0
 
 
-def _safety_spawn_kwargs(*, avg_safety_cpu_seconds: float, dry_run_skip_safety: bool = False) -> dict[str, object]:
-    """Start a safety process with the CPU check average at ``avg_safety_cpu_seconds`` and return the spawn kwargs."""
+def _safety_spawn_kwargs(
+    *,
+    avg_safety_cpu_seconds: float,
+    dry_run_skip_safety: bool = False,
+    safety_on_gpu: bool = False,
+) -> dict[str, object]:
+    """Start a safety process with the CPU check average at ``avg_safety_cpu_seconds`` and return the spawn kwargs.
+
+    The process starts on the CPU unless ``safety_on_gpu`` is set.
+    """
     from tests.process_management.lifecycle.test_process_lifecycle import _make_plm
 
     fake_ctx = Mock()
@@ -1856,13 +1864,14 @@ def _safety_spawn_kwargs(*, avg_safety_cpu_seconds: float, dry_run_skip_safety: 
 
     plm = _make_plm(ctx=fake_ctx)
     plm._runtime_config.bridge_data.dry_run_skip_safety = dry_run_skip_safety
+    plm._runtime_config.bridge_data.safety_on_gpu = safety_on_gpu
     plm._state.avg_safety_cpu_seconds = avg_safety_cpu_seconds
     plm.start_safety_processes()
     return fake_ctx.Process.call_args.kwargs["kwargs"]
 
 
 class TestSafetyCpuCheckTimedAtStart:
-    """A safety process started while the CPU check average is unset times a check that seeds the average."""
+    """A safety process started on the CPU while the CPU check average is unset times a check that seeds it."""
 
     async def test_the_timing_seeds_the_average_with_the_warm_figure_and_keeps_both(self) -> None:
         """The warm figure is what a later CPU check costs, so it seeds the average that sets the patience."""
@@ -1916,9 +1925,38 @@ class TestSafetyCpuCheckTimedAtStart:
         assert "12.50 seconds" in timing_lines[0]
         assert "41.00 seconds" in timing_lines[0]
 
-    def test_the_parent_asks_for_a_timing_while_the_average_is_unset(self) -> None:
-        """The parent has not measured a CPU check yet, so it asks the start to time one."""
+    def test_a_slow_warm_check_is_disclosed_as_a_warning(self) -> None:
+        """A slow CPU check logs a warning with each job's wait, and a fast check does not."""
+
+        def slow_check_warnings(warm_seconds: float) -> list[str]:
+            message_dispatcher = _make_dispatcher()
+            messages: list[str] = []
+            sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="WARNING")
+            try:
+                message_dispatcher._handle_safety_cpu_check_timed(
+                    HordeSafetyCpuCheckTimedMessage(
+                        process_id=0,
+                        process_launch_identifier=0,
+                        info="Timed a CPU safety check at start",
+                        cold_seconds=warm_seconds * 3,
+                        warm_seconds=warm_seconds,
+                    ),
+                )
+            finally:
+                logger.remove(sink_id)
+            return [message for message in messages if "Safety checks on the CPU are slow" in message]
+
+        assert len(slow_check_warnings(MessageDispatcher.SLOW_CPU_SAFETY_CHECK_WARN_SECONDS)) == 1
+        assert slow_check_warnings(2.5) == []
+
+    def test_the_parent_asks_a_cpu_start_for_a_timing_while_the_average_is_unset(self) -> None:
+        """The parent has not measured a CPU check yet, so it asks a start on the CPU to time one."""
         assert _safety_spawn_kwargs(avg_safety_cpu_seconds=0.0).get("measure_cpu_check") is True
+
+    def test_the_parent_does_not_ask_a_start_on_a_card(self) -> None:
+        """A start on a card would park CLIP in host RAM and build CPU caches that the process may never use."""
+        kwargs = _safety_spawn_kwargs(avg_safety_cpu_seconds=0.0, safety_on_gpu=True)
+        assert "measure_cpu_check" not in kwargs
 
     def test_the_parent_does_not_ask_once_the_average_is_set(self) -> None:
         """A replacement or a placement move after a measurement does not repeat it."""

@@ -1974,10 +1974,12 @@ class ProcessLifecycleManager:
                 "dry_run_skip_safety": bridge_data.dry_run_skip_safety,
                 "cpu_thread_cap": self._child_cpu_thread_cap,
             }
-            # The parent asks for a timing only while the CPU check average is unset, so a replacement or a placement
-            # move after a measurement does not repeat it. The key is set only when the parent asks, because the fake
-            # safety entry point used in dry-run mode does not accept it.
-            if self._state.avg_safety_cpu_seconds <= 0 and bridge_data.dry_run_skip_safety is False:
+            # The parent asks for a timing only for a start on the CPU, where the first job would otherwise pay for
+            # the cold check. A start on a card would have to park CLIP in host RAM and build CPU caches that the
+            # process may never use. The parent asks only while the CPU check average is unset, so a replacement or
+            # a placement move after a measurement does not repeat it. The key is set only when the parent asks,
+            # because the fake safety entry point used in dry-run mode does not accept it.
+            if cpu_only and self._state.avg_safety_cpu_seconds <= 0 and bridge_data.dry_run_skip_safety is False:
                 safety_kwargs["measure_cpu_check"] = True
 
             process = self._new_process(

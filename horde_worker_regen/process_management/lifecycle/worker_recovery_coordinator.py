@@ -598,22 +598,30 @@ class WorkerRecoveryCoordinator:
         because the residency pause took it or because the operator configured it off the GPU, so the test
         is which card safety occupies rather than whether it was paused off one.
 
-        With a live pool in that state the grace scales to what checks are actually measuring on this host
-        (the average the post-inference backpressure model already maintains) plus one average check per job
-        in the safety backlog, bounded by :attr:`SAFETY_GRACE_MAX_SECONDS`. A process busy with a check is
-        live, and the running check is what the scaled grace is sized for. A pool with no live process, including
-        one whose start is deferred, keeps the baseline because nothing is progressing.
+        With a live pool in that state the grace scales with the measured check time on this host, plus one
+        check per job in the safety backlog, bounded by :attr:`SAFETY_GRACE_MAX_SECONDS`. The check
+        figure is the larger of the average over every check and the average over CPU checks, because after a
+        move off the card the first average still reflects checks that ran on the GPU. The grace is also at
+        least the first CPU check timed at a safety process start plus one check per backlog job, because the
+        first check of a process builds its caches and is the slowest check that a job can wait on. A process
+        busy with a check is live, and the running check is what the scaled grace is sized for. A pool with no
+        live process, including one whose start is deferred, keeps the baseline because nothing is progressing.
         """
         baseline_seconds = self.ORPHAN_SAFETY_GRACE_SECONDS
         safety_runs_on_gpu = self._process_lifecycle.safety_gpu_card_index() is not None
         if safety_runs_on_gpu or not self._any_safety_process_alive():
             return baseline_seconds
-        average_check_seconds = self._state.avg_safety_seconds
-        if average_check_seconds <= 0:
+        check_seconds = max(self._state.avg_safety_seconds, self._state.avg_safety_cpu_seconds)
+        first_check_seconds = self._state.safety_cpu_check_cold_seconds
+        if check_seconds <= 0 and first_check_seconds <= 0:
             return baseline_seconds
         backlog_depth = self._job_tracker.safety_backlog_depth
-        scaled_seconds = average_check_seconds * (self.SAFETY_GRACE_OFF_GPU_CHECK_MULTIPLE + backlog_depth)
-        return min(max(baseline_seconds, scaled_seconds), self.SAFETY_GRACE_MAX_SECONDS)
+        scaled_seconds = check_seconds * (self.SAFETY_GRACE_OFF_GPU_CHECK_MULTIPLE + backlog_depth)
+        first_check_wait_seconds = first_check_seconds + check_seconds * backlog_depth
+        return min(
+            max(baseline_seconds, scaled_seconds, first_check_wait_seconds),
+            self.SAFETY_GRACE_MAX_SECONDS,
+        )
 
     async def reconcile_orphaned_safety_jobs(self) -> None:
         """Recover jobs stranded in safety checking whose verdict will never return."""

@@ -2373,6 +2373,12 @@ class MessageDispatcher:
             f"Job data: {message.sdk_api_job_info.model_dump(exclude=_excludes_for_job_dump)}",  # type: ignore
         )
 
+    SLOW_CPU_SAFETY_CHECK_WARN_SECONDS = 10.0
+    """A CPU safety check timed at start that takes at least this long (seconds) logs a warning.
+
+    Every job checked on the CPU waits that long before it is submitted. The worker keeps serving, because
+    whether jobs that slow are worth taking is the operator's decision."""
+
     def _handle_safety_cpu_check_timed(self, message: HordeSafetyCpuCheckTimedMessage) -> None:
         """Seed the CPU check average with the warm figure from a starting safety process, and store both figures."""
         self._state.safety_cpu_check_cold_seconds = message.cold_seconds
@@ -2383,6 +2389,13 @@ class MessageDispatcher:
             f"of a safety process takes {message.cold_seconds:.2f} seconds, because the process also builds the "
             "text-feature caches during it.",
         )
+        if message.warm_seconds >= self.SLOW_CPU_SAFETY_CHECK_WARN_SECONDS:
+            logger.warning(
+                f"Safety checks on the CPU are slow on this host. Each job checked on the CPU waits about "
+                f"{message.warm_seconds:.0f} seconds before it is submitted, and the horde can drop a job that "
+                "takes too long. The worker keeps taking jobs. Set `safety_on_gpu: true` to run safety on the "
+                "GPU if the card has room for it.",
+            )
 
     async def _handle_safety_result(self, message: HordeSafetyResultMessage) -> None:
         """Handle a safety check result message."""

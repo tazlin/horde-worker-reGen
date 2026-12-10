@@ -34,8 +34,6 @@ class PopGate(enum.StrEnum):
     """The installed torch build cannot serve image work on this host (no kernels for the GPU, or CPU-only)."""
     ACCELERATOR_FAULT = "accelerator_fault"
     """An inference child found the accelerator refuses work, which is a host driver fault."""
-    SAFETY_CPU_TOO_SLOW = "safety_cpu_too_slow"
-    """A safety process's first CPU check outlasts the baseline verdict wait, and safety can run on the CPU."""
     CONSECUTIVE_FAILURE_PAUSE = "consecutive_failure_pause"
     """The consecutive-failure backoff is holding intake after a run of failed jobs."""
     QUEUE_FULL = "queue_full"
@@ -458,7 +456,7 @@ class WorkerState:
     avg_safety_cpu_seconds: float = 0.0
     """The measured cost (seconds) of a safety check that ran on the CPU, 0.0 until one has.
 
-    While it is 0.0, a starting safety process times a CPU check and the dispatcher seeds it with
+    While it is 0.0, a safety process that starts on the CPU times a CPU check and the dispatcher seeds it with
     :attr:`safety_cpu_check_warm_seconds`."""
 
     safety_cpu_check_cold_seconds: float = 0.0
