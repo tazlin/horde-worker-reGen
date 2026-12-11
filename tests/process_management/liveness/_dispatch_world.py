@@ -75,6 +75,7 @@ from horde_worker_regen.process_management.ipc.messages import (
     ModelLoadState,
 )
 from horde_worker_regen.process_management.jobs.job_models import HordeJobInfo
+from horde_worker_regen.process_management.jobs.job_popper import JobPopper
 from horde_worker_regen.process_management.jobs.job_tracker import JobStage, JobTracker
 from horde_worker_regen.process_management.jobs.large_model_pop_governor import (
     LargeModelPopDecision,
@@ -93,7 +94,10 @@ from horde_worker_regen.process_management.models.component_residency_map import
 from horde_worker_regen.process_management.models.horde_model_map import HordeModelMap
 from horde_worker_regen.process_management.models.lru_cache import LRUCache
 from horde_worker_regen.process_management.models.model_sizing import is_extra_large_model
-from horde_worker_regen.process_management.process_manager import HordeWorkerProcessManager
+from horde_worker_regen.process_management.process_manager import (
+    HordeWorkerProcessManager,
+    _performance_mode_megapixelsteps,
+)
 from horde_worker_regen.process_management.resources.admission_identity import admission_noise_buffer_mb
 from horde_worker_regen.process_management.resources.device_free_governor import DeviceFreeGovernor, GovernorState
 from horde_worker_regen.process_management.resources.device_memory_source import (
@@ -149,12 +153,14 @@ from horde_worker_regen.process_management.scheduling.workload_flow import (
     POST_PROCESS_RESERVE_FLOW,
     SAFETY_CHECK_FLOW,
 )
+from horde_worker_regen.process_management.simulation._canned_scenarios import CannedJobSource
 from horde_worker_regen.process_management.worker_entry_points import FORCE_LOAD_SKIP_BASELINES
 from horde_worker_regen.process_management.workers import post_process_orchestrator
 from tests.process_management.conftest import (
     make_mock_bridge_data,
     make_mock_model_reference_record,
     make_mock_process_info,
+    make_test_api_sessions,
     make_test_card_runtimes,
     make_test_model_metadata,
     make_test_runtime_config,
@@ -850,6 +856,24 @@ class _RecordingActuator:
         self._scheduler.record_calibration_event(rung, promised_mb=promised_mb, realized_mb=realized_mb)
 
 
+@dataclass(frozen=True)
+class CardSettings:
+    """Represents the settings of one card in a multi-card row where they differ from the row's settings.
+
+    A field left at None keeps the row's value, so a card without an entry is configured as the row is.
+    """
+
+    lanes: int | None = None
+    """The number of inference lanes on the card. If one card sets this, every card must set it."""
+    queue_size: int | None = None
+    max_threads: int | None = None
+    served_models: frozenset[str] | None = None
+    """The card's served models, which are its ``models_to_load`` less its ``models_to_skip``."""
+    max_power: int | None = None
+    high_performance_mode: bool | None = None
+    moderate_performance_mode: bool | None = None
+
+
 class _DispatchWorld:
     """Drives a real scheduler over a modelled card, advancing children by hand one tick at a time.
 
@@ -908,6 +932,7 @@ class _DispatchWorld:
         disaggregated_encode_seconds: float = 0.0,
         card_max_pixels: dict[int, int] | None = None,
         card_total_mb: Mapping[int, float] | None = None,
+        card_settings: Mapping[int, CardSettings] | None = None,
         safety_card_index: int = 0,
         post_process_card_index: int = 0,
         post_processing_chain_ticks: int = 0,
@@ -1164,6 +1189,11 @@ class _DispatchWorld:
                 card listed here carries that total in the ledger, the runtime and the admission margin, which
                 production sizes per card from the card's total. A card left out keeps the total of ``card``.
                 The keys must be cards that ``card_max_pixels`` lists.
+            card_settings: Per-card settings for a multi-card pool whose cards are configured differently, keyed
+                by device index: lane count, queue size, threads, served models, ``max_power`` and performance
+                mode. Each lands on that card's runtime config, which is read by eligibility, the offer and the
+                intake budgets. A card left out, and any field left at None, keeps the row's value. The keys must
+                be cards that ``card_max_pixels`` lists.
             safety_card_index: The card the on-GPU safety process is pinned to, which is the card its charge
                 lands on and the card its placement policy reasons about. The lowest index is the historical
                 fixed pin and what every single-card row runs on.
@@ -1645,7 +1675,17 @@ class _DispatchWorld:
         """Each card's device memory that no lane holds, as last scripted."""
         self._safety_card_index = safety_card_index if safety_card_index in self._card_totals else card_indices[0]
         """The card safety's charge lands on, and the card its placement policy is told it occupies."""
-        self._lane_cards = {lane_id: card_indices[lane_id % len(card_indices)] for lane_id in range(lane_count)}
+        settings_by_card = dict(card_settings or {})
+        if not set(settings_by_card) <= set(card_indices):
+            raise ValueError("card_settings lists a card that card_max_pixels does not list")
+        stated_lanes = {index: settings.lanes for index, settings in settings_by_card.items() if settings.lanes}
+        if stated_lanes:
+            if set(stated_lanes) != set(card_indices) or sum(stated_lanes.values()) != lane_count:
+                raise ValueError("card_settings must state lanes for every card, and they must sum to lane_count")
+            lane_owners = [index for index in card_indices for _ in range(stated_lanes[index])]
+            self._lane_cards = dict(enumerate(lane_owners))
+        else:
+            self._lane_cards = {lane_id: card_indices[lane_id % len(card_indices)] for lane_id in range(lane_count)}
         processes: dict[int, HordeProcessInfo] = {}
         for lane_id in range(lane_count):
             lane = make_mock_process_info(
@@ -1741,10 +1781,28 @@ class _DispatchWorld:
         if card_max_pixels:
             for device_index, max_pixels in sorted(card_max_pixels.items()):
                 card_total = self._card_totals[device_index]
+                own = settings_by_card.get(device_index, CardSettings())
+                card_max_threads = own.max_threads if own.max_threads is not None else max_threads
+                own_overrides: dict[str, object] = {}
+                if own.max_power is not None:
+                    own_overrides["max_power"] = own.max_power
                 card_config = make_mock_bridge_data(
-                    max_threads=max_threads,
-                    queue_size=queue_depth,
-                    image_models_to_load=[model.name for model in self._model_classes],
+                    max_threads=card_max_threads,
+                    queue_size=own.queue_size if own.queue_size is not None else queue_depth,
+                    image_models_to_load=[
+                        model.name
+                        for model in self._model_classes
+                        if own.served_models is None or model.name in own.served_models
+                    ],
+                    high_performance_mode=(
+                        own.high_performance_mode if own.high_performance_mode is not None else high_performance_mode
+                    ),
+                    moderate_performance_mode=(
+                        own.moderate_performance_mode
+                        if own.moderate_performance_mode is not None
+                        else moderate_performance_mode
+                    ),
+                    **own_overrides,
                     max_pixels=max_pixels,
                     # Keep a routed card on the same explicit virtual-card physics as the global config. A card with
                     # a different total includes the margin that production sizes from that total.
@@ -1767,7 +1825,7 @@ class _DispatchWorld:
                         config=card_config,
                         total_vram_mb=card_total,
                         target_process_count=max(1, lanes_on_card),
-                        max_concurrent_inference=max_threads,
+                        max_concurrent_inference=card_max_threads,
                     ),
                 )
         self._card_runtimes: dict[int, CardRuntime] | None = card_runtimes or None
@@ -1782,6 +1840,15 @@ class _DispatchWorld:
         worker_state = WorkerState()
         runtime_config = make_test_runtime_config(bridge_data=bridge_data)
         model_metadata = make_test_model_metadata(reference)
+        self._worker_state = worker_state
+        self._runtime_config = runtime_config
+        self._model_metadata = model_metadata
+        self._max_threads = max_threads
+        self._has_safety_process = service_contexts
+        self.popper: JobPopper | None = None
+        """The production popper, once a row attaches one with :meth:`attach_popper`."""
+        self.pop_gates: dict[int, str | None] = {}
+        """Per tick, the gate that ended the popper's last cycle of that tick, or None when a request went out."""
 
         def resolve_baseline(model_name: str) -> str | None:
             baseline = model_metadata.get_baseline(model_name)
@@ -2987,6 +3054,76 @@ class _DispatchWorld:
         if self.low_earning_return_seconds is not None:
             self._large_model_pop_governor.note_pop_outcome(popped_model=job.model)
         return True
+
+    def attach_popper(self, source: CannedJobSource) -> JobPopper:
+        """Give the world the production popper, with ``source`` returning jobs in place of the horde.
+
+        The popper is built over the world's worker state, tracker, process map, card runtimes and clock, and
+        wired to the scheduler's claim and pacing accessors as the process manager wires them. The megapixelstep
+        budget is set from each card's config as ``enable_performance_mode`` sets it. A row that attaches a
+        popper takes its jobs through :meth:`pop_cycle`, so every intake gate and offer stage is production's.
+
+        Raises:
+            ValueError: The row does not have a safety process. The popper withholds every pop without one.
+        """
+        if not self._has_safety_process:
+            raise ValueError("a row that runs the popper needs service_contexts=True for its safety process")
+        scheduler = self._scheduler
+        self.popper = JobPopper(
+            state=self._worker_state,
+            process_map=self._process_map,
+            job_tracker=self._job_tracker,
+            shutdown_manager=Mock(),
+            runtime_config=self._runtime_config,
+            api_sessions=make_test_api_sessions(horde_client_session=Mock(), aiohttp_session=Mock()),
+            max_inference_processes=self._lane_ceiling,
+            max_concurrent_inference_processes=self._max_threads,
+            dry_run_skip_api=True,
+            canned_job_source=source,
+            card_runtimes=self._card_runtimes,
+            model_metadata=self._model_metadata,
+            whole_card_residency_active=scheduler.is_whole_card_residency_active,
+            whole_card_pop_claim=scheduler.whole_card_pop_claim,
+            whole_card_pop_outcome=scheduler.note_whole_card_pop_outcome,
+            withheld_pop_claim_model=scheduler.withheld_pop_claim_model,
+            pop_claim_pacing_exempt=scheduler.pop_claim_pacing_exempt,
+            admission_baseline_provider=scheduler.serviceability_baseline_mb,
+            whole_card_seat_provider=scheduler.whole_card_seat,
+            on_job_popped=self._note_job_popped,
+            clock=lambda: self.now,
+        )
+        bridge_data = self._runtime_config.bridge_data
+        if self._card_runtimes:
+            budget = sum(_performance_mode_megapixelsteps(card.config) for card in self._card_runtimes.values())
+        else:
+            budget = _performance_mode_megapixelsteps(bridge_data)
+        self._job_tracker.set_performance_mode_thresholds(budget)
+        return self.popper
+
+    def _note_job_popped(self, job: ImageGenerateJobPopResponse) -> None:
+        """Record when the popper took a job, and mark its auxiliary files present as :meth:`pop` does."""
+        if job.id_ is None:
+            return
+        self.popped_at[str(job.id_)] = self.now
+        for lora in job.payload.loras or []:
+            self._job_tracker.record_aux_present(job.id_, lora.name, is_version=bool(lora.is_version), is_ti=False)
+        for ti in job.payload.tis or []:
+            self._job_tracker.record_aux_present(job.id_, ti.name, is_version=False, is_ti=True)
+        self._job_tracker.mark_job_aux_prepared_if_ready(job.id_)
+
+    async def pop_cycle(self) -> str | None:
+        """Run one cycle of the attached popper and return the gate that ended it, or None when it sent a request.
+
+        The cycle is urgent when the popper's ``_is_hungry`` check returns True, the same check that the
+        popper's loop uses.
+        """
+        if self.popper is None:
+            raise RuntimeError("pop_cycle needs a popper. Call attach_popper first.")
+        urgent = self.popper._is_hungry(self._runtime_config.bridge_data)
+        await self.popper.api_job_pop(urgent=urgent)
+        gate = self._worker_state.last_pop_gate
+        self.pop_gates[self.tick] = gate
+        return gate
 
     def report_empty_pop(self) -> None:
         """Report that a pop taken under the standing claim came back with no work."""
@@ -4878,6 +5015,8 @@ class _DispatchWorld:
             await self._job_tracker.queue_for_post_processing(job_info)
         else:
             await self._job_tracker.queue_for_safety(job_info)
+        # The result handler counts every inference result, and the popper's warm-up rule reads that count.
+        await self._job_tracker.increment_jobs_completed()
         self.completed_jobs += 1
         self.completed_job_ids.append(job_id)
         self._dispatched_at.pop(job_id, None)

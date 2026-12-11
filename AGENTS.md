@@ -557,7 +557,16 @@ These fail as interactions, not as units, so component tests stay green through 
   the tenancy a row scripts with `foreign_vram_mb_by_tick`; off, the reading exceeds it by the world's context
   charge less the scheduler's resolved constant. `foreign_vram_mb_by_tick` scripts the first card only, and
   `foreign_vram_mb_by_card` takes the same per-tick script keyed by device index, so a multi-card row can put a
-  foreign floor on any card. Rows that state a true workload can also pass
+  foreign floor on any card. `card_settings` sets each card's lane count, queue size, threads, served models,
+  `max_power` and performance mode in a multi-card row. The values go on the card runtime config, which is read
+  by eligibility, the offer and the intake budgets. The world's `max_threads` is the worker-wide sampling cap, so a row with one
+  thread per card on two cards passes 2. `attach_popper` builds a real `JobPopper` over the world's worker state,
+  tracker, process map, card runtimes and clock, with a `CannedJobSource` in place of the horde, and
+  `pop_cycle` runs one cycle of it. A row that attaches a popper takes every job through the production gates
+  and offer stages, and `world.pop_gates` records the gate that ended each tick's last cycle. Such a row needs
+  `service_contexts=True`, since the popper withholds every pop without a safety process.
+  `tests/process_management/liveness/test_world_intake.py` holds these rows. `offer_job` and the replay's
+  `pop_driver` do not run the popper's gates. Rows that state a true workload can also pass
   `extra_model_classes` (served classes resolve and are charged whatever the module lists), a `true_footprint_mb`
   hook (resident and transient per job), `sample_seconds_by_job` and `decode_seconds_by_job`, and a seeded
   `footprint_store`; `tests/process_management/liveness/replay/` holds a live session's job stream and learned
