@@ -7517,6 +7517,18 @@ class InferenceScheduler:
             return False
         return self._in_flight_progress_fraction(job) <= 0.0
 
+    def soonest_lane_free_seconds(self, device_index: int | None) -> float | None:
+        """Return the fewest sampling seconds left among the jobs running on a card, or None without an estimate.
+
+        ``device_index`` is None for a worker that does not route by card. The popper reads this to time a
+        standby pop. A job that has not reported enough steps for a trusted rate does not count, so a job
+        that has just started cannot make the estimate read as nearly finished.
+        """
+        remaining = [
+            seconds for seconds in self._running_remaining_sampling_seconds(device_index) if seconds is not None
+        ]
+        return min(remaining) if remaining else None
+
     def _running_remaining_sampling_seconds(self, target_device_index: int | None) -> tuple[float | None, ...]:
         """Each running sampler's remaining sampling seconds, None for one that is not inside its denoise loop.
 

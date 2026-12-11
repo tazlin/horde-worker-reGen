@@ -36,6 +36,7 @@ Assertion helpers over a completed run live in ``_world_assertions.py``.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import multiprocessing
 import queue
@@ -854,6 +855,21 @@ class _RecordingActuator:
     def record_calibration_event(self, rung: ReclaimRung, *, promised_mb: float, realized_mb: float) -> None:
         """Fold a verified shortfall back into the worker's calibration."""
         self._scheduler.record_calibration_event(rung, promised_mb=promised_mb, realized_mb=realized_mb)
+
+
+class _HeldHordeSession:
+    """Stands in for the horde client session, holding each pop request until the world releases its response."""
+
+    def __init__(self, world: _DispatchWorld) -> None:
+        self._world = world
+
+    async def submit_request(self, request: object, _response_type: object) -> ImageGenerateJobPopResponse:
+        """Hand the request to the world and wait for the response resolved by the world after the round trip."""
+        return await self._world.hold_pop_request(request)
+
+
+POP_IN_FLIGHT = "pop_in_flight"
+"""What :meth:`_DispatchWorld.pop_cycle` returns while a request waits for its response."""
 
 
 @dataclass(frozen=True)
@@ -1847,6 +1863,11 @@ class _DispatchWorld:
         self._has_safety_process = service_contexts
         self.popper: JobPopper | None = None
         """The production popper, once a row attaches one with :meth:`attach_popper`."""
+        self._pop_round_trip_seconds = 0.0
+        self._pop_source: CannedJobSource | None = None
+        self._pop_task: asyncio.Task[None] | None = None
+        self._pop_request: tuple[object, asyncio.Future[ImageGenerateJobPopResponse]] | None = None
+        self._pop_response_at = 0.0
         self.pop_gates: dict[int, str | None] = {}
         """Per tick, the gate that ended the popper's last cycle of that tick, or None when a request went out."""
 
@@ -3055,8 +3076,12 @@ class _DispatchWorld:
             self._large_model_pop_governor.note_pop_outcome(popped_model=job.model)
         return True
 
-    def attach_popper(self, source: CannedJobSource) -> JobPopper:
+    def attach_popper(self, source: CannedJobSource, *, round_trip_seconds: float = 0.0) -> JobPopper:
         """Give the world the production popper, with ``source`` returning jobs in place of the horde.
+
+        With ``round_trip_seconds`` above zero the popper sends each request through its horde session, and
+        the response arrives that many world seconds later. The popper's cycle stays suspended on the request
+        for that time, as it does on a real horde, so no other request goes out meanwhile.
 
         The popper is built over the world's worker state, tracker, process map, card runtimes and clock, and
         wired to the scheduler's claim and pacing accessors as the process manager wires them. The megapixelstep
@@ -3069,16 +3094,22 @@ class _DispatchWorld:
         if not self._has_safety_process:
             raise ValueError("a row that runs the popper needs service_contexts=True for its safety process")
         scheduler = self._scheduler
+        self._pop_round_trip_seconds = round_trip_seconds
+        self._pop_source = source
+        held_requests = round_trip_seconds > 0.0
         self.popper = JobPopper(
             state=self._worker_state,
             process_map=self._process_map,
             job_tracker=self._job_tracker,
             shutdown_manager=Mock(),
             runtime_config=self._runtime_config,
-            api_sessions=make_test_api_sessions(horde_client_session=Mock(), aiohttp_session=Mock()),
+            api_sessions=make_test_api_sessions(
+                horde_client_session=_HeldHordeSession(self) if held_requests else Mock(),
+                aiohttp_session=Mock(),
+            ),
             max_inference_processes=self._lane_ceiling,
             max_concurrent_inference_processes=self._max_threads,
-            dry_run_skip_api=True,
+            dry_run_skip_api=not held_requests,
             canned_job_source=source,
             card_runtimes=self._card_runtimes,
             model_metadata=self._model_metadata,
@@ -3090,6 +3121,7 @@ class _DispatchWorld:
             admission_baseline_provider=scheduler.serviceability_baseline_mb,
             whole_card_seat_provider=scheduler.whole_card_seat,
             fixed_reserved_vram_provider=scheduler.fixed_reserved_vram_mb_by_card,
+            lane_free_estimate=scheduler.soonest_lane_free_seconds,
             on_job_popped=self._note_job_popped,
             clock=lambda: self.now,
         )
@@ -3100,6 +3132,11 @@ class _DispatchWorld:
         budget = sum(card_budgets.values()) if card_budgets else _performance_mode_megapixelsteps(bridge_data)
         self._job_tracker.set_performance_mode_thresholds(budget, card_budgets)
         return self.popper
+
+    @property
+    def _reports_step_progress(self) -> bool:
+        """Whether sampling lanes report their step position. Tail overlap and the popper's standby timing use it."""
+        return self.tail_overlap or self.popper is not None
 
     def _note_job_popped(self, job: ImageGenerateJobPopResponse) -> None:
         """Record when the popper took a job, and mark its auxiliary files present as :meth:`pop` does."""
@@ -3120,11 +3157,42 @@ class _DispatchWorld:
         """
         if self.popper is None:
             raise RuntimeError("pop_cycle needs a popper. Call attach_popper first.")
+        if self._pop_task is not None:
+            if self.now < self._pop_response_at or self._pop_request is None or self._pop_source is None:
+                self.pop_gates[self.tick] = POP_IN_FLIGHT
+                return POP_IN_FLIGHT
+            request, response = self._pop_request
+            self._pop_request = None
+            response.set_result(self._pop_source.next_pop_response(request))  # type: ignore[arg-type]
+            await self._pop_task
+            self._pop_task = None
+            self.pop_gates[self.tick] = None
+            return None
         urgent = self.popper._is_hungry(self._runtime_config.bridge_data)
-        await self.popper.api_job_pop(urgent=urgent)
-        gate = self._worker_state.last_pop_gate
-        self.pop_gates[self.tick] = gate
-        return gate
+        if self._pop_round_trip_seconds <= 0.0:
+            await self.popper.api_job_pop(urgent=urgent)
+            gate = self._worker_state.last_pop_gate
+            self.pop_gates[self.tick] = gate
+            return gate
+        self._worker_state.last_pop_gate = None
+        task = asyncio.ensure_future(self.popper.api_job_pop(urgent=urgent))
+        while not task.done() and self._pop_request is None:
+            await asyncio.sleep(0)
+        if task.done():
+            await task
+            gate = self._worker_state.last_pop_gate
+            self.pop_gates[self.tick] = gate
+            return gate
+        self._pop_task = task
+        self._pop_response_at = self.now + self._pop_round_trip_seconds
+        self.pop_gates[self.tick] = POP_IN_FLIGHT
+        return POP_IN_FLIGHT
+
+    def hold_pop_request(self, request: object) -> asyncio.Future[ImageGenerateJobPopResponse]:
+        """Record the request the popper has just sent and return the future its response will resolve."""
+        response: asyncio.Future[ImageGenerateJobPopResponse] = asyncio.get_running_loop().create_future()
+        self._pop_request = (request, response)
+        return response
 
     def report_empty_pop(self) -> None:
         """Report that a pop taken under the standing claim came back with no work."""
@@ -5041,11 +5109,12 @@ class _DispatchWorld:
         lane.current_job_expected_sampling_seconds = None
         lane.retire_inference_ownership(job)
         self._report_sampling_rate(lane, occupancy)
-        if self.tail_overlap:
-            # The child's job metrics arrive with its result, and its return to WAITING_FOR_JOB clears the
-            # job-scoped step position, so a stale final step never reads as the next job's progress.
-            if window is not None:
-                self._report_device_load(occupancy.lane_id, window)
+        if self.tail_overlap and window is not None:
+            # The child's job metrics arrive with its result.
+            self._report_device_load(occupancy.lane_id, window)
+        if self._reports_step_progress:
+            # The child's return to WAITING_FOR_JOB clears the job-scoped step position, so a stale final step
+            # is not taken for the next job's progress.
             self._process_map.reset_heartbeat_state(occupancy.lane_id)
         # A finished child returns to WAITING_FOR_JOB whether or not its model stayed resident. That is not
         # cosmetic: PRELOADED_MODEL reads as busy, and a busy slot is refused by every eviction actuator, so a
@@ -5475,7 +5544,7 @@ class _DispatchWorld:
         self._advance_cleared_loads()
         if self.closed_loop:
             await self._advance_occupancy()
-            if self.tail_overlap:
+            if self._reports_step_progress:
                 self._report_step_progress()
             self._note_first_steps()
         else:

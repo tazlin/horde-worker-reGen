@@ -348,6 +348,8 @@ class WorkerConfigSummary(BaseModel):
     max_power: int = 8
     max_threads: int = 1
     queue_size: int = 1
+    standby_job_when_busy: bool = True
+    """Whether a busy card may request one more job shortly before a running job finishes."""
     max_batch: int = 1
     safety_on_gpu: bool = False
     allow_img2img: bool = True

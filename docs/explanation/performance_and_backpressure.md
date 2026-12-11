@@ -59,10 +59,8 @@ call, it runs a series of gates, in this order:
    in a deliberate rebuild.
 7. **Inference process**: some inference process must be able to accept a job
    now, meaning it is idle or holds only a preload, and has no dispatched job.
-   While every inference process holds a job the worker does not pop, so
-   `queue_size` does not provide a standby job behind a running one. On a card with
-   one inference context each job therefore waits for a horde round trip after
-   the previous one frees the lane.
+   While every inference process holds a job the worker pops only the
+   [standby job](#the-standby-job).
 8. **Models configured**: an empty `models_to_load` skips with an error.
 9. **Megapixelstep backpressure**: while pending megapixelsteps exceed the
    threshold, popping pauses for a time scaled by the backlog (see below). An
@@ -82,6 +80,42 @@ never accepts a job for a model that is still downloading. While availability is
 not yet known (no download process, or before its first scan) every configured
 model is treated as present. See
 [Model Downloads and Availability](model_downloads.md#model-availability-and-the-pop-gate).
+
+### The standby job
+
+A card whose inference processes all run a job cannot start another one, so the
+inference-process gate holds its pops. With `queue_size: 0` the queue-full gate
+holds them too. Without the standby job, the card requests its next job only
+after a process frees, and it sits idle for the request's round trip after
+every job. This happens after every job on a card with one inference process or
+with `queue_size: 0`.
+
+With `standby_job_when_busy` on (the default), the popper lets such a card take
+one job to wait behind its running jobs, even past its budget.
+`JobPopper._standby_job_due` allows it when all of these hold:
+
+- The card does not have an inference process that can accept a job.
+- The card does not have a job waiting for it. The allowance is one job.
+- The running job closest to finishing is expected to end within the lead. The
+  estimate is `InferenceScheduler.soonest_lane_free_seconds`, the job's own
+  step rate over the steps it has left. A job that has not reported enough
+  steps does not have an estimate and does not count.
+
+The lead (`JobPopper.standby_pop_lead_seconds`) is the smoothed send-to-response
+time of the worker's own pop requests plus the pop frequency interval. The job
+therefore arrives about when the process frees, and it does not wait in the
+queue for the length of the running job. The queue-full gate, the
+inference-process gate and the megapixelstep pause do not hold a standby
+request. Every other gate still does. The standby job is not preloaded, because
+every process is busy, so a job for a different model still loads
+after the process frees.
+
+On cards with different profiles the rule applies per card, and the pop is
+scoped to a due card unless the queue imbalance already targets another card.
+On one card, or on cards with equal profiles,
+it applies to the whole worker. The first standby request of a session logs
+`Requesting a standby job` at INFO and later ones log at DEBUG. The dashboard's
+Overview shows the setting as "Standby job".
 
 ## Megapixelstep backpressure
 

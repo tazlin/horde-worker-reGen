@@ -330,6 +330,7 @@ line. The gates are listed in order under
 | The whole-card pop claim | `Whole-card pop claim engaged for <model>` and `Whole-card pop claim released for <model>: <reason>`. A claim withheld for a low-earning model logs `Not holding the card for <model>` instead, and its pops are not held at this gate. |
 | The large-model limits (`large_model_limits`), which include the paced return | the `large_model_switch`, `large_model_reentry` and `low_earning_return` governor spells. The `low_earning_return` reading names the paced model and gives the time left once its jobs finish. The paced return also logs `Not asking the horde for <model> for now` and `Asking the horde for <model> again, because <cause>` |
 | The safety and submit backlogs | `Withholding job pops: ...`, the safety form repeated on a timer |
+| A standby request that is due while every inference process is busy | `Requesting a standby job`, at INFO for the first of a session and at DEBUG after it, with `for card <n>` on a worker that counts intake per card |
 | An offer emptied by every stage | `Every advertisable model was narrowed out of this pop's offer`, on the first such cycle |
 | No configured models | an error on every cycle |
 | Queue full, warm-up, no serving safety process, no available inference process, the pop frequency, and a claim whose offer an earlier stage emptied | no line |

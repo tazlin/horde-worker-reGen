@@ -309,6 +309,8 @@ class CardIntakeLoad:
     megapixelsteps: int
     standby_jobs: int
     """How many of the card's jobs could be dispatched to a free lane."""
+    waiting_jobs: int = 0
+    """How many of the card's jobs wait for dispatch, whether or not their auxiliary files are ready."""
 
 
 def card_intake_loads(
@@ -338,6 +340,7 @@ def card_intake_loads(
     jobs = dict.fromkeys(job_budgets, 0)
     megapixelsteps = {card: (submit_megapixelsteps_by_card or {}).get(card, 0) for card in job_budgets}
     standby = dict.fromkeys(job_budgets, 0)
+    waiting_count = dict.fromkeys(job_budgets, 0)
     if not job_budgets:
         return {}
 
@@ -347,8 +350,10 @@ def card_intake_loads(
     def charge(job: HeldJobIntake, card: int) -> None:
         jobs[card] += 1
         megapixelsteps[card] += job.megapixelsteps
-        if job.dispatchable and job.running_card is None:
-            standby[card] += 1
+        if job.running_card is None:
+            waiting_count[card] += 1
+            if job.dispatchable:
+                standby[card] += 1
 
     waiting: list[HeldJobIntake] = []
     for job in held_jobs:
@@ -362,6 +367,11 @@ def card_intake_loads(
         candidates = [card for card in job.eligible_cards if card in job_budgets] or list(job_budgets)
         charge(job, min(candidates, key=fill))
     return {
-        card: CardIntakeLoad(jobs=jobs[card], megapixelsteps=megapixelsteps[card], standby_jobs=standby[card])
+        card: CardIntakeLoad(
+            jobs=jobs[card],
+            megapixelsteps=megapixelsteps[card],
+            standby_jobs=standby[card],
+            waiting_jobs=waiting_count[card],
+        )
         for card in job_budgets
     }

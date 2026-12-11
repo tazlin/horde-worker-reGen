@@ -140,9 +140,12 @@ their sum:
   own effective mode.
 - When the cards differ in models, features or limits, each card's part of both budgets counts only the
   work charged to that card. When a card is at its job budget, or paused for its megapixelstep figure,
-  pops are not scoped to it, and the other cards keep receiving pops. A card with `queue_size: 0`
-  therefore does not receive a pop for a job to wait behind its running ones. Cards with equal
+  pops are not scoped to it, and the other cards keep receiving pops. Cards with equal
   profiles share one offer and keep the summed budgets.
+- A card whose inference processes are all busy takes one standby job shortly before a running job
+  finishes, even past its job budget, so a card with one inference process or with `queue_size: 0`
+  starts its next job when the process frees. `standby_job_when_busy: false` turns this off (see
+  [the standby job](../explanation/performance_and_backpressure.md#the-standby-job)).
 - Where the cards differ, the GPUs tab's **Intake** column shows each card's state, outside the Simple
   level and when the tab is wide enough: `open` or `full` with the jobs held against the card's job
   budget, `all processes busy`, or `paused` with the seconds left and the card's megapixelsteps against

@@ -11,6 +11,7 @@ unlimited for a large class and a small class. Dispatch runs the large class on 
 
 from __future__ import annotations
 
+import statistics
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
@@ -20,10 +21,14 @@ from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopRequest, ImageGe
 from horde_worker_regen.process_management.jobs.job_popper import JobPopper
 from horde_worker_regen.process_management.simulation._canned_scenarios import GeneratingJobSource, SoakImageTemplate
 from tests.process_management.liveness._dispatch_world import (
+    _CARD_8GB,
+    _CARD_16GB,
     _CARD_24GB,
     _FLUX,
+    _SD15,
     _SDXL,
     CardSettings,
+    _CardClass,
     _DispatchWorld,
 )
 
@@ -48,8 +53,10 @@ _LARGE_TEMPLATE = SoakImageTemplate(model=_FLUX.name, width=1024, height=1024, s
 """25 effective megapixelsteps a job, a typical figure for a large-model job."""
 _SMALL_TEMPLATE = SoakImageTemplate(model=_SDXL.name, width=1024, height=1024, steps=25)
 """26 effective megapixelsteps a job."""
-_SAMPLE_SECONDS = {_FLUX.name: 12.0, _SDXL.name: 5.0}
+_SAMPLE_SECONDS = {_FLUX.name: 12.0, _SDXL.name: 5.0, _SD15.name: 5.0}
 """Sampling seconds per job of each class, so a large job outlasts two small ones."""
+_MOST_JOBS_HELD = _SUMMED_INTAKE_BUDGET + 1
+"""The summed budget plus the one standby job that the large card takes while its only lane is busy."""
 
 _BUSY_FLOOR = 0.8
 """The minimum share of the run in which a card with unlimited supply for its classes has a job in progress."""
@@ -225,7 +232,7 @@ async def test_the_popper_feeds_the_small_card_when_its_config_leaves_the_large_
     assert run.busy_share(_SMALL_CARD) >= _BUSY_FLOOR
     assert run.idle_behind_other_card_work_share(_SMALL_CARD) < 0.02
     assert _SMALL_CLASS_ONLY in run.requests, "a pop scoped to the small card lists only the small class"
-    assert run.most_jobs_held <= _SUMMED_INTAKE_BUDGET
+    assert run.most_jobs_held <= _MOST_JOBS_HELD
 
 
 async def test_the_megapixelstep_pause_runs_in_world_time() -> None:
@@ -273,7 +280,7 @@ async def test_the_large_card_is_fed_while_the_small_card_holds_a_full_queue() -
     assert run.busy_share(_LARGE_CARD) >= _BUSY_FLOOR
     assert run.busy_share(_SMALL_CARD) >= _BUSY_FLOOR
     assert run.large_jobs_run[_SMALL_CARD] == 0
-    assert run.most_jobs_held <= _SUMMED_INTAKE_BUDGET
+    assert run.most_jobs_held <= _MOST_JOBS_HELD
 
 
 async def test_a_summed_megapixelstep_pause_idles_the_large_card(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,3 +294,165 @@ async def test_a_summed_megapixelstep_pause_idles_the_large_card(monkeypatch: py
 
     assert run.busy_share(_LARGE_CARD) < 0.6
     assert run.idle_at_the_pause_share(_LARGE_CARD) > 0.9
+
+
+_ONE_LANE_TICK_SECONDS = 1.0
+_ONE_LANE_ROUND_TRIP_SECONDS = 2.0
+"""World seconds between a pop request and its response on the one-lane host."""
+_ONE_LANE_TICKS = 600
+_ONE_LANE_TEMPLATE = SoakImageTemplate(model=_SD15.name, width=512, height=512, steps=25)
+"""A job served by both cards at the world's default ``max_power``."""
+
+
+@dataclass(frozen=True)
+class _OneLaneRun:
+    """Represents how a one-lane card with ``queue_size`` 0 spent a run whose pops take a round trip."""
+
+    busy_share: float
+    """The share of ticks that ended with a job in progress on the card."""
+    jobs_run: int
+    most_jobs_held: int
+    median_wait_seconds: float
+    """The median time a job waited between its pop and its dispatch."""
+
+
+async def _one_lane_run(card: _CardClass, *, standby: bool) -> _OneLaneRun:
+    """Run a card with one lane and ``queue_size`` 0 on unlimited supply of one class, through the popper."""
+    world = _DispatchWorld(
+        card=card,
+        lane_count=1,
+        max_threads=1,
+        queue_depth=0,
+        closed_loop=True,
+        tick_seconds=_ONE_LANE_TICK_SECONDS,
+        service_contexts=True,
+    )
+    world._runtime_config.bridge_data.standby_job_when_busy = standby
+    world.attach_popper(
+        GeneratingJobSource([_ONE_LANE_TEMPLATE], seed=7),
+        round_trip_seconds=_ONE_LANE_ROUND_TRIP_SECONDS,
+    )
+    world.sample_seconds_by_job = _SecondsByModel(world)
+    busy_ticks = 0
+    most_jobs_held = 0
+    dispatched_at: dict[str, float] = {}
+    for _ in range(_ONE_LANE_TICKS):
+        await world.pop_cycle()
+        most_jobs_held = max(most_jobs_held, len(world.job_tracker.jobs_pending_inference))
+        await world.step()
+        in_progress = world.job_tracker.jobs_in_progress
+        busy_ticks += 1 if in_progress else 0
+        for job in in_progress:
+            dispatched_at.setdefault(str(job.id_), world.now)
+    waits = [dispatched - world.popped_at[job_id] for job_id, dispatched in dispatched_at.items()]
+    return _OneLaneRun(
+        busy_share=busy_ticks / _ONE_LANE_TICKS,
+        jobs_run=len(dispatched_at),
+        most_jobs_held=most_jobs_held,
+        median_wait_seconds=statistics.median(waits) if waits else 0.0,
+    )
+
+
+_ONE_LANE_CARDS = [pytest.param(_CARD_24GB, id="24gb"), pytest.param(_CARD_8GB, id="8gb")]
+
+
+@pytest.mark.parametrize("card", _ONE_LANE_CARDS)
+async def test_a_one_lane_card_takes_its_next_job_before_the_running_one_ends(card: _CardClass) -> None:
+    """A card with one lane and ``queue_size`` 0 stays busy when each pop takes a two second round trip.
+
+    The popper requests one job past the card's budget when the running job is expected to end within a
+    request's round trip plus the pop interval. The job arrives about when the lane frees, so the card holds
+    two jobs at most and a job typically waits a few seconds for its dispatch.
+    """
+    run = await _one_lane_run(card, standby=True)
+
+    assert run.busy_share >= 0.9
+    assert run.most_jobs_held <= 2
+    assert run.median_wait_seconds <= _ONE_LANE_ROUND_TRIP_SECONDS + 2 * _ONE_LANE_TICK_SECONDS
+
+
+@pytest.mark.parametrize("card", _ONE_LANE_CARDS)
+async def test_a_one_lane_card_idles_for_a_round_trip_per_job_with_the_standby_job_off(card: _CardClass) -> None:
+    """With ``standby_job_when_busy`` off, the card requests its next job only after the lane frees.
+
+    The control for the row above. Each five second job is followed by the request's round trip with the card
+    idle, and the card does not hold a second job.
+    """
+    run = await _one_lane_run(card, standby=False)
+
+    assert run.busy_share < 0.75
+    assert run.most_jobs_held == 1
+
+
+_CONTROL_TICKS = 450
+_EQUAL_CARD_SETTINGS = CardSettings(
+    lanes=2, queue_size=1, max_threads=1, max_power=64, served_models=_SMALL_CLASS_ONLY
+)
+
+
+async def _busy_shares(
+    world: _DispatchWorld,
+    cards: tuple[int | None, ...],
+    template: SoakImageTemplate,
+) -> dict[int | None, float]:
+    """Feed ``world`` one job class through the popper and return the share of ticks in which each card had a job.
+
+    A card of None stands for a single-card worker, which does not route by card.
+    """
+    world.attach_popper(GeneratingJobSource([template], seed=7))
+    world.sample_seconds_by_job = _SecondsByModel(world)
+    busy = dict.fromkeys(cards, 0)
+    for _ in range(_CONTROL_TICKS):
+        for _cycle in range(_POP_CYCLES_PER_TICK):
+            await world.pop_cycle()
+        await world.step()
+        for card in cards:
+            on_card = (
+                world.job_tracker.jobs_in_progress if card is None else world.scheduler._jobs_in_progress_on_card(card)
+            )
+            if on_card:
+                busy[card] += 1
+    return {card: ticks / _CONTROL_TICKS for card, ticks in busy.items()}
+
+
+async def test_two_equal_cards_keep_the_summed_gates_and_both_stay_busy() -> None:
+    """Two cards with one profile share a union offer and the summed intake gates, and both are fed."""
+    world = _DispatchWorld(
+        card=_CARD_16GB,
+        lane_count=4,
+        max_threads=2,
+        queue_depth=1,
+        closed_loop=True,
+        tick_seconds=_TICK_SECONDS,
+        service_contexts=True,
+        card_max_pixels=dict.fromkeys((0, 1), 4 * 1024 * 1024),
+        card_total_mb=dict.fromkeys((0, 1), _CARD_16GB.total_mb),
+        card_settings={0: _EQUAL_CARD_SETTINGS, 1: _EQUAL_CARD_SETTINGS},
+        safety_card_index=1,
+    )
+
+    shares = await _busy_shares(world, (0, 1), _SMALL_TEMPLATE)
+
+    assert world.popper is not None
+    assert world.popper._per_card_intake is False
+    assert shares[0] >= _BUSY_FLOOR
+    assert shares[1] >= _BUSY_FLOOR
+
+
+async def test_a_single_card_stays_busy_through_the_popper() -> None:
+    """One card takes every job through the summed gates, which on one card are that card's budgets."""
+    world = _DispatchWorld(
+        card=_CARD_16GB,
+        lane_count=2,
+        max_threads=1,
+        queue_depth=1,
+        closed_loop=True,
+        tick_seconds=_TICK_SECONDS,
+        service_contexts=True,
+    )
+
+    shares = await _busy_shares(world, (None,), _ONE_LANE_TEMPLATE)
+
+    assert world.popper is not None
+    assert world.popper._per_card_intake is False
+    assert shares[None] >= _BUSY_FLOOR

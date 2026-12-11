@@ -42,6 +42,12 @@ max_threads: 1
 # unused programs if you increase this value, and expect the per-card VRAM-fit cap to reduce the spawned count
 # on a card that cannot hold every configured context.
 queue_size: 1
+
+# While every inference process of a card is busy, request one job to wait behind them shortly before a running
+# job finishes, even when queue_size is 0. The card then starts its next job when a process frees. Without it a card with one inference process
+# or with queue_size 0 sits idle after every job while it requests the next one.
+# Set to false to request the next job only after a process is free.
+standby_job_when_busy: true
 # Suggested values:
 #   >64gb system RAM: 3
 #   64gb system RAM: 2

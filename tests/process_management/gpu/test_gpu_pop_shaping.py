@@ -325,7 +325,7 @@ class TestCardIntakeLoads:
 
         loads = card_intake_loads(jobs, {0: 1, 1: 3})
 
-        assert loads[0] == CardIntakeLoad(jobs=4, megapixelsteps=100, standby_jobs=2)
+        assert loads[0] == CardIntakeLoad(jobs=4, megapixelsteps=100, standby_jobs=2, waiting_jobs=3)
         assert loads[1] == CardIntakeLoad(jobs=0, megapixelsteps=0, standby_jobs=0)
 
     def test_shared_jobs_go_to_the_least_filled_card(self) -> None:
@@ -349,4 +349,4 @@ class TestCardIntakeLoads:
 
         loads = card_intake_loads(jobs, {0: 2}, submit_megapixelsteps_by_card={0: 8})
 
-        assert loads == {0: CardIntakeLoad(jobs=2, megapixelsteps=50, standby_jobs=1)}
+        assert loads == {0: CardIntakeLoad(jobs=2, megapixelsteps=50, standby_jobs=1, waiting_jobs=1)}

@@ -1606,6 +1606,7 @@ class OverviewView(Vertical):
         for issue in config.custom_model_issues:
             add_pair("Custom issue", issue, "", "")
         add_pair("Threads", str(config.max_threads), "Queue size", str(config.queue_size))
+        add_pair("Standby job", "on" if config.standby_job_when_busy else "off", "", "")
         add_pair("Max power", str(config.max_power), "Max batch", str(config.max_batch))
         add_pair("Performance", performance_mode, "Safety on GPU", "yes" if config.safety_on_gpu else "no")
         add_pair("Allows", self._allow_summary(snapshot), "", "")

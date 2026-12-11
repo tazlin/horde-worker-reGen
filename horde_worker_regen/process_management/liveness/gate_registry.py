@@ -508,7 +508,8 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         ),
         released_by=(
             "a queued job dispatching or completing, which drops the depth below the configured maximum; a "
-            "full queue is a legitimate hold only while it moves"
+            "full queue is a legitimate hold only while it moves. A card whose inference processes are all "
+            "busy takes one standby job past the depth when a running job is about to finish"
         ),
         bound_seconds=None,
         bound_source="",
@@ -593,7 +594,10 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
             "no inference process is available to take work, which on cards with different profiles means every "
             "card either has no free inference process or holds its own job budget"
         ),
-        released_by="an inference process becoming available, whether by finishing work or by being respawned",
+        released_by=(
+            "an inference process becoming available, whether by finishing work or by being respawned, or a "
+            "running job coming within the standby lead of its end"
+        ),
         bound_seconds=None,
         bound_source="",
         backstop=("the recovery coordinator's pool escalation, and " + _POP_GATE_WEDGE_BACKSTOP),

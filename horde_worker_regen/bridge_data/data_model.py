@@ -666,6 +666,15 @@ class reGenBridgeData(CombinedHordeBridgeData):
     wholesale, so the single-GPU and homogeneous cases need no entries at all.
     """
 
+    standby_job_when_busy: bool = True
+    """Whether a busy card may request one more job shortly before a running job finishes.
+
+    While every inference process of a card runs a job and the card does not have a job waiting, the worker
+    requests one more job from the horde when the job closest to finishing is expected to end within a pop
+    request's round trip plus the pop interval. The card then starts its next job when the process frees, with
+    the request already made. Set to False to request the next job only after a process is free.
+    """
+
     gpu_pop_balance_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     """Local-queue imbalance fraction that prioritizes the next pop for one under-fed card.
 

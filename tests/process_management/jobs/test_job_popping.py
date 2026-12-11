@@ -4099,6 +4099,39 @@ class TestPerCardIntake:
         assert elapsed[0].gate is None, "an elapsed pause reads as open until a cycle starts the next one"
         assert popper._pop_throttler._card_pause_started == timers, "reading does not end or clear a pause"
 
+    async def test_a_card_due_a_standby_job_is_targeted_ahead_of_the_rotation(self) -> None:
+        """A busy card whose job is about to end gets the pop, although its budget and megapixelsteps are spent."""
+        job_tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=0,
+            job_tracker=job_tracker,
+            session=session,
+            card_budgets={0: 15, 1: 15},
+        )
+        # Both cards serve the running job's model, so imbalance targeting does not pick the idle card.
+        running = make_job_pop_response(model="small-model", width=1024, height=1024, ddim_steps=25)
+        await self._hold_jobs_past_the_warm_up(job_tracker, [running])
+        await job_tracker.mark_inference_started(running, device_index=0)
+        popper._process_map[0].last_process_state = HordeProcessState.INFERENCE_STARTING
+        popper._lane_free_estimate = lambda card: 1.0 if card == 0 else None
+        # The rotation alone would scope every other pop to the idle card.
+        assert popper._cards_due_a_standby_job(popper._card_intake_loads()) == {0}, "precondition"
+
+        messages: list[str] = []
+        sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="DEBUG")
+        try:
+            for _ in range(2):
+                popper._state.last_job_pop_time = 0.0
+                await popper.api_job_pop(urgent=True)
+        finally:
+            logger.remove(sink_id)
+
+        scoped = [message for message in messages if message.startswith("Card-scoped pop: selecting card")]
+        assert session.submit_request.await_count == 2
+        assert len(scoped) == 2
+        assert all("selecting card 0 due to a standby job" in message for message in scoped)
+
     async def test_the_summed_gates_hold_the_same_queue(self) -> None:
         """Without per-card budgets the same two large jobs pause every pop, since they are over the summed budget."""
         job_tracker = JobTracker()
@@ -4179,3 +4212,122 @@ class TestPerCardIntake:
 
         assert [popper._next_card_scoped_pop({0, 2}) for _ in range(4)] == [0, 2, 0, 2]
         assert [popper._next_card_scoped_pop() for _ in range(3)] == [0, 1, 2]
+
+
+class TestTimedStandbyJob:
+    """A card whose inference processes are all busy takes one job past its budget shortly before one frees."""
+
+    @staticmethod
+    async def _one_lane_popper(
+        *,
+        remaining: float | None,
+        standby_job_when_busy: bool = True,
+        waiting_job: bool = False,
+    ) -> tuple[JobPopper, Mock]:
+        """Build a popper over one busy inference process with ``queue_size`` 0 and one job running on it.
+
+        ``remaining`` is the scheduler's estimate of the running job's sampling seconds left.
+        """
+        job_tracker = JobTracker()
+        await job_tracker.increment_jobs_completed()
+        running = make_job_pop_response(model="stable_diffusion")
+        await job_tracker.record_popped_job(running)
+        await job_tracker.mark_inference_started(running)
+        if waiting_job:
+            await job_tracker.record_popped_job(make_job_pop_response(model="stable_diffusion"))
+        session = Mock()
+        session.submit_request = AsyncMock(return_value=RequestErrorResponse(message="no jobs"))
+        bridge_data = make_mock_bridge_data(
+            image_models_to_load=["stable_diffusion"],
+            queue_size=0,
+            max_threads=1,
+            standby_job_when_busy=standby_job_when_busy,
+        )
+        popper = _make_popper(
+            state=WorkerState(last_job_pop_time=0.0),
+            process_map=ProcessMap(
+                {
+                    0: make_mock_process_info(0, state=HordeProcessState.INFERENCE_STARTING),
+                    10: make_mock_process_info(10, model_name=None, process_type=HordeProcessType.SAFETY),
+                },  # type: ignore[arg-type]
+            ),
+            job_tracker=job_tracker,
+            horde_client_session=session,
+            bridge_data=bridge_data,
+        )
+        popper._lane_free_estimate = lambda _card: remaining
+        return popper, session
+
+    async def test_a_request_goes_out_when_the_running_job_ends_within_the_lead(self) -> None:
+        """One second left is inside the lead of a seeded round trip plus the pop interval."""
+        popper, session = await self._one_lane_popper(remaining=1.0)
+        assert popper.standby_pop_lead_seconds() > 1.0
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.await_count == 1
+
+    async def test_the_queue_stays_full_while_the_running_job_has_longer_left(self) -> None:
+        """A job with a minute left does not bring a standby job in early."""
+        popper, session = await self._one_lane_popper(remaining=60.0)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.await_count == 0
+        assert popper._state.last_pop_gate == "queue_full"
+
+    async def test_the_queue_stays_full_without_an_estimate(self) -> None:
+        """A running job without a trusted rate does not count as about to finish."""
+        popper, session = await self._one_lane_popper(remaining=None)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.await_count == 0
+        assert popper._state.last_pop_gate == "queue_full"
+
+    async def test_the_setting_turns_the_standby_job_off(self) -> None:
+        """With ``standby_job_when_busy`` off the card is held at its budget, however little the job has left."""
+        popper, session = await self._one_lane_popper(remaining=0.0, standby_job_when_busy=False)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.await_count == 0
+        assert popper._state.last_pop_gate == "queue_full"
+
+    async def test_a_card_with_a_waiting_job_does_not_take_a_second(self) -> None:
+        """The allowance is one job, so a job already waiting for the card stops the standby request."""
+        popper, session = await self._one_lane_popper(remaining=0.0, waiting_job=True)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.await_count == 0
+        assert popper._state.last_pop_gate == "queue_full"
+
+    async def test_the_lead_follows_the_measured_round_trip(self) -> None:
+        """The lead is the smoothed send-to-response time plus the pop interval."""
+        popper, _session = await self._one_lane_popper(remaining=None)
+        interval = popper._pop_throttler.current_pop_frequency
+        seeded = popper.standby_pop_lead_seconds()
+
+        popper._note_pop_round_trip(4.0)
+        first = popper.standby_pop_lead_seconds()
+        popper._note_pop_round_trip(2.0)
+        second = popper.standby_pop_lead_seconds()
+
+        assert seeded == pytest.approx(1.0 + interval)
+        assert first == pytest.approx(4.0 + interval)
+        assert second == pytest.approx(3.6 + interval)
+
+    async def test_a_sent_request_is_timed(self) -> None:
+        """The popper records the round trip of a request that reaches the horde.
+
+        Here the round trip is zero seconds on a fixed clock.
+        """
+        popper, _session = await self._one_lane_popper(remaining=1.0)
+        popper._clock = lambda: 500.0
+        popper._pop_throttler._clock = lambda: 500.0
+        assert popper._pop_round_trip_seconds is None
+
+        await popper.api_job_pop(urgent=True)
+
+        assert popper._pop_round_trip_seconds == 0.0

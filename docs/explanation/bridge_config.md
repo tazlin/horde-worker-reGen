@@ -195,6 +195,17 @@ effective config, as the ceiling; the `max_threads` share accounts for the fact
 that jobs "in progress" still occupy the pending stage (dual presence), so the
 budget reads as "running plus buffered" per card.
 
+`standby_job_when_busy` (default `true`) lets a card whose inference processes
+are all busy take one job to wait behind them, even past that budget. While
+every inference process of a card runs a job and the card does not have a job
+waiting, the worker requests one more job when the running job closest to
+finishing is expected to end within a pop request's round trip plus the pop
+interval. The card then starts its next job when the process frees. This matters most on a card with
+one inference process or with `queue_size: 0`, which otherwise sits idle for a
+request's round trip after every job. Set it to `false` to request the next job
+only after a process is free. See
+[Performance and backpressure](performance_and_backpressure.md#the-standby-job).
+
 ### Process count
 
 How many inference processes the worker spawns is not a single setting; it is
