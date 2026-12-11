@@ -209,7 +209,12 @@ class PopThrottler:
             standby_jobs: How many of the card's jobs could be dispatched to a free lane.
             config: The card's effective config.
         """
-        if (config.queue_size > 0 and standby_jobs < 1) or pending <= budget:
+        if not self.card_megapixelstep_pause_applies(
+            pending=pending,
+            budget=budget,
+            standby_jobs=standby_jobs,
+            config=config,
+        ):
             self._card_pause_started.pop(card, None)
             return False
         seconds_to_wait = self._megapixelstep_wait_seconds(pending, config)
@@ -227,6 +232,21 @@ class PopThrottler:
             return True
         self._card_pause_started.pop(card, None)
         return False
+
+    @staticmethod
+    def card_megapixelstep_pause_applies(
+        *,
+        pending: int,
+        budget: int,
+        standby_jobs: int,
+        config: reGenBridgeData,
+    ) -> bool:
+        """Return whether a card's figures call for a megapixelstep pause.
+
+        The card is over its budget, and it holds a standby job or its queue size is zero. The pause timer
+        is separate. This check does not read or move it.
+        """
+        return pending > budget and not (config.queue_size > 0 and standby_jobs < 1)
 
     def card_megapixelstep_wait_remaining(
         self,

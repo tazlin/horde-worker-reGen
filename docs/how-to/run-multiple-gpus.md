@@ -143,6 +143,13 @@ their sum:
   pops are not scoped to it, and the other cards keep receiving pops. A card with `queue_size: 0`
   therefore does not receive a pop for a job to wait behind its running ones. Cards with equal
   profiles share one offer and keep the summed budgets.
+- Where the cards differ, the GPUs tab's **Intake** column shows each card's state, outside the Simple
+  level and when the tab is wide enough: `open` or `full` with the jobs held against the card's job
+  budget, `all processes busy`, or `paused` with the seconds left and the card's megapixelsteps against
+  its megapixelstep budget. `open` means that no per-card gate holds the card. A worker-wide gate can
+  still hold every pop. The log has a line each time a card's pause of more than two seconds starts. To
+  let a paused card hold more work, raise that card's performance mode in `gpu_overrides`. To let a full
+  card hold more jobs, raise its `queue_size`, which also starts one more inference process on that card.
 - The **concurrent-sampling ceiling** (how many jobs may sample at once across the whole worker) is the sum
   of every card's `max_threads`. Eight cards at `max_threads: 1` run 8 concurrent jobs, not 1.
 - A model busy sampling on one card may be **loaded a second time onto an idle card** when queued demand

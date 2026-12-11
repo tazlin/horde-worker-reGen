@@ -1595,6 +1595,25 @@ class CardSnapshot(BaseModel):
     """Configured models this card can only run below the configured ``max_power``, mapped to the largest
     ``max_power`` that fits. Pops that include one of them ask for jobs no larger than that."""
 
+    intake_counted_per_card: bool = False
+    """Whether the worker counts intake per card, which it does on cards with different profiles when model
+    metadata and per-card megapixelstep budgets are set. The intake fields below are set only then."""
+    intake_gate: str | None = None
+    """The per-card pop gate that holds this card's intake (``queue_full``, ``no_inference_process`` or
+    ``megapixelstep_wait``), or None while no per-card gate holds it. A worker-wide gate can still hold every
+    pop."""
+    intake_jobs: int = 0
+    """The held jobs charged to this card, running jobs included."""
+    intake_job_budget: int = 0
+    """This card's job budget, its ``queue_size`` plus its ``max_threads``."""
+    intake_megapixelsteps: int = 0
+    """The megapixelsteps of the held work charged to this card, plus a fixed charge for each of its jobs that
+    awaits submit."""
+    intake_megapixelstep_budget: int = 0
+    """This card's megapixelstep budget, from its performance mode."""
+    intake_pause_remaining_seconds: float | None = None
+    """Seconds left of this card's megapixelstep pause, or None while the card is not paused."""
+
     @property
     def vram_headroom_fraction(self) -> float | None:
         """Free VRAM as a fraction of this card's total (0.0-1.0), or None when either figure is unknown."""

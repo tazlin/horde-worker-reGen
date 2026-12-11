@@ -169,7 +169,7 @@ from horde_worker_regen.process_management.jobs.alchemy_popper import (
     AlchemyFormStatus,
 )
 from horde_worker_regen.process_management.jobs.image_coordinator import ImageGenerationCoordinator
-from horde_worker_regen.process_management.jobs.job_popper import JobPopper
+from horde_worker_regen.process_management.jobs.job_popper import CardIntakeStatus, JobPopper
 from horde_worker_regen.process_management.jobs.job_submitter import JobSubmitter
 from horde_worker_regen.process_management.jobs.job_tracker import JobStage, JobTracker, PostProcessingFaultCause
 from horde_worker_regen.process_management.jobs.text_generation_coordinator import (
@@ -653,6 +653,21 @@ def _resolve_inference_concurrency(
     if gpu_sampling_lease_enabled:
         return max_inference_processes, lease_slots
     return max_concurrent_inference_processes, lease_slots
+
+
+def _card_intake_snapshot_fields(status: CardIntakeStatus | None) -> dict[str, bool | int | float | str | None]:
+    """Return the ``CardSnapshot`` intake fields for one card, or an empty dict without per-card intake."""
+    if status is None:
+        return {}
+    return {
+        "intake_counted_per_card": True,
+        "intake_gate": status.gate,
+        "intake_jobs": status.jobs,
+        "intake_job_budget": status.job_budget,
+        "intake_megapixelsteps": status.megapixelsteps,
+        "intake_megapixelstep_budget": status.megapixelstep_budget,
+        "intake_pause_remaining_seconds": status.pause_remaining_seconds,
+    }
 
 
 def _performance_mode_megapixelsteps(config: reGenBridgeData) -> int:
@@ -8749,6 +8764,7 @@ class HordeWorkerProcessManager:
         single-GPU host), so the single-card figure equals the worker-wide one.
         """
         multi_gpu = len(self._card_runtimes) > 1
+        intake_status = self._job_popper.card_intake_status(now=time.time())
         cards: list[CardSnapshot] = []
         for device_index, card_runtime in sorted(self._card_runtimes.items()):
             fault_key = device_index if multi_gpu else None
@@ -8826,7 +8842,7 @@ class HordeWorkerProcessManager:
                     worst_fault_streak=worst_fault_streak,
                     unserviceable_models=unserviceable_models,
                     constrained_models=constrained_models,
-                ),
+                ).model_copy(update=_card_intake_snapshot_fields(intake_status.get(device_index))),
             )
         return cards
 

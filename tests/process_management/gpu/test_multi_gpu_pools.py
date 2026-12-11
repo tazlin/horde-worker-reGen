@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import dataclasses
 
-from horde_worker_regen.process_management.process_manager import SystemResources
+from horde_worker_regen.process_management.ipc.supervisor_channel import CardSnapshot
+from horde_worker_regen.process_management.jobs.job_popper import CardIntakeStatus
+from horde_worker_regen.process_management.process_manager import SystemResources, _card_intake_snapshot_fields
 from horde_worker_regen.process_management.resources.device_info import TorchDeviceInfo, TorchDeviceMap
 from tests.process_management.conftest import (
     make_mock_bridge_data,
@@ -130,6 +132,44 @@ class TestProcessCountCapIntegration:
         )
         assert manager._card_runtimes[0].target_process_count == 2
         assert manager.max_inference_processes == 2
+
+
+class TestCardIntakeSnapshot:
+    """A card snapshot includes the card's intake state only where intake is counted per card."""
+
+    def test_cards_with_equal_profiles_report_no_per_card_intake(self) -> None:
+        """Two cards with one config keep the summed gates, so their snapshots leave the intake fields unset."""
+        manager = make_testable_process_manager(
+            system_resources=_system_resources((0, 16, "cuda"), (1, 16, "cuda")),
+            mp_primitives=make_test_mp_primitives(device_indices=(0, 1)),
+        )
+
+        cards = manager._build_card_snapshots()
+
+        assert manager._job_popper._per_card_intake is False
+        assert [card.device_index for card in cards] == [0, 1]
+        assert [card.intake_counted_per_card for card in cards] == [False, False]
+        assert [card.intake_gate for card in cards] == [None, None]
+
+    def test_a_card_status_fills_the_snapshot_fields(self) -> None:
+        """Each figure of a popper status is copied to the matching snapshot field."""
+        status = CardIntakeStatus(
+            gate="megapixelstep_wait",
+            jobs=2,
+            job_budget=3,
+            megapixelsteps=52,
+            megapixelstep_budget=15,
+            pause_remaining_seconds=12.5,
+        )
+
+        card = CardSnapshot(device_index=1).model_copy(update=_card_intake_snapshot_fields(status))
+
+        assert card.intake_counted_per_card is True
+        assert card.intake_gate == "megapixelstep_wait"
+        assert (card.intake_jobs, card.intake_job_budget) == (2, 3)
+        assert (card.intake_megapixelsteps, card.intake_megapixelstep_budget) == (52, 15)
+        assert card.intake_pause_remaining_seconds == 12.5
+        assert _card_intake_snapshot_fields(None) == {}
 
 
 class TestMegapixelstepBudgetScaling:

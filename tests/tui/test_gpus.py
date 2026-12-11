@@ -235,3 +235,63 @@ def test_per_card_health_summarizes_a_healthy_fleet() -> None:
     assert len(summary) == 1
     assert summary[0].status is HealthStatus.OK
     assert "2 cards healthy" in summary[0].detail
+
+
+def test_intake_column_shows_each_cards_gate_and_figures() -> None:
+    """On a worker that counts intake per card, the Intake column gives each card's state and the figures behind it."""
+    feeding = _card(0).model_copy(
+        update={"intake_counted_per_card": True, "intake_jobs": 1, "intake_job_budget": 3},
+    )
+    paused = _card(1).model_copy(
+        update={
+            "intake_counted_per_card": True,
+            "intake_gate": "megapixelstep_wait",
+            "intake_jobs": 2,
+            "intake_job_budget": 3,
+            "intake_megapixelsteps": 52,
+            "intake_megapixelstep_budget": 15,
+            "intake_pause_remaining_seconds": 12.4,
+        },
+    )
+    full = _card(2).model_copy(
+        update={
+            "intake_counted_per_card": True,
+            "intake_gate": "queue_full",
+            "intake_jobs": 1,
+            "intake_job_budget": 1,
+        },
+    )
+    busy = _card(3).model_copy(
+        update={
+            "intake_counted_per_card": True,
+            "intake_gate": "no_inference_process",
+            "intake_jobs": 1,
+            "intake_job_budget": 2,
+        },
+    )
+
+    out = _render(
+        GpusView()._render_table(_snapshot([feeding, paused, full, busy]), detailed=False, available_width=240),
+        width=240,
+    )
+
+    assert "Intake" in out
+    assert "open, 1/3 jobs" in out
+    assert "paused 12s, 52/15 megapixelsteps" in out
+    assert "full, 1/1 jobs" in out
+    assert "all processes busy, 1/2 jobs" in out
+
+
+def test_the_intake_column_is_left_out_where_no_card_reports_an_intake_state() -> None:
+    """Without a per-card intake state the table keeps its columns and the widths at which they appear."""
+    view = GpusView()
+    plain = _snapshot([_card(0), _card(1)])
+    counted = _snapshot([_card(0).model_copy(update={"intake_counted_per_card": True}), _card(1)])
+
+    without = _render(view._render_table(plain, detailed=False, available_width=110), width=240)
+    with_intake = _render(view._render_table(counted, detailed=False, available_width=240), width=240)
+
+    assert "Intake" not in without
+    assert "Max jobs" in without, "the wide columns still appear at the width they appeared at before"
+    assert "Intake" in with_intake
+    assert "open, 0/0 jobs" in with_intake

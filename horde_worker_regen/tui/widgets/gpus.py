@@ -128,6 +128,30 @@ def _duty_cell(row: _CardRow) -> Text:
     return Text(mini_bar(fraction, 8), style="green")
 
 
+def _intake_cell(row: _CardRow) -> Text:
+    """The Intake cell: whether pops can feed this card, and the gate and figures that hold it when not.
+
+    A dash where the worker counts intake across the whole queue, as on one card, on cards with equal
+    profiles, or without model metadata.
+    """
+    card = row.card
+    if not card.intake_counted_per_card:
+        return Text("-", style="grey50")
+    held = f"{card.intake_jobs}/{card.intake_job_budget} jobs"
+    if card.intake_gate == "megapixelstep_wait":
+        remaining = card.intake_pause_remaining_seconds
+        seconds = f" {remaining:.0f}s" if remaining is not None else ""
+        return Text(
+            f"paused{seconds}, {card.intake_megapixelsteps}/{card.intake_megapixelstep_budget} megapixelsteps",
+            style="yellow",
+        )
+    if card.intake_gate == "queue_full":
+        return Text(f"full, {held}", style="yellow")
+    if card.intake_gate == "no_inference_process":
+        return Text(f"all processes busy, {held}", style="grey70")
+    return Text(f"open, {held}", style="green")
+
+
 def _residency_cell(row: _CardRow) -> Text:
     """The Residency cell: the whole-card residency model and phase held on this card, or a dash."""
     card = row.card
@@ -162,6 +186,20 @@ _CARD_COLUMNS: list[ColumnSpec[_CardRow]] = [
     ColumnSpec("Faults", DensityTier.DETAILS, _faults_cell, min_width=14, no_wrap=True),
 ]
 """The per-card table's columns, tagged by the density tier at which each appears."""
+
+_INTAKE_COLUMN: ColumnSpec[_CardRow] = ColumnSpec("Intake", DensityTier.WIDE, _intake_cell, min_width=34, no_wrap=True)
+"""The Intake column, added to the table only on a worker that counts intake per card."""
+
+
+def _card_columns(snapshot: WorkerStateSnapshot) -> list[ColumnSpec[_CardRow]]:
+    """Return the table's columns, with the Intake column before Residency where a card reports an intake state.
+
+    The column is left out elsewhere, so the other columns keep the widths at which they appear.
+    """
+    if not any(card.intake_counted_per_card for card in snapshot.per_card):
+        return _CARD_COLUMNS
+    position = next(index for index, column in enumerate(_CARD_COLUMNS) if column.header == "Residency")
+    return [*_CARD_COLUMNS[:position], _INTAKE_COLUMN, *_CARD_COLUMNS[position:]]
 
 
 class GpusView(VerticalScroll):
@@ -264,7 +302,7 @@ class GpusView(VerticalScroll):
     ) -> RenderableType:
         """Build the per-card table whose columns shed to fit ``available_width``."""
         layout = select_columns(
-            _CARD_COLUMNS,
+            _card_columns(snapshot),
             ceiling=intent_ceiling(detailed, simple=simple),
             available_width=available_width,
         )

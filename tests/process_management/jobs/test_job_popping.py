@@ -4060,6 +4060,45 @@ class TestPerCardIntake:
         gates = popper._card_intake_gates(extra_allowance=0, megapixelstep_wait=False)
         assert gates[1] is None
 
+    async def test_the_status_for_the_dashboard_names_each_cards_gate_and_figures(self) -> None:
+        """Reading the status does not move a pause timer, and after a cycle the paused card reads as paused."""
+        now = [90_000.0]
+        job_tracker = JobTracker()
+        popper = self._two_card_popper(
+            large_card_queue_size=2,
+            job_tracker=job_tracker,
+            session=self._session(),
+            card_budgets={0: 15, 1: 15},
+        )
+        popper._clock = lambda: now[0]
+        popper._pop_throttler._clock = lambda: now[0]
+        large_jobs = [
+            make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)
+        ]
+        await self._hold_jobs_past_the_warm_up(job_tracker, large_jobs)
+        assert popper.card_intake_status(now=now[0])[0].gate is None, "reading the status does not start a pause"
+        assert popper._pop_throttler._card_pause_started == {}
+
+        await popper.api_job_pop(urgent=True)
+        now[0] += 5.0
+        status = popper.card_intake_status(now=now[0])
+
+        assert status[0].gate == "megapixelstep_wait"
+        assert (status[0].jobs, status[0].job_budget) == (2, 3)
+        assert status[0].megapixelsteps > status[0].megapixelstep_budget == 15
+        assert status[0].pause_remaining_seconds is not None
+        assert status[0].pause_remaining_seconds > 0
+        assert status[1].gate is None
+        assert (status[1].jobs, status[1].job_budget, status[1].megapixelsteps) == (0, 3, 0)
+        assert status[1].pause_remaining_seconds is None
+
+        timers = dict(popper._pop_throttler._card_pause_started)
+        now[0] += 1_000.0
+        elapsed = popper.card_intake_status(now=now[0])
+
+        assert elapsed[0].gate is None, "an elapsed pause reads as open until a cycle starts the next one"
+        assert popper._pop_throttler._card_pause_started == timers, "reading does not end or clear a pause"
+
     async def test_the_summed_gates_hold_the_same_queue(self) -> None:
         """Without per-card budgets the same two large jobs pause every pop, since they are over the summed budget."""
         job_tracker = JobTracker()
@@ -4114,6 +4153,7 @@ class TestPerCardIntake:
         )
 
         assert one_card._per_card_intake is False
+        assert one_card.card_intake_status(now=0.0) == {}
 
     def test_cards_with_equal_profiles_keep_the_worker_wide_gates(self) -> None:
         """Two cards with one config share a union offer, which cannot be scoped, so they keep the summed gates."""

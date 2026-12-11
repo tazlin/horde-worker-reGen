@@ -457,6 +457,21 @@ def _serviceability_held_back_models(
     return held_back
 
 
+@dataclasses.dataclass(frozen=True)
+class CardIntakeStatus:
+    """Represents one card's intake state on a worker that counts intake per card."""
+
+    gate: str | None
+    """The per-card pop gate that holds the card's intake, or None while no per-card gate holds it."""
+    jobs: int
+    """The held jobs charged to the card, running jobs included."""
+    job_budget: int
+    megapixelsteps: int
+    megapixelstep_budget: int
+    pause_remaining_seconds: float | None
+    """Seconds left of the card's megapixelstep pause, or None while the card is not paused."""
+
+
 class JobPopper:
     """Owns job pop logic: requesting new jobs from the API and downloading source images."""
 
@@ -927,7 +942,13 @@ class JobPopper:
         config = self._card_runtimes[card].config
         return config.queue_size + config.max_threads
 
-    def _card_intake_gates(self, *, extra_allowance: int, megapixelstep_wait: bool) -> dict[int, PopGate | None]:
+    def _card_intake_gates(
+        self,
+        *,
+        extra_allowance: int,
+        megapixelstep_wait: bool,
+        loads: dict[int, CardIntakeLoad] | None = None,
+    ) -> dict[int, PopGate | None]:
         """Return the gate that holds each card's intake, or None for a card that a pop may be scoped to.
 
         The per-card form of three worker-wide gates, checked per card in their order: the card's job count
@@ -938,8 +959,10 @@ class JobPopper:
             extra_allowance: Extra jobs each card may hold past its budget, for an idle-fill pop.
             megapixelstep_wait: Whether to check the megapixelstep pause. The check starts and ends each
                 card's pause timer, so only the pop cycle passes True, once per cycle.
+            loads: The cards' loads when the caller has already computed them.
         """
-        loads = self._card_intake_loads()
+        if loads is None:
+            loads = self._card_intake_loads()
         budgets = self._job_tracker.card_megapixelstep_budgets
         gates: dict[int, PopGate | None] = {}
         for card in sorted(self._card_runtimes):
@@ -1646,6 +1669,48 @@ class JobPopper:
             is not None
         ]
         return min(remaining) if remaining else None
+
+    def card_intake_status(self, *, now: float) -> dict[int, CardIntakeStatus]:
+        """Return each card's intake state for the dashboard, or an empty dict without per-card intake.
+
+        It does not start, end or clear a card's megapixelstep pause, since only the pop cycle may move a
+        pause timer. A card that no other per-card gate holds reads as paused while its pause timer runs and
+        its figures still call for a pause.
+        """
+        if not self._per_card_intake:
+            return {}
+        loads = self._card_intake_loads()
+        gates = self._card_intake_gates(extra_allowance=0, megapixelstep_wait=False, loads=loads)
+        budgets = self._job_tracker.card_megapixelstep_budgets
+        status: dict[int, CardIntakeStatus] = {}
+        for card, runtime in self._card_runtimes.items():
+            gate = gates[card]
+            remaining: float | None = None
+            if gate is None:
+                remaining = self._pop_throttler.card_megapixelstep_wait_remaining(
+                    card,
+                    pending=loads[card].megapixelsteps,
+                    config=runtime.config,
+                    now=now,
+                )
+                if not self._pop_throttler.card_megapixelstep_pause_applies(
+                    pending=loads[card].megapixelsteps,
+                    budget=budgets[card],
+                    standby_jobs=loads[card].standby_jobs,
+                    config=runtime.config,
+                ):
+                    remaining = None
+                if remaining is not None:
+                    gate = PopGate.MEGAPIXELSTEP_WAIT
+            status[card] = CardIntakeStatus(
+                gate=str(gate) if gate is not None else None,
+                jobs=loads[card].jobs,
+                job_budget=self._card_job_budget(card),
+                megapixelsteps=loads[card].megapixelsteps,
+                megapixelstep_budget=budgets[card],
+                pause_remaining_seconds=remaining,
+            )
+        return status
 
     def set_max_inference_processes(self, max_inference_processes: int) -> None:
         """Mutate the cached worker-wide inference ceiling after the per-card targets change at runtime.
