@@ -1104,6 +1104,199 @@ def render_idle_attribution(attribution: IdleAttribution | None) -> list[str]:
     return out
 
 
+class CardState(StrEnum):
+    """What one card was doing at a stats sample, in order of precedence."""
+
+    SAMPLING = "sampling"
+    WORKING = "a process loading or preparing"
+    """The card does not have a sampling process, and one of its processes is in a state other than
+    ``WAITING_FOR_JOB``."""
+    IDLE_OWN_WORK = "idle with a job of its own queued"
+    IDLE_OTHER_CARDS_WORK = "idle with only other cards' jobs queued"
+    IDLE_EMPTY_QUEUE = "idle with nothing queued"
+
+
+_IDLE_LANE_STATE = "WAITING_FOR_JOB"
+_NO_CARD_GATE = "no per-card gate"
+"""The sample has an entry for the card, and the entry's gate is null."""
+_GATE_NOT_RECORDED = "not recorded"
+"""The sample does not have a ``card_intake`` entry for the card.
+
+An older stats file omits the field, and a worker that sums its intake gates writes an empty list."""
+
+
+@dataclass
+class CardDuty:
+    """Represents one card's seconds in each state over a stats session.
+
+    It also holds the card's intake gates while it idled behind other cards' jobs.
+    """
+
+    device_index: int
+    processes: list[int]
+    """The inference processes placed on this card by the log's dispatch lines."""
+    state_seconds: dict[str, float] = field(default_factory=dict)
+    """Seconds by :class:`CardState` value."""
+    starved_gate_seconds: dict[str, float] = field(default_factory=dict)
+    """The ``idle with only other cards' jobs queued`` seconds by the card's intake gate at the sample."""
+
+    @property
+    def window_seconds(self) -> float:
+        """The total seconds covered by the states."""
+        return sum(self.state_seconds.values())
+
+
+def _lane_cards(log_lines: list[str], jobs: list[dict[str, Any]]) -> dict[int, int]:
+    """Return each inference process's card, from the dispatch lines paired with the jobs' recorded cards.
+
+    The stats stream does not say which card a process is on. A dispatch line gives the job and the process,
+    and the job's record gives the card, so each process gets the card on which most of its jobs ran. Only this
+    session's `job_completed` records match, so dispatch lines from another session in the same log are
+    ignored.
+    """
+    job_cards = {
+        job["job_id"][:8].lower(): job["device_index"]
+        for job in jobs
+        if isinstance(job.get("job_id"), str) and isinstance(job.get("device_index"), int)
+    }
+    cards_by_process: dict[int, list[int]] = {}
+    pattern = SIGNATURES["inference_dispatched"].pattern
+    for line in log_lines:
+        if "Starting inference for job" not in line or (match := pattern.search(line)) is None:
+            continue
+        card = job_cards.get(match.group("job").lower())
+        if card is not None:
+            cards_by_process.setdefault(int(match.group("process")), []).append(card)
+    return {process: statistics.mode(cards) for process, cards in cards_by_process.items()}
+
+
+def _queue_spans(jobs: list[dict[str, Any]]) -> list[tuple[float, float, int | None]]:
+    """Return each job's pop time, dispatch time and card, ordered by pop time.
+
+    A job without a dispatch stamp is left out, because its record does not say when it left the queue.
+    """
+    spans: list[tuple[float, float, int | None]] = []
+    for job in jobs:
+        popped = job.get("time_popped")
+        stages = job.get("stage_timestamps")
+        dispatched = stages.get(_DISPATCH_STAGE) if isinstance(stages, dict) else None
+        if isinstance(popped, int | float) and isinstance(dispatched, int | float) and dispatched > popped:
+            card = job.get("device_index")
+            spans.append((float(popped), float(dispatched), card if isinstance(card, int) else None))
+    spans.sort(key=lambda span: span[0])
+    return spans
+
+
+def _card_intake_gate(sample: dict[str, Any], card: int) -> str:
+    """Return the per-card intake gate recorded in ``sample`` for ``card``."""
+    entries = sample.get("card_intake")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("device_index") == card:
+                return str(entry.get("gate") or _NO_CARD_GATE)
+    return _GATE_NOT_RECORDED
+
+
+def summarize_card_duty(
+    samples: list[dict[str, Any]],
+    log_lines: list[str],
+    jobs: list[dict[str, Any]],
+) -> list[CardDuty]:
+    """Split a stats session's time by state for each card of a multi-card worker.
+
+    Each sample is weighted by the gap to the next one, capped at :data:`_IDLE_SAMPLE_WEIGHT_CAP_SECONDS`. A
+    card with a sampling process is sampling. Otherwise the card is working when one of its processes is in
+    any state other than waiting. An idle card's time is split by the jobs queued at the sample, from each
+    job's pop and dispatch stamps: a job of its own, only jobs that later ran on other cards, or nothing. A
+    queued job without a recorded card counts as the card's own. The seconds behind other cards' jobs are also
+    split by the card's intake gate, from the sample's ``card_intake`` field.
+
+    Args:
+        samples: The session's ``stats_sample`` payloads.
+        log_lines: The log, whose dispatch lines place each process on a card. It need not hold the
+            session's start, so a capture that begins mid-session is enough.
+        jobs: The session's ``job_completed`` payloads.
+
+    Returns:
+        One entry per card, ordered by card. Empty when the log places the processes on fewer than two cards.
+    """
+    lane_cards = _lane_cards(log_lines, jobs)
+    cards = sorted(set(lane_cards.values()))
+    if len(cards) < 2:
+        return []
+    duties = {
+        card: CardDuty(
+            device_index=card,
+            processes=sorted(process for process, lane_card in lane_cards.items() if lane_card == card),
+        )
+        for card in cards
+    }
+    stamped = sorted(
+        (
+            (float(sample["timestamp"]), sample)
+            for sample in samples
+            if isinstance(sample.get("timestamp"), int | float)
+        ),
+        key=lambda entry: entry[0],
+    )
+    spans = _queue_spans(jobs)
+    next_span = 0
+    queued: list[tuple[float, float, int | None]] = []
+    for index, (stamp, sample) in enumerate(stamped):
+        weight = (
+            min(_IDLE_SAMPLE_WEIGHT_CAP_SECONDS, max(0.0, stamped[index + 1][0] - stamp))
+            if index + 1 < len(stamped)
+            else _LAST_SAMPLE_WEIGHT_SECONDS
+        )
+        while next_span < len(spans) and spans[next_span][0] <= stamp:
+            queued.append(spans[next_span])
+            next_span += 1
+        queued = [span for span in queued if span[1] > stamp]
+        queued_cards = {span[2] for span in queued}
+        lane_states = _inference_lane_states(sample)
+        for card, duty in duties.items():
+            states = {lane_states[process] for process in duty.processes if process in lane_states}
+            if states & _SAMPLING_LANE_STATES:
+                state = CardState.SAMPLING
+            elif states - {_IDLE_LANE_STATE}:
+                state = CardState.WORKING
+            elif not queued:
+                state = CardState.IDLE_EMPTY_QUEUE
+            elif card in queued_cards or None in queued_cards:
+                state = CardState.IDLE_OWN_WORK
+            else:
+                state = CardState.IDLE_OTHER_CARDS_WORK
+                gate = _card_intake_gate(sample, card)
+                duty.starved_gate_seconds[gate] = duty.starved_gate_seconds.get(gate, 0.0) + weight
+            duty.state_seconds[str(state)] = duty.state_seconds.get(str(state), 0.0) + weight
+    return [duties[card] for card in cards]
+
+
+def render_card_duty(duties: list[CardDuty]) -> list[str]:
+    """Render the per-card split as report lines, or an empty list for a worker with one card."""
+    if not duties:
+        return []
+    out = ["   per card, from each process's state and the jobs queued at each stats sample:"]
+    for duty in duties:
+        window = duty.window_seconds
+        if window <= 0.0:
+            continue
+        states = ", ".join(
+            f"{state} {duty.state_seconds[state]:.0f}s ({duty.state_seconds[state] / window * 100:.1f}%)"
+            for state in map(str, CardState)
+            if state in duty.state_seconds
+        )
+        processes = ", ".join(str(process) for process in duty.processes)
+        out.append(f"     card {duty.device_index} (inference processes {processes}): {states}")
+        if set(duty.starved_gate_seconds) - {_GATE_NOT_RECORDED}:
+            gates = ", ".join(
+                f"{gate} {seconds:.0f}s"
+                for gate, seconds in sorted(duty.starved_gate_seconds.items(), key=lambda item: -item[1])
+            )
+            out.append(f"       the card's intake gate while only other cards' jobs were queued: {gates}")
+    return out
+
+
 def _verdict(report: EpochReport) -> str:
     """A one-line plain-language read of the epoch's headline number."""
     mean = report.mean_duty()
@@ -1257,13 +1450,21 @@ def run_duty_report(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         log_lines = _read_log_lines(log_path) if explicit_log and log_path.exists() else []
         epochs = [_epoch_lines_for(report, log_lines) for report in stats_reports]
         holds = [summarize_clearance_holds(lines) for lines in epochs]
-        idle = [_idle_attribution_for(report, lines) for report, lines in zip(stats_reports, epochs, strict=True)]
+        rows = [_stats_rows_for(report) if log_lines else ([], []) for report in stats_reports]
+        idle = [
+            summarize_idle_attribution(samples, lines, jobs, target_duty_percent=report.target_duty_percent)
+            if lines
+            else None
+            for report, lines, (samples, jobs) in zip(stats_reports, epochs, rows, strict=True)
+        ]
+        cards = [summarize_card_duty(samples, log_lines, jobs) for samples, jobs in rows]
         if args.json:
             payload = [report.to_dict() for report in stats_reports]
             if log_lines:
-                for session_payload, digests, attribution in zip(payload, holds, idle, strict=True):
+                for session_payload, digests, attribution, card_duty in zip(payload, holds, idle, cards, strict=True):
                     session_payload["clearance_holds"] = [asdict(digest) for digest in digests]
                     session_payload["idle_attribution"] = attribution.to_dict() if attribution else None
+                    session_payload["card_duty"] = [asdict(duty) for duty in card_duty]
             print(json.dumps(payload, indent=2))
             return 0
         blocks = [
@@ -1272,9 +1473,10 @@ def run_duty_report(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                     render_session_duty_report([report]),
                     *render_clearance_hold_digest(digests),
                     *render_idle_attribution(attribution),
+                    *render_card_duty(card_duty),
                 ],
             )
-            for report, digests, attribution in zip(stats_reports, holds, idle, strict=True)
+            for report, digests, attribution, card_duty in zip(stats_reports, holds, idle, cards, strict=True)
         ]
         print("\n\n".join(blocks))
         _print_footprints(args)
@@ -1318,10 +1520,8 @@ def _epoch_lines_for(report: SessionDutyReport, log_lines: list[str]) -> list[st
     return epoch_lines_for_stats_session(log_lines, started_local)
 
 
-def _idle_attribution_for(report: SessionDutyReport, epoch_lines: list[str]) -> IdleAttribution | None:
-    """Return the session's idle attribution over its log epoch, None without an epoch."""
-    if not epoch_lines:
-        return None
+def _stats_rows_for(report: SessionDutyReport) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the session's ``stats_sample`` and ``job_completed`` payloads, read once for every log section."""
     samples: list[dict[str, Any]] = []
     jobs: list[dict[str, Any]] = []
     for payload in read_stats_payloads([Path(source) for source in report.source_files]):
@@ -1330,7 +1530,7 @@ def _idle_attribution_for(report: SessionDutyReport, epoch_lines: list[str]) -> 
             samples.append(payload["sample"])
         elif event == "job_completed" and isinstance(payload.get("job"), dict):
             jobs.append(payload["job"])
-    return summarize_idle_attribution(samples, epoch_lines, jobs, target_duty_percent=report.target_duty_percent)
+    return samples, jobs
 
 
 def _print_footprints(args: argparse.Namespace) -> None:

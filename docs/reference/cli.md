@@ -169,7 +169,7 @@ options.
 |-----------------|---------|
 | `LOG` | Optional `bridge.log` path for the legacy log parser. Supplying this makes the command log-focused unless `--stats` is also supplied. |
 | `--stats DIR` | Analyze `stats-v*.jsonl` and `stats-v*.jsonl.gz` files from a stats directory. Rotated files with the same filename stamp are grouped into one session. |
-| `--logs PATH` | Log file or directory containing `bridge.log`. Beside `--stats` it adds each session's clearance-hold digest and idle attribution; alone it selects log-only analysis. |
+| `--logs PATH` | Log file or directory containing `bridge.log`. Beside `--stats` it adds each session's clearance-hold digest, idle attribution and per-card split. Alone it selects log-only analysis. |
 | `--footprints PATH` | Learned VRAM footprint store to list sampling prices from. Defaults to the bundle's `config/vram_footprints.json` when `--stats` sits in a support bundle, else the worker's `.horde_worker_regen/vram_footprints.json`; a missing default store prints nothing. |
 | `--last` | Only report the newest stats session or log epoch. |
 | `--json` | Emit the machine-readable report schema. Stats-backed JSON uses `SessionDutyReport.to_dict()`. |
@@ -186,7 +186,7 @@ horde-log duty --stats <bundle>/stats --logs <bundle>/logs --last
 
 The stats-backed report separates idle loss from partial-utilization loss, reports popped-job `inference_queue_wait` before inference starts, reports sampled `inference_dispatch_gap` when queued inference work has no active inference process, and keeps `unknown` as a first-class bucket when older files lack enough state to attribute a sampled interval.
 
-Four more views read what a support bundle carries:
+The report has five more views of the data in a support bundle:
 
 - **Sampling concurrency.** `jobs in progress at once` counts jobs in progress, and a staged job counts there
   while its lane waits. `image processes sampling at once` counts the inference lanes in `INFERENCE_STARTING`
@@ -213,6 +213,26 @@ Four more views read what a support bundle carries:
   target, so the biggest segment is where that gap is. The log's host clock is aligned to the stats' epoch
   seconds from the dispatch stamps both record; a session whose epoch has no dispatch of a recorded job, or
   whose log has no epoch near its start, prints no section.
+- **Per card.** With `--logs`, a session whose processes ran on two or more cards gets one line per card with
+  the card's seconds in each state. The stats stream does not say which card a process is on, so the report takes it
+  from the log. A `Starting inference for job` line gives the job and the process, and the job's
+  `job_completed` record gives the card. The lines need not come from the session's start, so a capture that
+  begins mid-session is enough. The report weights each stats sample by the gap to the next sample, capped at 5 s,
+  and puts each card in the first state that applies:
+    - `sampling`: one of its inference processes is in `INFERENCE_STARTING`.
+    - `a process loading or preparing`: one of them is in any state other than `WAITING_FOR_JOB`.
+    - `idle with a job of its own queued`: a job that was popped and not yet dispatched later ran on this card.
+      A queued job without a recorded card counts here.
+    - `idle with only other cards' jobs queued`: jobs were queued and each of them later ran on another card.
+    - `idle with nothing queued`.
+
+    A queued job belongs to the card that ran it, so a job that either card could run counts for the card that
+    took it. Under each card, a second line splits the `idle with only other cards' jobs queued` seconds by the
+    card's intake gate at each sample, taken from the
+    [`card_intake`](stats.md#per-card-intake-on-stats_sample) field:
+    `queue_full`, `no_inference_process`, `megapixelstep_wait`, `no per-card gate`, or `not recorded` for a
+    sample without an entry for the card. The line is printed only when one of those samples has a `card_intake`
+    entry for the card. The JSON output has the same figures in `card_duty`.
 - **Learned footprints.** Each sampling key in the footprint store, tagged `[all]` for the pooled key or with
   its job class (`[b4]`, `[b1 hires]`), and each learned post-processing chain, tagged with its operations, with
   the two terms admission prices it from: the raise-only watermark and the margined measured figure net of the context charge (`n/a` until the
@@ -803,7 +823,7 @@ an operator sent you.
 | `job <ID> [PATH]` | Trace one job across the parent and the inference slot that ran it. |
 | `watch [PATH]` | Live-poll the logs and alert when a new warning/critical finding or a rising recovery count appears. |
 | `bundle [PATH]` | Build a single redacted `.zip` (logs + diagnosis + config + system/cache info) to send a maintainer. |
-| `duty` | The GPU duty report, with the options of [`horde-duty-report`](#horde-duty-report): stats-backed sampling concurrency, the session's clearance holds and idle attribution, and the learned footprint prices. |
+| `duty` | The GPU duty report, with the options of [`horde-duty-report`](#horde-duty-report): stats-backed sampling concurrency, the session's clearance holds, idle attribution and per-card split, and the learned footprint prices. |
 
 `PATH` defaults to `logs/`. `sessions`, `diagnose`, `timeline`, and `jobs` take `--session N` or
 `--last` to select a worker session, `--benchmark N` or `--last-benchmark` to select a benchmark run, and

@@ -20,10 +20,12 @@ from horde_worker_regen.analysis.duty_log_report import (
     main,
     parse_clearance_hold,
     parse_duty_window,
+    render_card_duty,
     render_clearance_hold_digest,
     render_idle_attribution,
     render_report,
     split_into_epochs,
+    summarize_card_duty,
     summarize_clearance_holds,
     summarize_idle_attribution,
 )
@@ -641,3 +643,130 @@ class TestIdleAttributionInTheDutyReport:
         main()
 
         assert "idle card-seconds" not in capsys.readouterr().out
+
+
+_CARD_LOG_LINES = [
+    f"{_local('01:10:02.000')} | {_DISPATCH_PREFIX}Starting inference for job aaaaaaaa on process 2",
+    f"{_local('01:10:07.000')} | {_DISPATCH_PREFIX}Starting inference for job cccccccc on process 3",
+    f"{_local('01:10:08.000')} | {_DISPATCH_PREFIX}Starting inference for job bbbbbbbb on process 2",
+]
+"""A capture without a session banner. Process 2 runs card 0's jobs and process 3 runs card 1's job."""
+
+_CARD_0_STATES = ["WAITING_FOR_JOB"] * 2 + ["INFERENCE_PRIMED"] + ["INFERENCE_STARTING"] * 5
+_CARD_0_STATES += ["INFERENCE_PRIMED", "WAITING_FOR_JOB"]
+_CARD_1_STATES = ["WAITING_FOR_JOB"] * 7 + ["PRELOADING_MODEL"] + ["INFERENCE_STARTING"] * 2
+
+
+def _card_samples() -> list[dict]:
+    """Ten one-second samples in which card 1 idles for six seconds behind jobs that card 0 later runs.
+
+    The first three samples record a megapixelstep pause on card 1, the next two record its intake without a
+    gate, and the rest omit the ``card_intake`` field, as an older worker's samples do.
+    """
+    samples: list[dict] = []
+    for second, (card_0, card_1) in enumerate(zip(_CARD_0_STATES, _CARD_1_STATES, strict=True)):
+        sample: dict = {
+            "timestamp": _epoch_of(f"01:10:{second:02d}.000"),
+            "process_state_summary": (
+                f"safety#0=WAITING_FOR_JOB inference#2={card_0} inference#3={card_1} inference#4=WAITING_FOR_JOB"
+            ),
+        }
+        if second < 5:
+            sample["card_intake"] = [
+                {"device_index": 0, "gate": None},
+                {"device_index": 1, "gate": "megapixelstep_wait" if second < 3 else None},
+            ]
+        samples.append(sample)
+    return samples
+
+
+def _card_jobs(*, second_card: int = 1) -> list[dict]:
+    rows = {
+        "aaaaaaaa": (0, "01:10:00.000", "01:10:02.000"),
+        "bbbbbbbb": (0, "01:10:01.000", "01:10:08.000"),
+        "cccccccc": (second_card, "01:10:06.000", "01:10:07.000"),
+    }
+    return [
+        {
+            "job_id": f"{short}-0000-0000-0000-000000000000",
+            "device_index": card,
+            "time_popped": _epoch_of(popped),
+            "stage_timestamps": {"INFERENCE_IN_PROGRESS": _epoch_of(dispatched)},
+        }
+        for short, (card, popped, dispatched) in rows.items()
+    ]
+
+
+class TestCardDuty:
+    """A multi-card session's time is split by state for each card, from the stats and the dispatch lines."""
+
+    def test_each_card_gets_its_states_and_the_gate_behind_its_starved_seconds(self) -> None:
+        """Card 1's six idle seconds behind card 0's jobs are split by the intake gate of each sample."""
+        card_0, card_1 = summarize_card_duty(_card_samples(), _CARD_LOG_LINES, _card_jobs())
+
+        assert (card_0.device_index, card_0.processes) == (0, [2])
+        assert card_0.state_seconds == {
+            "idle with a job of its own queued": 2.0,
+            "a process loading or preparing": 2.0,
+            "sampling": 5.0,
+            "idle with nothing queued": 1.0,
+        }
+        assert card_0.starved_gate_seconds == {}
+        assert (card_1.device_index, card_1.processes) == (1, [3])
+        assert card_1.state_seconds == {
+            "idle with only other cards' jobs queued": 6.0,
+            "idle with a job of its own queued": 1.0,
+            "a process loading or preparing": 1.0,
+            "sampling": 2.0,
+        }
+        assert card_1.starved_gate_seconds == {"megapixelstep_wait": 3.0, "no per-card gate": 2.0, "not recorded": 1.0}
+
+    def test_a_worker_with_one_card_has_no_split(self) -> None:
+        """Every job ran on card 0, so the processes are on one card and the report does not split the time."""
+        assert summarize_card_duty(_card_samples(), _CARD_LOG_LINES, _card_jobs(second_card=0)) == []
+        assert render_card_duty([]) == []
+
+    def test_the_gate_line_is_left_out_for_a_file_that_records_no_gate(self) -> None:
+        """For samples without the intake field, the report prints the states and leaves out the gate line."""
+        samples = [{key: value for key, value in sample.items() if key != "card_intake"} for sample in _card_samples()]
+
+        rendered = "\n".join(render_card_duty(summarize_card_duty(samples, _CARD_LOG_LINES, _card_jobs())))
+
+        assert "idle with only other cards' jobs queued 6s (60.0%)" in rendered
+        assert "intake gate" not in rendered
+
+    def test_the_report_adds_the_split_for_a_capture_without_the_session_start(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The dispatch lines alone place the processes, so a log that begins mid-session is enough."""
+        stats_dir = tmp_path / "stats"
+        stats_dir.mkdir()
+        rows = [{"event": "stats_sample", "sample": sample} for sample in _card_samples()]
+        rows += [{"event": "job_completed", "job": job} for job in _card_jobs()]
+        (stats_dir / "stats-v1.0.0-20260620-010203-000.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "bridge.log").write_text("\n".join(_CARD_LOG_LINES) + "\n", encoding="utf-8")
+        argv = ["horde-duty-report", "--stats", str(stats_dir), "--logs", str(tmp_path)]
+
+        monkeypatch.setattr(sys, "argv", argv)
+        main()
+        output = capsys.readouterr().out
+        monkeypatch.setattr(sys, "argv", [*argv, "--json"])
+        main()
+        card_duty = json.loads(capsys.readouterr().out)[0]["card_duty"]
+
+        assert (
+            "     card 1 (inference processes 3): sampling 2s (20.0%), a process loading or preparing 1s (10.0%), "
+            "idle with a job of its own queued 1s (10.0%), idle with only other cards' jobs queued 6s (60.0%)"
+        ) in output
+        assert (
+            "       the card's intake gate while only other cards' jobs were queued: megapixelstep_wait 3s, "
+            "no per-card gate 2s, not recorded 1s"
+        ) in output
+        assert [duty["device_index"] for duty in card_duty] == [0, 1]
+        assert card_duty[1]["starved_gate_seconds"]["megapixelstep_wait"] == 3.0
