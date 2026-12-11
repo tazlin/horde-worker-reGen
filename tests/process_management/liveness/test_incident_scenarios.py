@@ -173,6 +173,10 @@ The failures encoded here:
   seat, and the preload gate checked it against its recommended minimum card. On a card below that recommendation whose
   seat still fits, the offer advertised the model and the gate faulted every job for it before any child loaded
   it. That is the ``seat below the recommended card`` scenario, and its reinjection takes the seat from the gate.
+- **A run was judged against a job that could not take its lane.** A rung-1 run ends for a starved head of another
+  model. The end read the first job of the whole queue, which was a job of the run's own model waiting for a LoRA,
+  so the run stood while the head behind it waited for the run's lane and the other card did not receive any
+  work. That is the ``aux-held job of its own model`` scenario, and its reinjection restores the pop-order head.
 
 The last scenario is not one failure but all of them at once: the ``bundle-shaped fleet`` row runs the
 multi-card rules together over the workload shape they were diagnosed from, eight cards of two lanes serving
@@ -268,6 +272,7 @@ from horde_worker_regen.process_management.scheduling.clearance_lease import (
 from horde_worker_regen.process_management.scheduling.concurrent_overlap import OVERLAP_HEADWAY_AMPLE_VRAM
 from horde_worker_regen.process_management.scheduling.dispatch_affinity import (
     _AFFINITY_MAX_SKIPS,
+    ANTI_STARVATION_TTL_FRACTION,
     AffinitySkipState,
     affinity_budget_seconds,
 )
@@ -10340,4 +10345,192 @@ async def _assert_residency_jobs_drain(row: ResidencyJobRow, context: str) -> No
         f"{context}: the queue-deadlock detector reported a wedge on tick(s) {world.structural_queue_wedges[:6]}, and "
         f"the recovery coordinator reported one on tick(s) {row.recovery_wedge_ticks[:6]}. A soft reset acts on it. "
         f"{world.state_dump()}"
+    )
+
+
+_AUX_HELD_RUN_CARD_TOTALS = {0: _MIXED_CARD_TOTALS[1], 1: _MIXED_CARD_TOTALS[0]}
+"""The small card first and the large card second, so three lanes put two on the small card and one on the large."""
+
+_AUX_HELD_RUN_JOB_TTL_SECONDS = 150
+"""The ttl given to each job of the row at pop.
+
+It sets the anti-starvation bound that the run's end is checked against."""
+
+_AUX_HELD_RUN_HEAD_LOAD_SECONDS = 30.0
+"""Seconds past the anti-starvation bound that the Krea2 head is allowed for reaching sampling.
+
+It covers the run's end, the Flux copy's eviction and the Krea2 load on the large card."""
+
+_AUX_HELD_RUN_TICKS = 150
+"""Ticks the row runs after the jobs arrive, past the head's bound and its load, and through the SD 1.5 jobs."""
+
+
+@dataclass
+class AuxHeldRunRow:
+    """The finished world of a rung-1 run whose own model's job heads the pop order while it waits for a LoRA."""
+
+    world: _DispatchWorld
+    aux_held_job: ImageGenerateJobPopResponse
+    head: ImageGenerateJobPopResponse
+    small_jobs: list[ImageGenerateJobPopResponse]
+    started_tick: int
+    """The tick on which the jobs were queued."""
+    run_held_at_start: bool
+    """Whether the large card held the Flux run when the jobs arrived, the precondition of the row."""
+
+
+async def drive_aux_held_job_ahead_of_a_run_starved_head() -> AuxHeldRunRow:
+    """Queue an aux-held Flux job, a Krea2 job and two SD 1.5 jobs behind a rung-1 Flux run on the large card.
+
+    Two cards. The large card has one inference lane, which holds the Flux copy of the run. The small card has two
+    idle lanes, safety and the post-processing lane. In pop order the queue holds a Flux job whose LoRA never
+    arrives, a Krea2 job that only the large card can seat, and two SD 1.5 jobs that the small card can seat.
+    """
+    world = _DispatchWorld(
+        card=_CARD_24GB,
+        lane_count=3,
+        max_threads=1,
+        queue_depth=5,
+        whole_card_enabled=True,
+        closed_loop=True,
+        tick_seconds=1.0,
+        card_max_pixels=_MIXED_CARD_PIXELS,
+        card_total_mb=_AUX_HELD_RUN_CARD_TOTALS,
+        service_contexts=True,
+        safety_card_index=0,
+        post_process_card_index=0,
+        extra_model_classes=(_KREA2,),
+    )
+    assert [world.card_of_lane(lane) for lane in world.inference_lane_ids()] == [0, 1, 0], (
+        "precondition: two lanes on the small card and one on the large card"
+    )
+    await world.step()
+    scheduler = world.scheduler
+    large_card_lane_id = 1
+    world.seed_resident(large_card_lane_id, _FLUX, in_vram=True)
+    scheduler._process_map[large_card_lane_id].last_process_state = HordeProcessState.WAITING_FOR_JOB
+    scheduler._whole_card_ledger.record_grant(
+        1,
+        model=_FLUX.name,
+        forecast=None,
+        cooldown_until=0.0,
+        now=scheduler._clock(),
+        rung=DominanceRung.CANNOT_CO_SAMPLE,
+    )
+    from horde_sdk.ai_horde_api.apimodels import LorasPayloadEntry
+
+    aux_held_job = make_job_pop_response(
+        _FLUX.name,
+        width=1024,
+        height=1024,
+        ddim_steps=4,
+        loras=[LorasPayloadEntry(name="never_arrives", model=1.0, clip=1.0)],
+    ).model_copy(update={"ttl": _AUX_HELD_RUN_JOB_TTL_SECONDS})
+    head = make_job_pop_response(_KREA2.name, width=1024, height=1024, ddim_steps=4).model_copy(
+        update={"ttl": _AUX_HELD_RUN_JOB_TTL_SECONDS}
+    )
+    small_jobs = [
+        make_job_pop_response(_SD15.name, width=512, height=512, ddim_steps=20).model_copy(
+            update={"ttl": _AUX_HELD_RUN_JOB_TTL_SECONDS}
+        )
+        for _ in range(2)
+    ]
+    # The popper records the ttl of each popped job as the worker's recent ttl.
+    scheduler._state.recent_job_ttl = float(_AUX_HELD_RUN_JOB_TTL_SECONDS)
+    await world.pop(aux_held_job)
+    # The world reports every LoRA present at pop. Withdrawing the reports leaves the job waiting for its file, as a
+    # job whose download never starts waits until its prefetch deadline.
+    world._job_tracker.invalidate_job_aux_preparation(aux_held_job)
+    await world.pop(head)
+    for job in small_jobs:
+        await world.pop(job)
+    started_tick = world.tick
+    run_held_at_start, _device = scheduler._whole_card_ledger.holder_for_model(_FLUX.name)
+    for _ in range(_AUX_HELD_RUN_TICKS):
+        await world.step()
+    return AuxHeldRunRow(
+        world=world,
+        aux_held_job=aux_held_job,
+        head=head,
+        small_jobs=small_jobs,
+        started_tick=started_tick,
+        run_held_at_start=run_held_at_start,
+    )
+
+
+async def test_mixed_cards_a_run_ends_for_a_starved_head_behind_an_aux_held_job_of_its_own_model() -> None:
+    """A rung-1 run ends for a starved different-model head even while its own model's job waits for a LoRA.
+
+    This row encodes the failure in which a rung-1 run checked its starved-head end against the first pending job in
+    pop order, which was a job of the run's own model waiting for its LoRA. The preload pass skips such a job, so
+    its head was the Krea2 job behind it, whose only seatable lane held the run's copy. That head's ``NO_TARGET``
+    stopped the preload pass on both cards, so the run was never ended, the Krea2 head never loaded, and the small
+    card's two idle lanes received none of the SD 1.5 jobs queued for them.
+
+    Read as one statement: the first job that could take the run's lane ends the run once it is past the
+    anti-starvation bound, whatever job heads the pop order. Its consequences are that the Krea2 head samples on the
+    large card within that bound and its load, and that the SD 1.5 jobs then sample on the small card.
+    """
+    row = await drive_aux_held_job_ahead_of_a_run_starved_head()
+    world = row.world
+    context = "rung-1 run behind an aux-held job of its own model"
+    assert row.run_held_at_start, f"precondition: the large card must hold the Flux run. {world.state_dump()}"
+    assert world._job_tracker.job_requires_aux_preparation(row.aux_held_job), (
+        f"{context}: precondition: the Flux job must wait for its LoRA for the whole row. {world.state_dump()}"
+    )
+    pending_ids = [str(job.id_) for job in world._job_tracker.jobs_pending_inference]
+    assert pending_ids and pending_ids[0] == str(row.aux_held_job.id_), (
+        f"{context}: precondition: the aux-held Flux job must head the pop order for the whole row. "
+        f"{world.state_dump()}"
+    )
+
+    bound_seconds = ANTI_STARVATION_TTL_FRACTION * _AUX_HELD_RUN_JOB_TTL_SECONDS
+    head_tick = world.dispatch_tick(row.head)
+    head_seconds = None if head_tick is None else (head_tick - row.started_tick) * world.tick_seconds
+    found, _device = world.scheduler._whole_card_ledger.holder_for_model(_FLUX.name)
+    head_outcome = "never reached sampling" if head_seconds is None else f"reached sampling {head_seconds:.0f}s"
+    assert head_seconds is not None and head_seconds <= bound_seconds + _AUX_HELD_RUN_HEAD_LOAD_SECONDS, (
+        f"{context}: the Krea2 head {head_outcome} after it was queued. The bound is the "
+        f"{bound_seconds:.0f}s anti-starvation age, after which the run ends, "
+        f"plus {_AUX_HELD_RUN_HEAD_LOAD_SECONDS:.0f}s for its load. "
+        f"The Flux run is {'still' if found else 'no longer'} held. {world.state_dump()}"
+    )
+    head_lanes = [lane for model, lane in world.dispatch_lanes if model == _KREA2.name]
+    assert head_lanes and all(world.card_of_lane(lane) == 1 for lane in head_lanes), (
+        f"{context}: the Krea2 head was dispatched to lane(s) {head_lanes}, not on the large card. "
+        f"{world.state_dump()}"
+    )
+
+    unserved = [str(job.id_)[:8] for job in row.small_jobs if world.dispatch_tick(job) is None]
+    assert not unserved, (
+        f"{context}: SD 1.5 job(s) {unserved} never sampled, though the small card has two lanes and room for them. "
+        f"{world.state_dump()}"
+    )
+    sd15_lanes = [lane for model, lane in world.dispatch_lanes if model == _SD15.name]
+    assert all(world.card_of_lane(lane) == 0 for lane in sd15_lanes), (
+        f"{context}: SD 1.5 was dispatched to lane(s) {sd15_lanes}, not all on the small card. {world.state_dump()}"
+    )
+
+
+async def test_defect_reinjection_a_run_judged_against_the_pop_order_head_is_never_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the run's end read from the worker's pop-order head, the aux-held job hides the head behind it.
+
+    The defect is reinjected only at the head read by the run's end. The row asserts that the run is still held at
+    the end and that the Krea2 head never reaches sampling.
+    """
+    monkeypatch.setattr(
+        InferenceScheduler,
+        "_undispatched_head_for_card",
+        lambda self, _device_index: self._job_tracker.undispatched_head(),
+    )
+    row = await drive_aux_held_job_ahead_of_a_run_starved_head()
+    world = row.world
+
+    assert row.run_held_at_start, f"precondition: the large card must hold the Flux run. {world.state_dump()}"
+    found, _device = world.scheduler._whole_card_ledger.holder_for_model(_FLUX.name)
+    assert found, f"the Flux run must still be held while the aux-held job heads the pop order. {world.state_dump()}"
+    assert world.dispatch_tick(row.head) is None, (
+        f"the Krea2 head must never reach sampling while the run holds its only lane. {world.state_dump()}"
     )

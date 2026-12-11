@@ -3785,13 +3785,35 @@ class InferenceScheduler:
         entry_process = self._process_map.get(entry.process_id)
         return entry_process is not None and entry_process.device_index != device_index
 
+    def _undispatched_head_for_card(self, device_index: int | None) -> ImageGenerateJobPopResponse | None:
+        """Return the first queued job in pop order that is ready for a lane on the card, or None when there is none.
+
+        A job that a process is running, or that still waits for its LoRA or textual-inversion files, cannot take
+        a lane, so it is passed over. On a host with several cards a job that the card cannot serve is passed over
+        too, because it waits for another card whatever this card holds. Code that decides about one card's lanes
+        reads that card's head here. ``JobTracker.undispatched_head`` is the first job of the whole worker, and a
+        job that cannot take the card's lane there hides the job behind it that can.
+        """
+        for job in self._job_tracker.jobs_pending_inference:
+            if job in self._job_tracker.jobs_in_progress or self._job_tracker.job_requires_aux_preparation(job):
+                continue
+            if (
+                self._multi_gpu_routing_active
+                and device_index is not None
+                and device_index not in self._card_eligibility(job).eligible_card_indices
+            ):
+                continue
+            return job
+        return None
+
     def _restore_siblings_after_whole_card(self) -> None:
         """Restore inference concurrency and the lanes after a whole-card residency has drained.
 
         Held while the residency model is pending or in progress and through the cooldown, so a burst of heavy
         jobs reuses one residency. The operator's maximum hold and the empty-pop release end that retention. A
-        rung-1 run also ends, with its own work still pending or in progress, once the undispatched head is for a
-        different model and has waited past the anti-starvation bound. A ready different-model head may cut a
+        rung-1 run also ends, with its own work still pending or in progress, once the card's undispatched head
+        (:meth:`_undispatched_head_for_card`) is for a different model and has waited past the anti-starvation
+        bound. A ready different-model head may cut a
         rung-2 cooldown short once the minimum hold has amortised the teardown. A residency that can never converge
         is released without waiting for either. Each pass also releases the pending exclusive admits whose card does
         not hold a residency for the admit's model.
@@ -3814,7 +3836,7 @@ class InferenceScheduler:
                 now=now,
                 max_hold_seconds=max_hold_seconds,
             )
-            starved_head = self._job_tracker.undispatched_head()
+            starved_head = self._undispatched_head_for_card(device_index)
             run_starves_head = (
                 state.rung is DominanceRung.CANNOT_CO_SAMPLE
                 and starved_head is not None
