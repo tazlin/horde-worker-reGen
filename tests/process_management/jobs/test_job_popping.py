@@ -85,6 +85,7 @@ def _make_popper(
     card_runtimes: dict[int, CardRuntime] | None = None,
     run_metrics: WorkerRunMetrics | None = None,
     deliberate_safety_rebuild_provider: Callable[[], bool] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> JobPopper:
     """Build a JobPopper with mostly-mocked dependencies."""
     if state is None:
@@ -128,6 +129,7 @@ def _make_popper(
         card_runtimes=card_runtimes,
         run_metrics=run_metrics,
         deliberate_safety_rebuild_provider=deliberate_safety_rebuild_provider,
+        clock=clock,
     )
 
 
@@ -3506,6 +3508,26 @@ class TestPopGateStamping:
 
         assert popper._state.last_pop_gate == "no_inference_process"
         assert popper._state.last_pop_gate_since > 0.0
+
+    async def test_the_gate_stamp_and_the_frequency_gate_read_the_injected_clock(self) -> None:
+        """A held pop cycle stamps the gate time from the injected clock, and the frequency gate reads it too."""
+        now = [70_000.0]
+        process_map = ProcessMap(
+            {0: make_mock_process_info(0, state=HordeProcessState.WAITING_FOR_JOB)},  # type: ignore[arg-type]
+        )
+        popper = _make_popper(
+            state=WorkerState(last_job_pop_time=now[0]),
+            process_map=process_map,
+            clock=lambda: now[0],
+        )
+
+        await popper.api_job_pop()
+
+        assert popper._state.last_pop_gate == "no_safety_process"
+        assert popper._state.last_pop_gate_since == 70_000.0
+        assert popper._pop_throttler.is_pop_too_soon(popper._state.last_job_pop_time) is True
+        now[0] += 5.0
+        assert popper._pop_throttler.is_pop_too_soon(popper._state.last_job_pop_time) is False
 
     async def test_no_safety_process_is_stamped(self) -> None:
         """A pool with no safety process to hand results to holds pops just as silently."""

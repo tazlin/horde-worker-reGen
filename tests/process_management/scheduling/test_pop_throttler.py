@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from unittest.mock import Mock
 
 import pytest
@@ -28,6 +29,7 @@ def _make_throttler(
     default_pop_frequency: float = 1.0,
     error_pop_frequency: float = 5.0,
     on_event: WorkerEventSink | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> PopThrottler:
     if job_tracker is None:
         job_tracker = JobTracker()
@@ -36,6 +38,7 @@ def _make_throttler(
         default_pop_frequency=default_pop_frequency,
         error_pop_frequency=error_pop_frequency,
         on_event=on_event,
+        clock=clock,
     )
 
 
@@ -378,6 +381,35 @@ class TestShouldWaitForMegapixelsteps:
 
         assert throttler.should_wait_for_megapixelsteps(bd) is False
         assert job_tracker._triggered_max_pending_megapixelsteps is False
+
+    async def test_the_pause_runs_on_the_injected_clock(self) -> None:
+        """The megapixelstep pause holds pops until the injected clock passes the end of the pause."""
+        now = [50_000.0]
+        job_tracker = JobTracker()
+        job_tracker.set_performance_mode_thresholds(5)
+        throttler = _make_throttler(job_tracker=job_tracker, clock=lambda: now[0])
+        bd = self._make_bridge_data()
+        await _track_mock_jobs(job_tracker, 10)
+
+        assert throttler.should_wait_for_megapixelsteps(bd) is True
+        pause_seconds = throttler.megapixelstep_wait_remaining(bd, now=now[0])
+        assert pause_seconds is not None
+        assert pause_seconds > 2.0
+
+        now[0] += pause_seconds - 1.0
+        assert throttler.should_wait_for_megapixelsteps(bd) is True
+
+        now[0] += 2.0
+        assert throttler.should_wait_for_megapixelsteps(bd) is False
+
+    def test_the_frequency_gate_runs_on_the_injected_clock(self) -> None:
+        """A pop is too soon until the injected clock has moved one pop interval past the last pop."""
+        now = [50_000.0]
+        throttler = _make_throttler(default_pop_frequency=1.0, clock=lambda: now[0])
+
+        assert throttler.is_pop_too_soon(now[0]) is True
+        now[0] += 1.5
+        assert throttler.is_pop_too_soon(now[0] - 1.5) is False
 
     async def test_high_performance_mode_reduces_wait(self) -> None:
         """High performance mode should give a much shorter wait time than normal."""

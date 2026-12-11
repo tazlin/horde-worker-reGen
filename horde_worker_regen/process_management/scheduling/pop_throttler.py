@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -43,6 +44,7 @@ class PopThrottler:
         default_pop_frequency: float = 1.0,
         error_pop_frequency: float = 5.0,
         on_event: WorkerEventSink | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize with a job tracker, configurable pop frequencies, and an optional event sink.
 
@@ -51,7 +53,10 @@ class PopThrottler:
             default_pop_frequency: Seconds between pops while the horde is answering normally.
             error_pop_frequency: Seconds between pops while backing off after an error.
             on_event: Where the entry into and exit from error backoff is recorded; None records nothing.
+            clock: Returns the current time for the frequency gate and the megapixelstep pause. None uses the
+                wall clock.
         """
+        self._clock: Callable[[], float] = clock if clock is not None else lambda: time.time()
         self._job_tracker = job_tracker
         self._default_pop_frequency = default_pop_frequency
         self._error_pop_frequency = error_pop_frequency
@@ -78,7 +83,7 @@ class PopThrottler:
 
     def is_pop_too_soon(self, last_pop_time: float) -> bool:
         """Return True if not enough time has elapsed since the last pop."""
-        return (time.time() - last_pop_time) < self._current_pop_frequency
+        return (self._clock() - last_pop_time) < self._current_pop_frequency
 
     def on_pop_success(self) -> None:
         """Reset frequency to default after a successful pop."""
@@ -132,7 +137,7 @@ class PopThrottler:
 
         if not self._job_tracker._triggered_max_pending_megapixelsteps:
             self._job_tracker._triggered_max_pending_megapixelsteps = True
-            self._job_tracker._triggered_max_pending_megapixelsteps_time = time.time()
+            self._job_tracker._triggered_max_pending_megapixelsteps_time = self._clock()
             if seconds_to_wait > 2:
                 logger.opt(ansi=True).info(
                     f"<fg #7dcea0><i>Pausing job pops for {round(seconds_to_wait, 2)} seconds "
@@ -153,7 +158,7 @@ class PopThrottler:
             )
             return True
 
-        elapsed = time.time() - self._job_tracker._triggered_max_pending_megapixelsteps_time
+        elapsed = self._clock() - self._job_tracker._triggered_max_pending_megapixelsteps_time
         if elapsed <= seconds_to_wait:
             return True
 

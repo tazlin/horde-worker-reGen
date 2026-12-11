@@ -517,6 +517,7 @@ class JobPopper:
         pool_pop_outcome_sink: Callable[..., None] | None = None,
         quarantined_models_provider: Callable[[], frozenset[str]] | None = None,
         run_metrics: WorkerRunMetrics | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize with all required dependencies for job popping.
 
@@ -613,7 +614,13 @@ class JobPopper:
         `run_metrics`, when provided, receives this popper's transitions for the worker's event ring: an
         accepted pop, and the horde's maintenance latch closing and opening. It defaults to None, which
         records nothing and changes no pop decision.
+
+        `clock` returns the current time for the pop timestamps and timers in the popper and in `PopThrottler`.
+        It defaults to the wall clock. A simulated worker can pass its own clock so that the pop-frequency gate
+        and the megapixelstep pause run in simulated time. The pool's pop outcome keeps its monotonic stamp,
+        since the pool compares it with its own monotonic readings.
         """
+        self._clock: Callable[[], float] = clock if clock is not None else lambda: time.time()
         self._state = state
         self._process_map = process_map
         self._job_tracker = job_tracker
@@ -731,6 +738,7 @@ class JobPopper:
         self._pop_throttler = PopThrottler(
             job_tracker=job_tracker,
             on_event=run_metrics.record_event if run_metrics is not None else None,
+            clock=self._clock,
         )
         self._source_image_downloader = SourceImageDownloader(
             api_sessions=api_sessions,
@@ -1036,7 +1044,7 @@ class JobPopper:
         if not self._large_model_pop_governor.paced_models:
             return
         self._large_model_pop_governor.note_paced_model_work(
-            models_with_work=self._models_with_work(), now=time.time()
+            models_with_work=self._models_with_work(), now=self._clock()
         )
 
     def _apply_low_earning_pacing(self, models: set[str], bridge_data: reGenBridgeData) -> set[str]:
@@ -1050,7 +1058,7 @@ class JobPopper:
             withheld_claim_model=self._withheld_pop_claim_model(),
             models_with_work=self._models_with_work(),
             exempt_models=frozenset(model for model in governor.paced_models if self._pop_claim_pacing_exempt(model)),
-            now=time.time(),
+            now=self._clock(),
             return_seconds=return_seconds,
             idle_escape=self._job_tracker.num_jobs_total == 0,
         )
@@ -1112,7 +1120,7 @@ class JobPopper:
             candidate_large_models=candidate_large,
             incumbent_large_models=self._large_models_loaded_or_queued(),
             residency_active=bool(self._whole_card_residency_active()),
-            now=time.time(),
+            now=self._clock(),
             switch_min_seconds=switch_min,
             reentry_cooldown_seconds=reentry,
             idle_escape=self._job_tracker.num_jobs_total == 0,
@@ -1571,7 +1579,7 @@ class JobPopper:
         if self._state.last_pop_gate == name:
             return
         self._state.last_pop_gate = name
-        self._state.last_pop_gate_since = time.time()
+        self._state.last_pop_gate_since = self._clock()
 
     def _is_queue_full(self, bridge_data: reGenBridgeData, *, extra_allowance: int = 0) -> bool:
         """Return True if the job queue already has enough jobs.
@@ -1843,7 +1851,7 @@ class JobPopper:
             return False
         # Repeated ad-hoc download teardowns withhold LoRA support for an escalating window; popping
         # more LoRA jobs while the download path is failing only churns slots (see AuxDownloadBackoff).
-        if self._state.lora_download_backoff.pops_suppressed(time.time()):
+        if self._state.lora_download_backoff.pops_suppressed(self._clock()):
             return False
         return not (self._model_availability is not None and self._model_availability.background_download_active)
 
@@ -1866,7 +1874,7 @@ class JobPopper:
             return "no_background_downloader"
         if self._state.lora_disk_exhausted:
             return "disk_exhausted"
-        if self._state.lora_download_backoff.pops_suppressed(time.time()):
+        if self._state.lora_download_backoff.pops_suppressed(self._clock()):
             return "download_backoff"
         if self._model_availability is not None and self._model_availability.background_download_active:
             return "background_download_active"
@@ -1987,7 +1995,7 @@ class JobPopper:
                     )
                 self._state.last_pop_maintenance_mode = True
                 self._state.server_maintenance_cleared_by_job_pop = False
-                self._state.server_maintenance_latched_at = time.time()
+                self._state.server_maintenance_latched_at = self._clock()
                 self._state.server_maintenance_pop_rejections = 0
                 self._state.server_maintenance_forced_by_server = forced_by_server
                 if self._run_metrics is not None:
@@ -2174,7 +2182,7 @@ class JobPopper:
             self._note_pop_gate(PopGate.TORCH_UNUSABLE)
             return
 
-        cur_time = time.time()
+        cur_time = self._clock()
         bridge_data = self._runtime_config.bridge_data
         if WorkloadKind.IMAGE_GENERATION not in enabled_workloads(bridge_data):
             # Image generation is not served, whether the operator deselected it or the install is CPU-only.
@@ -2224,7 +2232,7 @@ class JobPopper:
             # pops stopped. Names the depth, the self-tuned cap, and the oldest waiting safety job so a
             # slow downstream stage (typically CPU safety) is unmistakable. The submit latch logs its own
             # engage/release lines, so only the safety latch needs this periodic reminder.
-            now = time.time()
+            now = self._clock()
             if (
                 self._safety_backpressure_engaged
                 and (now - self._safety_backlog_log_time) >= self._SAFETY_BACKLOG_LOG_INTERVAL_SECONDS
@@ -2560,7 +2568,7 @@ class JobPopper:
             # stamp is recent, and an attempt that ended at a gate above did not reach the horde and did not
             # bring back a job. The pop frequency gate reads the same stamp, so it measures from the last sent
             # request.
-            self._state.last_job_pop_time = time.time()
+            self._state.last_job_pop_time = self._clock()
 
             if self._dry_run_skip_api:
                 if self._canned_job_source is None:
@@ -2582,7 +2590,7 @@ class JobPopper:
             # The attempt reached the horde and got an answer of some kind, which is the proof the worker's
             # only intake path is still running end to end. Recorded before the answer is interpreted, since
             # an error response is as much an answer as a job is.
-            self._state.last_pop_attempt_completed_at = time.time()
+            self._state.last_pop_attempt_completed_at = self._clock()
 
             self._process_api_messages(job_pop_response)
 
@@ -2595,7 +2603,7 @@ class JobPopper:
             # empty str(), which would otherwise leave the operator with a bare, undiagnosable line.
             # A failed attempt still concluded, so it counts toward pop liveness: the popper is reaching the
             # network and hearing back, however badly. Only an attempt that never returns leaves this unset.
-            self._state.last_pop_attempt_completed_at = time.time()
+            self._state.last_pop_attempt_completed_at = self._clock()
             failure = f"Failed to pop job (Unexpected Error): {type(e).__name__}: {e}"
             if self._pop_throttler.current_pop_frequency == self._pop_throttler._error_pop_frequency:
                 logger.error(failure)
@@ -2747,7 +2755,7 @@ class JobPopper:
 
         # Seed the pop-liveness clock from here rather than the epoch, so a worker that never completes an
         # attempt measures its silence from when its intake loop started.
-        self._state.last_pop_attempt_completed_at = time.time()
+        self._state.last_pop_attempt_completed_at = self._clock()
 
         while True:
             urgent = self._is_hungry(self._runtime_config.bridge_data)
