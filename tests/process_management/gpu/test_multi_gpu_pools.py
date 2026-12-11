@@ -7,9 +7,15 @@ multi-GPU existed (one runtime, no masking, the same process count).
 
 from __future__ import annotations
 
+import dataclasses
+
 from horde_worker_regen.process_management.process_manager import SystemResources
 from horde_worker_regen.process_management.resources.device_info import TorchDeviceInfo, TorchDeviceMap
-from tests.process_management.conftest import make_test_mp_primitives, make_testable_process_manager
+from tests.process_management.conftest import (
+    make_mock_bridge_data,
+    make_test_mp_primitives,
+    make_testable_process_manager,
+)
 
 _GB = 1024 * 1024 * 1024
 
@@ -152,3 +158,20 @@ class TestMegapixelstepBudgetScaling:
             high_performance_mode=True,
         )
         assert manager._job_tracker._max_pending_megapixelsteps == 320
+
+    def test_each_card_contributes_the_budget_of_its_own_runtime_config(self) -> None:
+        """A normal and a high-performance card contribute 15 and 80 megapixelsteps from their runtime configs."""
+        manager = make_testable_process_manager(
+            system_resources=_system_resources((0, 24, "cuda"), (1, 16, "cuda")),
+            mp_primitives=make_test_mp_primitives(device_indices=(0, 1)),
+        )
+        assert manager._job_tracker._max_pending_megapixelsteps == 30
+
+        high_performance = make_mock_bridge_data(high_performance_mode=True)
+        manager._card_runtimes[1] = dataclasses.replace(
+            manager._card_runtimes[1],
+            config=high_performance,  # pyrefly: ignore - a mock stands in for reGenBridgeData
+        )
+        manager.enable_performance_mode()
+
+        assert manager._job_tracker._max_pending_megapixelsteps == 95

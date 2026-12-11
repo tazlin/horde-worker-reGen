@@ -9,6 +9,7 @@ higher-level api_job_pop flow.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 import uuid
 from collections.abc import Callable
@@ -3831,33 +3832,33 @@ class TestIntakeBudget:
         )
         assert popper._intake_budget(bridge_data) == 8
 
-    def test_per_card_effective_configs_shape_each_contribution(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_per_card_effective_configs_shape_each_contribution(self) -> None:
         """Each card contributes its own effective (override-applied) budget, not the global one."""
-        import horde_worker_regen.process_management.jobs.job_popper as job_popper_module
-
         bridge_data = make_mock_bridge_data(queue_size=1, max_threads=1)
-        card0 = make_mock_bridge_data(queue_size=1, max_threads=1)
-        card1 = make_mock_bridge_data(queue_size=2, max_threads=2)
-        monkeypatch.setattr(
-            job_popper_module,
-            "resolve_all_effective_gpu_configs",
-            lambda _base, _indices: {0: card0, 1: card1},
-        )
-        popper = _make_popper(
-            bridge_data=bridge_data,
-            card_runtimes=make_test_card_runtimes(device_indices=(0, 1), config=bridge_data),
-        )
+        card_runtimes = {
+            **make_test_card_runtimes(
+                device_indices=(0,),
+                config=make_mock_bridge_data(queue_size=1, max_threads=1),
+            ),
+            **make_test_card_runtimes(
+                device_indices=(1,),
+                config=make_mock_bridge_data(queue_size=2, max_threads=2),
+            ),
+        }
+        popper = _make_popper(bridge_data=bridge_data, card_runtimes=card_runtimes)
         assert popper._intake_budget(bridge_data) == 6
 
-    def test_budget_follows_a_config_snapshot_swap(self) -> None:
-        """A new config snapshot recomputes the budget; the cache is per snapshot, not forever."""
+    def test_budget_follows_a_refresh_of_the_card_configs(self) -> None:
+        """Replacing each card runtime's config in the shared map, as a config reload does, changes the budget."""
         first = make_mock_bridge_data(queue_size=1, max_threads=1)
-        popper = _make_popper(
-            bridge_data=first,
-            card_runtimes=make_test_card_runtimes(device_indices=(0, 1), config=first),
-        )
+        card_runtimes = make_test_card_runtimes(device_indices=(0, 1), config=first)
+        popper = _make_popper(bridge_data=first, card_runtimes=card_runtimes)
         assert popper._intake_budget(first) == 4
+
         second = make_mock_bridge_data(queue_size=2, max_threads=1)
+        for index, card in list(card_runtimes.items()):
+            card_runtimes[index] = dataclasses.replace(card, config=second)  # pyrefly: ignore - mock config
+
         assert popper._intake_budget(second) == 6
 
     async def test_queue_full_opens_one_slot_per_card_budget(self) -> None:

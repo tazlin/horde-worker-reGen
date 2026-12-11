@@ -3072,11 +3072,14 @@ class HordeWorkerProcessManager:
         # scale with how many cards are chewing on it: a flat budget sized for one card pauses intake on an
         # N-card worker while N-1 cards idle. Each driven card contributes the budget its own effective
         # (per-card override applied) performance mode names; one card with no overrides reproduces the
-        # original flat value exactly.
+        # original flat value exactly. Each card's effective config is ``CardRuntime.config``.
+        # ``_apply_reloaded_bridge_data`` refreshes it, and the file-watch reload then calls this method.
         card_budgets: dict[int, int] = {}
         if self._card_runtimes:
-            effective = resolve_all_effective_gpu_configs(self.bridge_data, sorted(self._card_runtimes))
-            card_budgets = {index: _performance_mode_megapixelsteps(config) for index, config in effective.items()}
+            card_budgets = {
+                index: _performance_mode_megapixelsteps(card.config)
+                for index, card in sorted(self._card_runtimes.items())
+            }
             threshold = sum(card_budgets.values())
         else:
             threshold = _performance_mode_megapixelsteps(self.bridge_data)
