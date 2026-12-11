@@ -89,6 +89,9 @@ def _renormalize_overridden_config(resolved: reGenBridgeData, *, changed_fields:
     here through the shared standalone helpers, with logging suppressed (the global config already logged
     them). Meta load/skip instructions are re-extracted only when the card replaced the corresponding model
     list, so a ``top 5`` / ``all sdxl`` entry in a per-card list is pulled out as it is for the global config.
+    When the card replaces either model list, the card's skipped models are removed from the card's model
+    list. A meta entry in a card's skip list is not resolved to model names here, so it does not remove any
+    model.
     """
     if resolved.extra_slow_worker:
         apply_extra_slow_clamps(
@@ -128,6 +131,14 @@ def _renormalize_overridden_config(resolved: reGenBridgeData, *, changed_fields:
         resolved.image_models_to_skip, resolved._meta_skip_instructions = _split_meta_instructions(
             resolved.image_models_to_skip,
         )
+
+    # ``load_config`` subtracts the global skip list from the global model list once, when the config is
+    # read. A card that replaces either list needs the same subtraction, because the pop offer and card
+    # eligibility read the card's ``image_models_to_load`` as the card's served models.
+    if changed_fields & {"image_models_to_load", "image_models_to_skip"}:
+        skipped = set(resolved.image_models_to_skip or [])
+        if skipped:
+            resolved.image_models_to_load = [model for model in resolved.image_models_to_load if model not in skipped]
 
 
 def _split_meta_instructions(entries: list[str]) -> tuple[list[str], list[str] | None]:

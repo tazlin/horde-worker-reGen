@@ -26,9 +26,11 @@ from horde_sdk.ai_horde_api.apimodels import (
 from horde_sdk.ai_horde_api.consts import METADATA_TYPE, METADATA_VALUE, RC
 from loguru import logger
 
-from horde_worker_regen.bridge_data.data_model import ModelPoolConfig
+from horde_worker_regen.bridge_data.data_model import ModelPoolConfig, reGenBridgeData
+from horde_worker_regen.bridge_data.gpu_config import resolve_all_effective_gpu_configs
 from horde_worker_regen.process_management.config.worker_state import PopGate, RecoveryParkReason, WorkerState
 from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
+from horde_worker_regen.process_management.gpu.gpu_eligibility import eligible_card_indices_for
 from horde_worker_regen.process_management.ipc.messages import HordeProcessState
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     CurrentDownloadStatus,
@@ -588,6 +590,44 @@ class TestHeterogeneousCardPopRotation:
         assert [request.nsfw for request in requests] == [False, False, False, False]
         assert [request.max_pixels for request in requests] == [2 * 8 * 64 * 64, 8 * 8 * 64 * 64] * 2
         assert [request.threads for request in requests] == [1, 2, 1, 2]
+
+    async def test_a_card_that_skips_a_model_does_not_offer_it_and_is_not_eligible_for_it(self) -> None:
+        """A model in one card's ``models_to_skip`` is offered only on the other card's pops and routed only there."""
+        base = reGenBridgeData.model_validate(
+            {
+                "api_key": "0" * 22,
+                "models_to_load": ["small-model", "large-model"],
+                "gpu_overrides": {1: {"models_to_skip": ["large-model"]}},
+            },
+        )
+        resolved = resolve_all_effective_gpu_configs(base, [0, 1])
+        card_runtimes = {
+            index: make_test_card_runtimes(device_indices=(index,), config=resolved[index])[index] for index in (0, 1)
+        }
+        session = Mock()
+        session.submit_request = AsyncMock(return_value=RequestErrorResponse(message="no jobs"))
+        popper = _make_popper(
+            process_map=_make_process_map_with_available_processes(),
+            horde_client_session=session,
+            bridge_data=base,  # type: ignore[arg-type]
+            card_runtimes=card_runtimes,
+        )
+
+        for _ in range(4):
+            popper._state.last_pop_no_jobs_available = False
+            await popper.api_job_pop(urgent=True)
+
+        requests = [call.args[0] for call in session.submit_request.call_args_list]
+        assert [set(request.models) for request in requests] == [
+            {"small-model", "large-model"},
+            {"small-model"},
+            {"small-model", "large-model"},
+            {"small-model"},
+        ]
+        large_job = make_job_pop_response(model="large-model")
+        small_job = make_job_pop_response(model="small-model")
+        assert eligible_card_indices_for(large_job, card_runtimes, baseline=None, weight_mb=None) == {0}
+        assert eligible_card_indices_for(small_job, card_runtimes, baseline=None, weight_mb=None) == {0, 1}
 
     async def test_requested_amount_follows_the_scoped_card(self) -> None:
         """The requested batch is the offered card's own ceiling, never the global or the other card's."""

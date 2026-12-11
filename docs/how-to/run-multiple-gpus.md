@@ -90,6 +90,13 @@ Overridable per card: `max_threads`, `queue_size`, `high_performance_mode`, `mod
 `whole_card_exclusive_residency`. `vram_to_leave_free` is also accepted per card and has no effect. Global-only fields (API key, downloader settings,
 alchemy, …) cannot be overridden per card and are rejected if you try.
 
+A card's `models_to_skip` removes those models from that card's served models. Pops for that card do not
+request them from the horde, and a job for one of them is not dispatched there. The other cards keep serving
+them. A card that sets both `models_to_load` and `models_to_skip` uses only its own skip list, so repeat any
+global skips that the card should keep. A meta entry such as `all sdxl` in a card's `models_to_skip` is not
+expanded, so list the model names. A card with one thread and one model left after its skips runs a single
+inference process.
+
 `max_batch` is a per-card ceiling on the images one request may ask for: the pop asks for the offered card's
 own ceiling, and a job arriving above a card's ceiling is not dispatched there.
 

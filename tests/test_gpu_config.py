@@ -189,6 +189,43 @@ class TestResolveCrossFieldRules:
         assert resolved.meta_load_instructions == ["top 5"]
 
 
+class TestResolvePerCardSkipList:
+    """A card's ``models_to_skip`` removes those models from the card's served models."""
+
+    def test_a_card_skip_list_removes_the_models_from_that_card_only(self) -> None:
+        """The card that skips a model does not serve it, and the other card and the global config still do."""
+        base = _make_base(
+            models_to_load=["small", "large_a", "large_b"],
+            gpu_overrides={1: {"models_to_skip": ["large_a", "large_b"]}},
+        )
+
+        resolved = resolve_all_effective_gpu_configs(base, [0, 1])
+
+        assert sorted(resolved[0].image_models_to_load) == ["large_a", "large_b", "small"]
+        assert resolved[1].image_models_to_load == ["small"]
+        assert sorted(base.image_models_to_load) == ["large_a", "large_b", "small"]
+
+    def test_a_card_model_list_is_reduced_by_the_card_skip_list(self) -> None:
+        """A card that sets both lists serves its model list minus its skip list, in the model list's order."""
+        base = _make_base(models_to_load=["small"])
+        override = GpuOverride.model_validate(
+            {"models_to_load": ["zeta", "alpha", "large"], "models_to_skip": ["large"]},
+        )
+
+        resolved = resolve_effective_gpu_config(base, override)
+
+        assert resolved.image_models_to_load == ["zeta", "alpha"]
+
+    def test_a_card_model_list_is_reduced_by_the_inherited_skip_list(self) -> None:
+        """A card that sets only its model list does not serve the models in the global skip list."""
+        base = _make_base(models_to_load=["small", "banned"], models_to_skip=["banned"])
+        override = GpuOverride.model_validate({"models_to_load": ["small", "banned", "extra"]})
+
+        resolved = resolve_effective_gpu_config(base, override)
+
+        assert resolved.image_models_to_load == ["small", "extra"]
+
+
 class TestResolveAll:
     """The orchestrator resolves the whole configured card set at once."""
 
