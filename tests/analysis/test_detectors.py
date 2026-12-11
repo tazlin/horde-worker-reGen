@@ -357,6 +357,15 @@ def _soft_reset(ts: str, *, level: int = 1) -> str:
     )
 
 
+def _queue_deadlock(ts: str) -> str:
+    """message_dispatcher.detect_deadlock: the worker declaring that the queue stopped with nothing running."""
+    return (
+        f"2026-06-25 {ts} | DEBUG    | horde_worker_regen.process_management.ipc.message_dispatcher:detect_deadlock:2788 - "
+        "Deadlock detected. pending=5 in_progress=0 pending_safety=0 pending_submit=0 "
+        "slots=[#2:-[WAITING_FOR_JOB], #3:-[WAITING_FOR_JOB]] device_free_vram=5294MB"
+    )
+
+
 def _give_up(ts: str, *, jobs: int) -> str:
     return (
         f"2026-06-25 {ts} | CRITICAL | horde_worker_regen.process_management.process_manager:_give_up_on_wedged_jobs:2111 - "
@@ -579,14 +588,46 @@ class TestSlowGenerationDropSpiral:
             ]
         )
 
+    @staticmethod
+    def _dropped_job(
+        short_id: str,
+        *,
+        popped_at: datetime,
+        waited: float,
+        generated: float,
+        process: int = 3,
+    ) -> list[str]:
+        """Return the pop, dispatch, finish and abort lines of one job dropped by the horde as too slow."""
+        full_id = f"{short_id}-0000-4000-8000-000000000000"
+        dispatched_at = popped_at + timedelta(seconds=waited)
+        finished_at = dispatched_at + timedelta(seconds=generated)
+        aborted_at = finished_at + timedelta(seconds=1)
+
+        def clock(moment: datetime) -> str:
+            return moment.strftime("%H:%M:%S.000")
+
+        return [
+            _popped_job(clock(popped_at), job_id=full_id),
+            _dispatch_line(clock(dispatched_at), job_id=short_id, process=process),
+            _inference_finished_line(clock(finished_at), job_id=short_id, seconds=generated, process=process),
+            _server_slow_abort(clock(aborted_at), job_id=full_id),
+        ]
+
     def test_sustained_aborts_with_maintenance_is_critical(self, tmp_path: Path) -> None:
-        """A run of slow-aborts that drew maintenance is the critical root-cause finding, with the metrics."""
+        """A run of slow-aborts that drew maintenance is the critical root-cause finding, with the metrics.
+
+        The slow-sampling lines are written while the dropped jobs generate on the process named in each line, so
+        their multiple and free VRAM describe the dropped jobs.
+        """
+        lines: list[str] = []
+        for index in range(3):
+            popped_at = datetime(2026, 6, 25, 6, 30 + index * 10)
+            lines.extend(self._dropped_job(f"dddd000{index}", popped_at=popped_at, waited=5, generated=200))
         bridge = self._bridge(
-            _slowdown_grade("05:15:13.000", ratio=4.0, free_vram_mb=5395),
-            _server_slow_abort("06:38:37.000"),
-            _server_slow_abort("06:42:12.000"),
-            _server_slow_abort("07:03:16.000"),
-            _slowdown_grade("07:04:00.000", ratio=4.1, free_vram_mb=5378),
+            *lines[:4],
+            _slowdown_grade("06:32:00.000", pid=3, ratio=4.0, free_vram_mb=5395),
+            *lines[4:],
+            _slowdown_grade("06:52:00.000", pid=3, ratio=4.1, free_vram_mb=5378),
             _maintenance_pop("07:33:02.000"),
         )
         finding = _diagnose(tmp_path, bridge)["slow_generation_drop_spiral"]
@@ -595,6 +636,80 @@ class TestSlowGenerationDropSpiral:
         # It corroborates with the worst slowdown ratio and the lowest free VRAM (the over-commit signature).
         assert "4.1x" in finding.headline
         assert "5378 MB" in " ".join(finding.evidence)
+        assert "Lower `max_power`" in finding.action
+
+    def test_dropped_jobs_that_waited_to_start_blame_the_queue_not_settings(self, tmp_path: Path) -> None:
+        """Dropped jobs that waited minutes and generated in seconds are a scheduling problem.
+
+        Slow-sampling lines from other jobs in the same session do not describe the dropped ones, so
+        they are neither cited nor allowed to turn the verdict into a settings problem.
+        """
+        lines: list[str] = []
+        for index in range(3):
+            popped_at = datetime(2026, 6, 25, 6, 30 + index * 10)
+            lines.extend(self._dropped_job(f"eeee000{index}", popped_at=popped_at, waited=240, generated=4))
+        bridge = self._bridge(
+            _slowdown_grade("06:20:00.000", pid=2, ratio=4.9, free_vram_mb=7053),
+            *lines,
+            _slowdown_grade("06:31:00.000", pid=2, ratio=4.7, free_vram_mb=7100),
+        )
+        finding = _diagnose(tmp_path, bridge)["slow_generation_drop_spiral"]
+        assert finding.title == "Jobs were dropped while waiting to start"
+        assert "waiting to start" in finding.headline
+        assert "4.9x" not in finding.headline
+        assert "own queue" in finding.action
+        assert "scheduling problem" in finding.action
+        assert "Lower `max_power`" not in finding.action
+        assert "`max_batch`" not in finding.action
+        evidence = " ".join(finding.evidence)
+        assert "expected sampling time" not in evidence
+        assert "eeee0000: waited 240s to start, generated for 4s" in evidence
+        assert "720s in total waiting to start" in evidence
+
+    def test_only_a_slow_sampling_line_on_a_dropped_job_is_cited(self, tmp_path: Path) -> None:
+        """Of two slow-sampling lines written while a dropped job generated, only the one on its process counts."""
+        popped_at = datetime(2026, 6, 25, 6, 30)
+        lines = self._dropped_job("ffff0000", popped_at=popped_at, waited=5, generated=180, process=3)
+        bridge = self._bridge(
+            *lines[:2],
+            _slowdown_grade("06:32:00.000", pid=3, ratio=4.2, free_vram_mb=5500),
+            _slowdown_grade("06:32:01.000", pid=2, ratio=9.9, free_vram_mb=1200),
+            *lines[2:],
+        )
+        finding = _diagnose(tmp_path, bridge)["slow_generation_drop_spiral"]
+        assert "4.2x" in finding.headline
+        assert "9.9x" not in finding.headline
+        evidence = " ".join(finding.evidence)
+        assert "process 3 is 4.2x" in evidence
+        assert "process 2" not in evidence
+        assert "1200 MB" not in evidence
+
+    def test_a_dropped_job_without_its_lines_is_named_and_left_out(self, tmp_path: Path) -> None:
+        """A dropped job whose pop is not in the log is said to be unreadable rather than guessed at."""
+        popped_at = datetime(2026, 6, 25, 6, 30)
+        unread_id = "abab0000-0000-4000-8000-000000000000"
+        bridge = self._bridge(
+            *self._dropped_job("acac0000", popped_at=popped_at, waited=200, generated=4),
+            _dispatch_line("06:40:00.000", job_id="abab0000"),
+            _server_slow_abort("06:43:00.000", job_id=unread_id),
+        )
+        finding = _diagnose(tmp_path, bridge)["slow_generation_drop_spiral"]
+        evidence = " ".join(finding.evidence)
+        assert "does not show where the time went for 1 of the 2 dropped jobs" in evidence
+        assert "abab0000" in evidence
+        assert "200s in total waiting to start" in evidence
+
+    def test_no_readable_dropped_job_says_so(self, tmp_path: Path) -> None:
+        """When the log does not split any dropped job, the evidence says so.
+
+        The evidence says that the dropped jobs' own split is not in the log.
+        """
+        bridge = self._bridge(
+            _server_slow_abort("06:38:37.000"),
+            _server_slow_abort("06:42:12.000", job_id="1b69c504-fd18-4474-8f99-3b9587a0fed9"),
+        )
+        finding = _diagnose(tmp_path, bridge)["slow_generation_drop_spiral"]
+        assert "does not show where the time went for 2 of the 2 dropped jobs" in " ".join(finding.evidence)
 
     def test_three_aborts_without_maintenance_is_critical(self, tmp_path: Path) -> None:
         """A spiral is defined by a sustained abort run; it is critical even before maintenance lands."""
@@ -1868,14 +1983,57 @@ class TestWholeCardNonHeadResidencyStarvation:
         bridge = "\n".join(
             [
                 f"2026-06-25 13:00:00.000 | DEBUG | hordelib.utils.logger:set_sinks:269 - {_STARTUP}",
+                _queue_deadlock("13:00:50.000"),
                 _dispatch_stall("13:01:00.000", reason=_DISPATCH_NONHEAD_REASON, model="Juggernaut XL"),
                 _soft_reset("13:01:30.000"),
+                _give_up("13:01:35.000", jobs=3),
             ],
         )
         findings = _diagnose(tmp_path, bridge)
         assert "whole_card_nonhead_residency_starvation" in findings
-        assert findings["whole_card_nonhead_residency_starvation"].severity is Severity.CRITICAL
-        assert findings["whole_card_nonhead_residency_starvation"].see_also is FindingKind.SCHEDULER_STARVATION_WEDGE
+        finding = findings["whole_card_nonhead_residency_starvation"]
+        assert finding.severity is Severity.CRITICAL
+        assert finding.see_also is FindingKind.SCHEDULER_STARVATION_WEDGE
+        assert "processes were rebuilt and 3 jobs dropped" in finding.headline
+
+    def test_a_soft_reset_after_a_stall_that_cleared_is_not_claimed(self, tmp_path: Path) -> None:
+        """A rebuild that ended a stall without a non-head hold in it is not this finding's consequence.
+
+        The hold clears and the queue moves on. Minutes later a different stall opens with a deadlock and ends
+        in a soft reset, with no non-head hold inside it.
+        """
+        bridge = "\n".join(
+            [
+                f"2026-06-25 13:00:00.000 | DEBUG | hordelib.utils.logger:set_sinks:269 - {_STARTUP}",
+                _dispatch_stall("13:01:00.000", reason=_DISPATCH_NONHEAD_REASON, model="Juggernaut XL"),
+                _dispatch_line("13:01:20.000", job_id="4006e936"),
+                _queue_deadlock("13:05:00.000"),
+                _soft_reset("13:06:30.000"),
+                _give_up("13:06:35.000", jobs=2),
+                _dispatch_stall("13:10:00.000", reason=_DISPATCH_NONHEAD_REASON, model="Juggernaut XL"),
+            ],
+        )
+        finding = _diagnose(tmp_path, bridge)["whole_card_nonhead_residency_starvation"]
+        assert finding.severity is Severity.WARNING
+        assert "rebuilt" not in finding.headline
+        assert "dropped" not in finding.headline
+        assert any(
+            "these holds did not fall inside any stall that a rebuild ended" in line for line in finding.evidence
+        )
+        assert all("Save-our-ship soft reset" not in line for line in finding.evidence)
+
+    def test_a_soft_reset_with_no_stall_opening_is_not_claimed(self, tmp_path: Path) -> None:
+        """A rebuild with no deadlock or wedge line since the queue last moved did not end a stall."""
+        bridge = "\n".join(
+            [
+                f"2026-06-25 13:00:00.000 | DEBUG | hordelib.utils.logger:set_sinks:269 - {_STARTUP}",
+                _dispatch_stall("13:01:00.000", reason=_DISPATCH_NONHEAD_REASON, model="Juggernaut XL"),
+                _soft_reset("13:01:30.000"),
+            ],
+        )
+        finding = _diagnose(tmp_path, bridge)["whole_card_nonhead_residency_starvation"]
+        assert finding.severity is Severity.WARNING
+        assert "rebuilt" not in finding.headline
 
     def test_starvation_without_escalation_is_warning(self, tmp_path: Path) -> None:
         """A non-head residency stall that did not escalate to a soft reset or drops is the lower-severity case."""
@@ -2009,6 +2167,16 @@ _GIVEN_UP_JOB = "34ce8495-7820-4af5-9723-b411698ff27f"
 _SLOT_FAULT_JOB = "597d4471-b223-4383-b874-86c6a1549594"
 _SAFETY_FAULT_JOB = "ebc711be-20b4-4dac-bdab-5b005fdf6c11"
 _STAGE_FAULT_JOB = "3217e6c9-30f3-4520-a810-672132a362cc"
+_POST_PROCESSING_AGED_OUT_JOB = "7d09b462-b6d4-4431-b003-4bd84c8a4c82"
+
+
+def _post_processing_aged_out(ts: str, *, job_id: str, waited: int = 90) -> str:
+    """post_process_orchestrator._age_out_unfittable: a finished job's post-processing never fitted its card."""
+    return (
+        f"2026-06-25 {ts} | WARNING  | horde_worker_regen.process_management.workers.post_process_orchestrator:"
+        f"_age_out_unfittable:873 - Post-processing for job {job_id} could not be admitted within {waited}s; "
+        "faulting it."
+    )
 
 
 class TestFaultedJobCensus:
@@ -2099,6 +2267,20 @@ class TestFaultedJobCensus:
             ),
         )
         assert "1 job failed" in findings["faulted_job_census"].headline
+
+    @pytest.mark.parametrize("waited", [90, 91, 247])
+    def test_a_post_processing_age_out_has_its_own_cause(self, tmp_path: Path, waited: int) -> None:
+        """A job failed because post-processing never fitted its card gets its own cause, whatever the wait was."""
+        findings = _diagnose(
+            tmp_path,
+            self._bridge(
+                _post_processing_aged_out("07:49:51.370", job_id=_POST_PROCESSING_AGED_OUT_JOB, waited=waited),
+                _fault_report("07:49:52.414", job_id=_POST_PROCESSING_AGED_OUT_JOB),
+            ),
+        )
+        finding = findings["faulted_job_census"]
+        assert "post-processing had no room on its card for the whole wait" in finding.evidence[0]
+        assert "other" not in finding.evidence[0]
 
 
 class TestPopLivenessFullQueue:

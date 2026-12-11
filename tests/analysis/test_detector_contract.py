@@ -60,6 +60,7 @@ from tests.analysis.test_detectors import (
     _pop_claim_engaged,
     _pop_claim_released,
     _post_processing_offer,
+    _queue_deadlock,
     _recovery,
     _safety_checked_job,
     _safety_cpu_fallback,
@@ -514,6 +515,7 @@ CONTRACTS: dict[str, Contract] = {
     ),
     "detect_whole_card_nonhead_residency_starvation": Contract(
         bridge=_bridge(
+            _queue_deadlock("13:00:50.000"),
             _dispatch_stall("13:01:00.000", reason=_DISPATCH_NONHEAD_REASON, model="Juggernaut XL"),
             _soft_reset("13:01:30.000"),
         ),

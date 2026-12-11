@@ -968,7 +968,8 @@ FINDING_SPECS: Mapping[FindingKind, FindingSpec] = _spec_table(
             "The horde reissues each failed job and counts it against this worker. Jobs dropped when the worker "
             "gave up on its queue mean the scheduler stalled and the backlog was dropped to recover. Jobs the "
             "safety check could not complete had images that were made and could not be checked. A fault in the "
-            "image process points at the process that ran the job."
+            "image process points at the process that ran the job. Jobs whose post-processing found no room on "
+            "the card had their images made, then waited until the worker failed them."
         ),
         see_also=FindingKind.SCHEDULER_STARVATION_WEDGE,
     ),

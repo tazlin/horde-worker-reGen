@@ -706,6 +706,16 @@ _SIGNATURE_LIST: list[LogSignature] = [
         dry_run_reason=_NO_FAULT,
     ),
     _signature(
+        "post_processing_admission_aged_out",
+        r"Post-processing for job (?P<job>\S+) could not be admitted within",
+        emitter="process_management.workers.post_process_orchestrator:_age_out_unfittable",
+        sample=(
+            "Post-processing for job 7d09b462-b6d4-4431-b003-4bd84c8a4c82 could not be admitted within 90s; "
+            "faulting it."
+        ),
+        dry_run_reason=_NO_FAULT,
+    ),
+    _signature(
         "stage_fault",
         r"(?P<stage>\w[\w -]*) stage faulted for job (?P<job>\S+?):",
         emitter="process_management.workers.inference_process:_run_sample_stage",
@@ -820,6 +830,20 @@ _SIGNATURE_LIST: list[LogSignature] = [
         ),
     ),
     _signature(
+        "server_slow_abort_job",
+        r"Processing Generation with ID (?P<job>\S+) took too long to process and has been aborted",
+        emitter="process_management.jobs.job_submitter:submit_single_generation",
+        sample=(
+            "Processing Generation with ID d2a16369-e70c-4288-aefe-084d41e79f25 took too long to process and "
+            "has been aborted! Please check your worker speed - this generation had to complete within 150 "
+            "seconds!"
+        ),
+        dry_run_reason=(
+            "the dry-run contract scenario generates well inside the horde's per-job deadline, so nothing is "
+            "aborted as too slow"
+        ),
+    ),
+    _signature(
         "slowdown_grade",
         r"is ([\d.]+)x its expected sampling time",
         emitter="process_management.lifecycle.process_lifecycle:_grade_running_inference",
@@ -828,6 +852,17 @@ _SIGNATURE_LIST: list[LogSignature] = [
             "the fake inference children in the dry-run scenario complete at a fixed fast rate, so grading "
             "never reports a multiple of expected time"
         ),
+    ),
+    _signature(
+        "slowdown_grade_process",
+        r"Inference on process (?P<process>\d+) is [\d.]+x its expected sampling time",
+        emitter="process_management.lifecycle.process_lifecycle:_grade_running_inference",
+        sample=("Inference on process 5 is 4.0x its expected sampling time (22s vs ~6s); watching for a hang."),
+        dry_run_reason=(
+            "the fake inference children in the dry-run scenario complete at a fixed fast rate, so grading "
+            "never reports a multiple of expected time"
+        ),
+        field_of="slowdown_grade",
     ),
     _signature(
         "safety_check_duration",

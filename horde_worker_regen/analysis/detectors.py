@@ -37,7 +37,7 @@ from horde_worker_regen.utils.oom_signature import OOM_TEXT_RE
 from .correlate import RecoveryDiagnostic, SessionContext, find_child_crash
 from .finding_kinds import SEVERITY_ORDER, Finding, FindingKind, Severity
 from .governor_signatures import GOVERNOR_ENTER_RE, GOVERNOR_EXIT_RE, GOVERNOR_PLAIN_PHRASES
-from .job_lifecycle import JobLifecycleModel, LaneRole, job_lifecycle_for, percentile
+from .job_lifecycle import JobLifecycleModel, JobRecord, LaneRole, job_lifecycle_for, percentile, short_job_id
 from .log_ingest import LogRecord
 from .log_signatures import pattern_for
 from .sessions import SessionEndReason
@@ -73,6 +73,10 @@ _POPPED_JOB_RE = pattern_for("popped_job_model")
 # The safety watchdog faulting a named job it could not check. Producer:
 # ``worker_recovery_coordinator`` (the id-anchored form of :data:`_SAFETY_UNRECOVERABLE_RE`).
 _SAFETY_UNRECOVERABLE_JOB_RE = pattern_for("safety_unrecoverable_job")
+# A finished job faulted because its post-processing chain never fitted its card within the patience.
+# Producer: ``post_process_orchestrator._age_out_unfittable``. The pattern stops before the waited seconds,
+# which vary per job.
+_POST_PROCESSING_AGED_OUT_RE = pattern_for("post_processing_admission_aged_out")
 # The retry suffix on a slot-side fault. Producer: the same dispatcher handler, which words a bounded
 # retry as "requeued for another attempt" (or a degraded, isolated one). An attempt that came back for a
 # retry is not a job the horde lost, so a census that counts it over-reports what the session dropped.
@@ -178,9 +182,13 @@ _TEXT_BUSY_FAULT_RUN_MIN_SPAN = timedelta(minutes=10)
 # against the worker, and a *sustained* run of them is the slow-generation death spiral that ends in
 # forced maintenance, distinct from save-our-ship give-ups.
 _SERVER_SLOW_ABORT_RE = pattern_for("server_slow_abort")
+# The same abort, keyed on the job named in it, so the dropped job's own lifecycle lines can be found.
+_SERVER_SLOW_ABORT_JOB_RE = pattern_for("server_slow_abort_job")
 # The worker-side corroboration: the inference grader flagging a job running N-times its expected
 # sampling time, with the residency snapshot (free VRAM) that fingerprints an over-committed device.
 _SLOWDOWN_GRADE_RE = pattern_for("slowdown_grade")
+# The process named in the grader's line. The line does not name a job, so it is tied to a job by process and time.
+_SLOWDOWN_GRADE_PROCESS_RE = pattern_for("slowdown_grade_process")
 # The wall-clock the safety stage took per check; a high average is the safety stage being the pipeline
 # bottleneck (e.g. CPU safety with safety_on_gpu off).
 _SAFETY_DURATION_RE = pattern_for("safety_check_duration")
@@ -2789,6 +2797,250 @@ def _spiral_latency_samples(lifecycle: JobLifecycleModel) -> tuple[float | None,
     return _median(latencies), _median(generations)
 
 
+_DROPPED_AFTER_GENERATION_TITLE = "Jobs were dropped while waiting after generation"
+_DROPPED_AFTER_GENERATION_ACTION = (
+    "Lowering `max_power` will not help. Speed up the safety check by turning on `safety_on_gpu`, so it does not "
+    "run on the CPU."
+)
+_DROPPED_SLOW_GENERATION_ACTION = (
+    "Lower `max_power`, `max_threads`, `queue_size` or `max_batch` so each job finishes in time. Put models on an "
+    "SSD and free up VRAM and RAM. Clearing maintenance without slowing the intake triggers it again."
+)
+
+
+class _DropPhase(enum.Enum):
+    """The three parts of a dropped job's time in the worker, each with its own remedy."""
+
+    WAITING = enum.auto()
+    GENERATION = enum.auto()
+    AFTER_GENERATION = enum.auto()
+
+
+@dataclass(frozen=True)
+class _DroppedJob:
+    """Represents one job dropped by the horde as too slow, with its time split from its own log lines.
+
+    A phase is None when a line that bounds it is not in the log, such as a pop before the capture began.
+    """
+
+    job_id: str | None
+    """The short job id, or None when the abort line did not name a job."""
+    abort: LogRecord
+    job: JobRecord | None
+    waiting_seconds: float | None
+    generation_seconds: float | None
+    after_generation_seconds: float | None
+    """From the inference-finished line to the horde's abort, which is when the submit was attempted."""
+
+    @property
+    def readable(self) -> bool:
+        """Whether every phase of this job's time is bounded by lines in the log."""
+        return (
+            self.waiting_seconds is not None
+            and self.generation_seconds is not None
+            and self.after_generation_seconds is not None
+        )
+
+    def phase_seconds(self, phase: _DropPhase) -> float:
+        """Return the seconds this job spent in ``phase``, or zero when that phase is not in the log."""
+        seconds = {
+            _DropPhase.WAITING: self.waiting_seconds,
+            _DropPhase.GENERATION: self.generation_seconds,
+            _DropPhase.AFTER_GENERATION: self.after_generation_seconds,
+        }[phase]
+        return seconds or 0.0
+
+    def describe(self) -> str:
+        """An evidence line with the job's id and its three phases."""
+        waiting = self.phase_seconds(_DropPhase.WAITING)
+        generation = self.phase_seconds(_DropPhase.GENERATION)
+        after_generation = self.phase_seconds(_DropPhase.AFTER_GENERATION)
+        return (
+            f"{self.job_id}: waited {waiting:.0f}s to start, generated for {generation:.0f}s, then spent "
+            f"{after_generation:.0f}s after generation."
+        )
+
+    def ran_on(self, process_id: int, moment: datetime) -> bool:
+        """Whether this job was generating on ``process_id`` at ``moment``."""
+        job = self.job
+        if job is None or job.process_id != process_id or job.dispatched_at is None:
+            return False
+        ended = job.inference_finished_at or self.abort.timestamp
+        return ended is not None and job.dispatched_at <= moment <= ended
+
+
+def _dropped_jobs(lifecycle: JobLifecycleModel, aborts: list[LogRecord]) -> list[_DroppedJob]:
+    """Split each job dropped by the horde as too slow into its phases, from the lines that name that job."""
+    dropped: list[_DroppedJob] = []
+    seen: set[str] = set()
+    for abort in aborts:
+        named = _SERVER_SLOW_ABORT_JOB_RE.search(abort.message)
+        if named is None:
+            dropped.append(_DroppedJob(None, abort, None, None, None, None))
+            continue
+        job_id = short_job_id(named.group("job"))
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        job = lifecycle.jobs.get(job_id)
+        after_generation: float | None = None
+        if job is not None and job.inference_finished_at is not None and abort.timestamp is not None:
+            after_generation = (abort.timestamp - job.inference_finished_at).total_seconds()
+        dropped.append(
+            _DroppedJob(
+                job_id=job_id,
+                abort=abort,
+                job=job,
+                waiting_seconds=job.pre_inference_seconds if job is not None else None,
+                generation_seconds=job.inference_seconds if job is not None else None,
+                after_generation_seconds=after_generation,
+            ),
+        )
+    return dropped
+
+
+def _slowdowns_on_dropped_jobs(slowdowns: list[LogRecord], dropped: list[_DroppedJob]) -> list[LogRecord]:
+    """Return the slow-sampling lines written while a dropped job was generating on the process named in the line.
+
+    A slow-sampling line names a process and does not name a job. A line written while another job ran on that
+    process does not show why these jobs were late.
+    """
+    tied: list[LogRecord] = []
+    for record in slowdowns:
+        process = _SLOWDOWN_GRADE_PROCESS_RE.search(record.message)
+        if process is None or record.timestamp is None:
+            continue
+        process_id = int(process.group("process"))
+        moment = record.timestamp
+        if any(job.ran_on(process_id, moment) for job in dropped):
+            tied.append(record)
+    return tied
+
+
+def _unreadable_dropped_note(dropped: list[_DroppedJob]) -> str | None:
+    """Say how many dropped jobs lack the lines that split them into phases.
+
+    Return None when every dropped job has them.
+    """
+    unreadable = [job for job in dropped if not job.readable]
+    if not unreadable:
+        return None
+    named = [job.job_id for job in unreadable if job.job_id is not None]
+    named_clause = f" Their job ids are {_clause_join(named)}." if named else ""
+    return (
+        f"The log does not show where the time went for {len(unreadable)} of the {len(dropped)} dropped jobs, "
+        f"so they are left out of the split.{named_clause}"
+    )
+
+
+def _slow_generation_finding(
+    *,
+    severity: Severity,
+    spiral: bool,
+    base_verdict: str,
+    tail: str,
+    aborts: list[LogRecord],
+    slowdowns: list[LogRecord],
+    lead_evidence: list[str],
+) -> list[Finding]:
+    """Build the spiral finding for jobs whose generation was the slow part.
+
+    ``slowdowns`` holds only the slow-sampling lines tied to a dropped job, so the multiple in the headline
+    and the free VRAM in the evidence describe the dropped jobs and not their neighbours.
+    """
+    ratios = [float(m.group(1)) for r in slowdowns if (m := _SLOWDOWN_GRADE_RE.search(r.message))]
+    free_vrams = [int(m.group(1)) for r in slowdowns if (m := _DEVICE_FREE_VRAM_RE.search(r.message))]
+    slow_clause = ""
+    slow_evidence: list[str] = []
+    if ratios:
+        slow_clause = f" Generation ran up to {max(ratios):.1f}x its expected time."
+        if free_vrams:
+            slow_evidence.append(
+                f"As little as {min(free_vrams)} MB of VRAM was free, so the card was over-committed."
+            )
+    return [
+        Finding(
+            kind=FindingKind.SLOW_GENERATION_DROP_SPIRAL,
+            severity=severity,
+            title_override=None if spiral else "Jobs were dropped for slow generation",
+            headline=(base_verdict + slow_clause).strip(),
+            action_addendum=_DROPPED_SLOW_GENERATION_ACTION,
+            evidence=lead_evidence
+            + slow_evidence
+            + ([tail] if tail else [])
+            + [_evidence(r) for r in (aborts[:2] + slowdowns[:2])],
+        ),
+    ]
+
+
+def _dropped_job_finding(
+    *,
+    severity: Severity,
+    spiral: bool,
+    base_verdict: str,
+    tail: str,
+    dropped: list[_DroppedJob],
+    slowdowns: list[LogRecord],
+) -> list[Finding]:
+    """Build the spiral finding from the dropped jobs' own phases, naming the phase that took the most time.
+
+    The caller passes at least one readable job. Jobs without every phase line in the log are counted in the
+    evidence and left out of the totals.
+    """
+    readable = [job for job in dropped if job.readable]
+    totals = {phase: sum(job.phase_seconds(phase) for job in readable) for phase in _DropPhase}
+    slowest = max(_DropPhase, key=lambda phase: totals[phase])
+    split = (
+        f"The {_count_text(len(readable), 'dropped job')} with every line present spent "
+        f"{totals[_DropPhase.WAITING]:.0f}s in total waiting to start, {totals[_DropPhase.GENERATION]:.0f}s "
+        f"generating and {totals[_DropPhase.AFTER_GENERATION]:.0f}s after generation."
+    )
+    unreadable_note = _unreadable_dropped_note(dropped)
+    lead_evidence = [split] + [job.describe() for job in readable[:8]] + ([unreadable_note] if unreadable_note else [])
+    aborts = [job.abort for job in dropped]
+    lead = base_verdict.rstrip(".")
+
+    if slowest is _DropPhase.GENERATION:
+        return _slow_generation_finding(
+            severity=severity,
+            spiral=spiral,
+            base_verdict=base_verdict,
+            tail=tail,
+            aborts=aborts,
+            slowdowns=slowdowns,
+            lead_evidence=lead_evidence,
+        )
+    tail_evidence = ([tail] if tail else []) + [_evidence(r) for r in (aborts[:2] + slowdowns[:2])]
+    if slowest is _DropPhase.WAITING:
+        return [
+            Finding(
+                kind=FindingKind.SLOW_GENERATION_DROP_SPIRAL,
+                severity=severity,
+                title_override="Jobs were dropped while waiting to start",
+                headline=f"{lead}, and most of their time went to waiting to start.",
+                action_addendum=(
+                    "The jobs waited in the worker's own queue before they started. That is a scheduling "
+                    "problem in the worker, so report it with a support bundle. Lowering `max_power` will not help."
+                ),
+                evidence=lead_evidence + tail_evidence,
+            ),
+        ]
+    safety_times = [
+        seconds for job in readable if job.job is not None and (seconds := job.job.safety_seconds) is not None
+    ]
+    safety_evidence = [f"Their longest safety check took {max(safety_times):.1f}s."] if safety_times else []
+    return [
+        Finding(
+            kind=FindingKind.SLOW_GENERATION_DROP_SPIRAL,
+            severity=severity,
+            title_override=_DROPPED_AFTER_GENERATION_TITLE,
+            headline=f"{lead}, and most of their time came after generation.",
+            action_addendum=_DROPPED_AFTER_GENERATION_ACTION,
+            evidence=lead_evidence + safety_evidence + tail_evidence,
+        ),
+    ]
+
+
 def _aging_finding(
     context: SessionContext,
     lifecycle: JobLifecycleModel,
@@ -2799,18 +3051,23 @@ def _aging_finding(
     tail: str,
     median_latency: float,
     median_gen: float,
+    unreadable_note: str,
 ) -> list[Finding]:
     """Build the "aged outside generation" spiral finding, attributed to the stage that actually held it.
 
     Splits the non-generation wait into pop->dispatch and inference-finished->submit and names the larger,
     because the two have opposite remedies and the ratio alone cannot tell them apart. With neither
     segment measurable the finding says the wait could not be located rather than naming a stage.
+
+    This finding reads every submitted job in the session, so it is used only when the log does not split any
+    dropped job, and ``unreadable_note`` says so in the evidence.
     """
     pre_segment, _inference_segment, post_segment = lifecycle.wait_segments()
     pre_median, post_median = pre_segment.median, post_segment.median
     # The caller's verdict is a whole sentence. The headline is one sentence, so it continues that verdict
     # and the two medians it rests on go to the evidence.
     lead = base_verdict.rstrip(".")
+    unreadable_evidence = [unreadable_note] if unreadable_note else []
     medians_clause = (
         f"Generation took a median {median_gen:.0f} seconds, and each job took a median {median_latency:.0f} "
         "seconds from offer to submit."
@@ -2830,7 +3087,8 @@ def _aging_finding(
                     "`horde-log jobs` to see where the wait is. Lowering `max_power` will not help, since "
                     "generation was already fast."
                 ),
-                evidence=[medians_clause]
+                evidence=unreadable_evidence
+                + [medians_clause]
                 + ([tail.strip()] if tail else [])
                 + [_evidence(record) for record in aborts[:2]],
             ),
@@ -2856,7 +3114,8 @@ def _aging_finding(
                     "held jobs from starting, and on a multi-card host whether work spread across the cards. "
                     "Run `horde-log jobs` for the per-job split."
                 ),
-                evidence=[medians_clause, split_clause]
+                evidence=unreadable_evidence
+                + [medians_clause, split_clause]
                 + ([tail.strip()] if tail else [])
                 + [_evidence(record) for record in (aborts[:2] + stall_evidence)],
                 see_also=FindingKind.MULTI_CARD_DISPATCH_SERIALIZATION,
@@ -2874,15 +3133,13 @@ def _aging_finding(
         Finding(
             kind=FindingKind.SLOW_GENERATION_DROP_SPIRAL,
             severity=severity,
-            title_override="Jobs were dropped while waiting after generation",
+            title_override=_DROPPED_AFTER_GENERATION_TITLE,
             headline=(
                 f"{lead}, and jobs spent most of a median {median_latency:.0f} seconds waiting after generation."
             ),
-            action_addendum=(
-                "Lowering `max_power` will not help. Speed up the safety check by turning on "
-                "`safety_on_gpu`, so it does not run on the CPU."
-            ),
-            evidence=[medians_clause, split_clause]
+            action_addendum=_DROPPED_AFTER_GENERATION_ACTION,
+            evidence=unreadable_evidence
+            + [medians_clause, split_clause]
             + ([safety_clause.strip()] if safety_clause else [])
             + ([tail.strip()] if tail else [])
             + [_evidence(record) for record in (aborts[:2] + safety_evidence)],
@@ -2899,19 +3156,21 @@ def detect_slow_generation_drop_spiral(context: SessionContext) -> list[Finding]
     as dropped jobs and answers with forced maintenance.
 
     Where the time went decides the remedy, and the three candidates call for opposite fixes, so the
-    verdict is attributed from the lifecycle split rather than assumed. When jobs waited far longer than
-    they generated, the wait is attributed to whichever of pop->dispatch (a scheduling problem) or
-    inference-finished->submit (a pipeline-balance problem) is the larger, and both medians are named. A
-    log that carries neither the dispatch nor the finish line cannot locate the wait at all, and the
-    verdict says so instead of naming a stage on no evidence.
+    verdict is attributed from the dropped jobs' own lines rather than assumed. Each dropped job's time is
+    split into waiting to start (pop to dispatch), generation, and after generation (inference finished
+    to the abort), and the verdict names the phase with the largest total across the dropped jobs. A
+    session's other jobs can be fast while the dropped ones waited, so the split is never read off them
+    while a dropped job can be read.
+
+    When the log does not split any dropped job, the verdict falls back to the session's submitted jobs and says
+    in the evidence that the dropped jobs' own split was not in the log. A log without the dispatch and
+    finish lines cannot locate the wait at all, and the verdict says so instead of naming
+    a stage on no evidence.
     """
     aborts = _matching(context.session.records, _SERVER_SLOW_ABORT_RE)
     if not aborts:
         return []
 
-    slowdowns = _matching(context.session.records, _SLOWDOWN_GRADE_RE)
-    ratios = [float(m.group(1)) for r in slowdowns if (m := _SLOWDOWN_GRADE_RE.search(r.message))]
-    free_vrams = [int(m.group(1)) for r in slowdowns if (m := _DEVICE_FREE_VRAM_RE.search(r.message))]
     timestamps = [r.timestamp for r in aborts if r.timestamp is not None]
     span_minutes = (timestamps[-1] - timestamps[0]).total_seconds() / 60 if len(timestamps) >= 2 else 0.0
     span_clause = f" over {span_minutes:.0f} min" if span_minutes >= 1 else ""
@@ -2921,10 +3180,25 @@ def detect_slow_generation_drop_spiral(context: SessionContext) -> list[Finding]
     spiral = forced_for_drops or len(aborts) >= _SLOW_ABORT_SPIRAL_THRESHOLD
     severity = Severity.CRITICAL if spiral else Severity.WARNING
 
-    # Decide whether jobs aged outside generation (fast generation, long pop->submit latency) or in
-    # generation itself (slow GPU). The two share the "too slow" abort but call for opposite fixes, so the
-    # detector measures the submitted jobs' own latency-vs-generation breakdown rather than guessing.
+    base_verdict = f"The horde dropped {_count_text(len(aborts), 'job')}{span_clause} for taking too long."
+    tail = "" if spiral else "Few so far. If the drops continue, the horde puts the worker into maintenance."
+
     lifecycle = job_lifecycle_for(context)
+    dropped = _dropped_jobs(lifecycle, aborts)
+    slowdowns = _slowdowns_on_dropped_jobs(_matching(context.session.records, _SLOWDOWN_GRADE_RE), dropped)
+    if any(job.readable for job in dropped):
+        return _dropped_job_finding(
+            severity=severity,
+            spiral=spiral,
+            base_verdict=base_verdict,
+            tail=tail,
+            dropped=dropped,
+            slowdowns=slowdowns,
+        )
+    unreadable_note = _unreadable_dropped_note(dropped) or ""
+
+    # The log does not split any dropped job, so decide from the session's submitted jobs whether jobs aged outside
+    # generation (fast generation, long pop->submit latency) or in generation itself (slow GPU).
     median_latency, median_gen = _spiral_latency_samples(lifecycle)
     queue_aging = (
         median_latency is not None
@@ -2932,9 +3206,6 @@ def detect_slow_generation_drop_spiral(context: SessionContext) -> list[Finding]
         and median_gen > 0
         and median_latency >= median_gen * _QUEUE_AGING_LATENCY_RATIO
     )
-
-    base_verdict = f"The horde dropped {_count_text(len(aborts), 'job')}{span_clause} for taking too long."
-    tail = "" if spiral else "Few so far. If the drops continue, the horde puts the worker into maintenance."
 
     if queue_aging:
         assert median_latency is not None and median_gen is not None
@@ -2947,30 +3218,17 @@ def detect_slow_generation_drop_spiral(context: SessionContext) -> list[Finding]
             tail=tail,
             median_latency=median_latency,
             median_gen=median_gen,
+            unreadable_note=unreadable_note,
         )
-
-    slow_clause = ""
-    slow_evidence: list[str] = []
-    if ratios:
-        slow_clause = f" Generation ran up to {max(ratios):.1f}x its expected time."
-        if free_vrams:
-            slow_evidence.append(
-                f"As little as {min(free_vrams)} MB of VRAM was free, so the card was over-committed."
-            )
-    return [
-        Finding(
-            kind=FindingKind.SLOW_GENERATION_DROP_SPIRAL,
-            severity=severity,
-            title_override=None if spiral else "Jobs were dropped for slow generation",
-            headline=(base_verdict + slow_clause).strip(),
-            action_addendum=(
-                "Lower `max_power`, `max_threads`, `queue_size` or `max_batch` so each job finishes in time. Put "
-                "models on an SSD and free up VRAM and RAM. Clearing maintenance without slowing the intake "
-                "triggers it again."
-            ),
-            evidence=slow_evidence + ([tail] if tail else []) + [_evidence(r) for r in (aborts[:2] + slowdowns[:2])],
-        ),
-    ]
+    return _slow_generation_finding(
+        severity=severity,
+        spiral=spiral,
+        base_verdict=base_verdict,
+        tail=tail,
+        aborts=aborts,
+        slowdowns=slowdowns,
+        lead_evidence=[unreadable_note] if unreadable_note else [],
+    )
 
 
 def detect_consecutive_failure_pause(context: SessionContext) -> list[Finding]:
@@ -3545,29 +3803,124 @@ def detect_whole_card_nonhead_residency_starvation(context: SessionContext) -> l
     supervisor soft-resets and faults the backlog. The whole-card residency is meant to be granted only to the
     head, so a firing here means a non-head model claimed the card, distinct from a genuine VRAM-budget
     over-deferral, which this would otherwise be mistaken for (the card looks idle with ample free VRAM).
+
+    A soft reset is this finding's consequence only when one of these stall lines falls inside the stall that
+    the reset ended (see :func:`_nonhead_stall_episodes`). A reset elsewhere in the session ended another
+    stall or a recovery, so it is mentioned in the evidence and kept out of the headline and the severity.
     """
     starvations = _matching(context.session.records, _WHOLE_CARD_NONHEAD_RE)
     if not starvations:
         return []
     soft_resets = _matching(context.session.records, _SOFT_RESET_RE)
-    dropped = _total_dropped_jobs(context.session.records)
-    escalated = bool(soft_resets) or dropped > 0
+    episodes = _nonhead_stall_episodes(context, starvations=starvations, soft_resets=soft_resets)
+    escalated = bool(episodes)
+    dropped = sum(episode.dropped for episode in episodes)
+    if escalated:
+        outcome = f", then processes were rebuilt and {_count_text(dropped, 'job')} dropped."
+        cited = [record for episode in episodes for record in episode.stalls[:2]][:2] + [episodes[0].reset]
+        unattributed: list[str] = []
+    else:
+        outcome = "." if soft_resets else ", and the stall cleared on its own."
+        cited = starvations[:2]
+        unattributed = (
+            [
+                f"The worker rebuilt its processes {_times_text(len(soft_resets))} this session, but these holds "
+                "did not fall inside any stall that a rebuild ended."
+            ]
+            if soft_resets
+            else []
+        )
     return [
         Finding(
             kind=FindingKind.WHOLE_CARD_NONHEAD_RESIDENCY_STARVATION,
             severity=Severity.CRITICAL if escalated else Severity.WARNING,
             headline=(
                 f"The next job was held back {_times_text(len(starvations))} while the card was reserved for a later "
-                "job"
-                + (
-                    f", then processes were rebuilt and {_count_text(dropped, 'job')} dropped."
-                    if escalated
-                    else ", and the stall cleared on its own."
-                )
+                f"job{outcome}"
             ),
-            evidence=[_evidence(r) for r in (starvations[:2] + soft_resets[:1])],
+            evidence=unattributed + [_evidence(r) for r in cited],
         ),
     ]
+
+
+@dataclass(frozen=True)
+class _NonheadStallEpisode:
+    """Represents one soft reset that ended a stall containing non-head residency stall lines."""
+
+    opened: LogRecord
+    """The first deadlock or wedge line after the queue last moved, which opened the stall."""
+    reset: LogRecord
+    stalls: list[LogRecord]
+    dropped: int
+    """The number of jobs given up on between the opening line and the next dispatch after the reset."""
+
+
+def _nonhead_stall_episodes(
+    context: SessionContext,
+    *,
+    starvations: list[LogRecord],
+    soft_resets: list[LogRecord],
+) -> list[_NonheadStallEpisode]:
+    """Pair each soft reset with the non-head stall lines inside the stall it ended.
+
+    The stall ended by a reset opens at the first deadlock or wedge line after the queue last moved, which is
+    the later of the last dispatch and the previous reset. A dispatch means the queue was moving, so a stall
+    line before it belongs to a stall that cleared. A reset with no opening line ended a crash or hang
+    recovery rather than a stall, and is not paired.
+    """
+    records = context.session.records
+    escalations = [
+        record
+        for record in records
+        if record.timestamp is not None
+        and (_WEDGE_ESCALATION_RE.search(record.message) or _WHOLE_CARD_WEDGE_RE.search(record.message))
+        and not _SOFT_RESET_RE.search(record.message)
+    ]
+    dispatches = sorted(
+        job.dispatched_at for job in job_lifecycle_for(context).jobs.values() if job.dispatched_at is not None
+    )
+    give_ups = _matching(records, _GIVE_UP_RE)
+    timed_resets = [reset for reset in soft_resets if reset.timestamp is not None]
+
+    episodes: list[_NonheadStallEpisode] = []
+    previous_reset_at: datetime | None = None
+    for reset in timed_resets:
+        reset_at = reset.timestamp
+        assert reset_at is not None
+        dispatch_index = bisect.bisect_left(dispatches, reset_at)
+        last_dispatch = dispatches[dispatch_index - 1] if dispatch_index > 0 else None
+        moved_at = max((moment for moment in (last_dispatch, previous_reset_at) if moment is not None), default=None)
+        previous_reset_at = reset_at
+        opened = next(
+            (
+                record
+                for record in escalations
+                if record.timestamp is not None
+                and (moved_at is None or record.timestamp > moved_at)
+                and record.timestamp < reset_at
+            ),
+            None,
+        )
+        if opened is None or opened.timestamp is None:
+            continue
+        opened_at = opened.timestamp
+        stalls = [
+            stall for stall in starvations if stall.timestamp is not None and opened_at <= stall.timestamp <= reset_at
+        ]
+        if not stalls:
+            continue
+        resumed_at = dispatches[dispatch_index] if dispatch_index < len(dispatches) else None
+        dropped = 0
+        for give_up in give_ups:
+            if give_up.timestamp is None or give_up.timestamp < opened_at:
+                continue
+            if resumed_at is not None and give_up.timestamp > resumed_at:
+                continue
+            count = _GIVE_UP_RE.search(give_up.message)
+            if count is not None:
+                dropped += int(count.group(1))
+        episodes.append(_NonheadStallEpisode(opened=opened, reset=reset, stalls=stalls, dropped=dropped))
+    return episodes
 
 
 @dataclass(frozen=True)
@@ -4254,6 +4607,9 @@ _FAULT_CAUSE_STAGE = "a stage of the split pipeline failed (disaggregation)"
 _FAULT_CAUSE_SAFETY = "the safety check could not be completed"
 _FAULT_CAUSE_PROCESS = "fault in the image process"
 _FAULT_CAUSE_GAVE_UP = "dropped when the worker gave up on its queue"
+_FAULT_CAUSE_POST_PROCESSING_AGED_OUT = (
+    "images made but post-processing had no room on its card for the whole wait and the job was failed"
+)
 _FAULT_CAUSE_OTHER = "other"
 """The cause labels the failed-jobs evidence prints. Display text only, never compared."""
 
@@ -4312,6 +4668,9 @@ def _faulted_jobs(context: SessionContext) -> list[_FaultedJob]:
         safety = _SAFETY_UNRECOVERABLE_JOB_RE.search(record.message)
         if safety is not None:
             id_anchored[safety.group("job")] = _FAULT_CAUSE_SAFETY
+        aged_out = _POST_PROCESSING_AGED_OUT_RE.search(record.message)
+        if aged_out is not None:
+            id_anchored[aged_out.group("job")] = _FAULT_CAUSE_POST_PROCESSING_AGED_OUT
 
     faults: dict[str, _FaultedJob] = {}
     for record in parent:
