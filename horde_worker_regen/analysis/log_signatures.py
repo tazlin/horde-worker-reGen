@@ -1827,6 +1827,19 @@ _SIGNATURE_LIST: list[LogSignature] = [
         sample="Advertising models in pop request: 2 [\"'Anima-Turbo-v1.1'\", \"'Babes'\"]",
     ),
     _signature(
+        "card_scoped_pop",
+        r"Card-scoped pop: selecting card (?P<device>\d+) due to ",
+        emitter="process_management.jobs.job_popper:api_job_pop",
+        sample=(
+            "Card-scoped pop: selecting card 1 due to heterogeneous offer rotation. The request includes only "
+            "combinations supported by that card."
+        ),
+        dry_run_reason=(
+            "the dry-run harness drives two cards with one profile and keeps both fed, so it does not scope a "
+            "pop to one card"
+        ),
+    ),
+    _signature(
         "no_job_available",
         r"^No job available\. .*\(Skipped reasons: (?P<reasons>\{.*\})\)$",
         emitter="process_management.jobs.job_popper:api_job_pop",

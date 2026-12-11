@@ -19,6 +19,7 @@ from horde_worker_regen.analysis.sessions import segment_sessions
 from tests.analysis.test_job_lifecycle import (
     auxiliary_lane_safety_sharing,
     bridge,
+    card_scoped_pop,
     driving_cards,
     inference_dispatched,
     inference_finished,
@@ -219,6 +220,103 @@ class TestMultiCardDispatchSerialization:
             for line in empty_queue.splitlines()
         )
         assert "multi_card_dispatch_serialization" not in diagnose(tmp_path, empty_queue)
+
+
+def _two_card_intake_session(
+    *,
+    small_card_fed: bool = False,
+    scoped_pops: bool = False,
+    minutes: int = 40,
+) -> str:
+    """A large card and a small card over ``minutes``, the large card always with two more jobs queued.
+
+    The large card (process 3) runs 60 second jobs back to back. Unless ``small_card_fed``, the small card
+    (process 4) gets one 20 second job a minute, popped when the job starts, so the small card idles 40
+    seconds of each minute beside a queue that holds only the large card's jobs. With ``scoped_pops`` every
+    large job is fetched by a request made for the small card.
+    """
+    lines: list[str] = [
+        inference_lane_started(_stamp(0), process=3, device=0),
+        inference_lane_started(_stamp(0), process=4, device=1),
+    ]
+    events: list[tuple[float, str]] = []
+    for index in range(minutes):
+        start = 120.0 + index * 60.0
+        large = _job_id(index)
+        if scoped_pops:
+            events.append((start - 120.0, card_scoped_pop(_stamp(start - 120.0), device=1)))
+        events.append((start - 120.0, popped_job(_stamp(start - 120.0), job_id=large, model="Large model")))
+        events.append((start, inference_dispatched(_stamp(start), job_id=large, process=3)))
+        events.append(
+            (
+                start + 60.0,
+                inference_finished(_stamp(start + 60.0), job_id=large, model="Large model", process=3, seconds=60.0),
+            ),
+        )
+        for slot in range(3 if small_card_fed else 1):
+            small = _job_id(1000 + index * 3 + slot)
+            begin = start + slot * 20.0
+            popped = begin - 20.0 if small_card_fed else begin
+            events.append((popped, popped_job(_stamp(popped), job_id=small, model="Small model")))
+            events.append((begin, inference_dispatched(_stamp(begin), job_id=small, process=4)))
+            events.append(
+                (
+                    begin + 20.0,
+                    inference_finished(
+                        _stamp(begin + 20.0),
+                        job_id=small,
+                        model="Small model",
+                        process=4,
+                        seconds=20.0,
+                    ),
+                ),
+            )
+    events.sort(key=lambda event: event[0])
+    return bridge(lines + [line for _, line in events])
+
+
+class TestCardIdleBehindOtherCardWork:
+    """A card that idles while every queued job is one that another card later runs."""
+
+    def test_fires_for_the_card_that_idles_beside_the_other_cards_queue(self, tmp_path: Path) -> None:
+        """The small card idles two thirds of each minute while only the large card's jobs wait."""
+        finding = diagnose(tmp_path, _two_card_intake_session())["card_idle_behind_other_card_work"]
+
+        assert finding.severity is Severity.WARNING
+        assert finding.headline.startswith("Card 1 was idle for 28 minutes, 67% of the session")
+        assert finding.action_addendum is None
+        joined = " ".join(finding.evidence)
+        assert "card 0: running a job 9" in joined
+        assert 'models waiting while card 1 was idle, by waiting time: "Large model"' in joined
+        assert "job requests made for card" not in joined
+
+    def test_names_the_skip_list_when_the_cards_requests_fetch_models_it_never_ran(self, tmp_path: Path) -> None:
+        """When requests made for the small card return the large card's model, the advice adds the skip list."""
+        finding = diagnose(tmp_path, _two_card_intake_session(scoped_pops=True))["card_idle_behind_other_card_work"]
+
+        assert finding.action_addendum is not None
+        assert "`models_to_skip`" in finding.action_addendum
+        assert (
+            "job requests made for card 1: 40, and 40 returned a job. 40 of those jobs were for a model never "
+            "run on that card."
+        ) in finding.evidence
+
+    def test_silent_when_the_small_card_is_fed(self, tmp_path: Path) -> None:
+        """A small card that runs back to back does not idle, however long the large card's queue is."""
+        assert "card_idle_behind_other_card_work" not in diagnose(
+            tmp_path,
+            _two_card_intake_session(small_card_fed=True),
+        )
+
+    def test_silent_on_a_short_capture(self, tmp_path: Path) -> None:
+        """Twenty minutes is mostly startup on a real host, so the detector does not check the share."""
+        assert "card_idle_behind_other_card_work" not in diagnose(tmp_path, _two_card_intake_session(minutes=20))
+
+    def test_silent_on_a_single_card_worker(self, tmp_path: Path) -> None:
+        """A worker with one card does not have another card whose jobs it could wait behind."""
+        text = _two_card_intake_session()
+        one_card = "\n".join(line for line in text.splitlines() if "process 4" not in line and "#4" not in line)
+        assert "card_idle_behind_other_card_work" not in diagnose(tmp_path, one_card)
 
 
 class TestModelChurn:

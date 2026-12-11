@@ -105,6 +105,7 @@ class FindingKind(enum.StrEnum):
     HOST_RAM_STARVATION = "host_ram_starvation"
 
     MULTI_CARD_DISPATCH_SERIALIZATION = "multi_card_dispatch_serialization"
+    CARD_IDLE_BEHIND_OTHER_CARD_WORK = "card_idle_behind_other_card_work"
     HEAD_DISPATCH_STALL = "head_dispatch_stall"
     SLOW_GENERATION_DROP_SPIRAL = "slow_generation_drop_spiral"
     POST_PROCESSING_DEFERRAL_STARVATION = "post_processing_deferral_starvation"
@@ -738,6 +739,22 @@ FINDING_SPECS: Mapping[FindingKind, FindingSpec] = _spec_table(
             "whole-card reservation, or a per-card lease."
         ),
         see_also=FindingKind.MODEL_CHURN,
+    ),
+    FindingSpec(
+        kind=FindingKind.CARD_IDLE_BEHIND_OTHER_CARD_WORK,
+        title="A card sat idle while jobs waited for another card",
+        action=(
+            "Update the worker if a newer version is available. If this still happens, run `horde-log duty` "
+            "and report it with the log."
+        ),
+        detail=(
+            "The worker limits how many jobs it holds at once. Jobs that only one card can run count toward "
+            "that limit, so they can stop the worker from requesting jobs for another card. Older versions "
+            "counted the jobs of every card together, in the queue limit and in the megapixelstep pause. "
+            "The worker now counts them per card when the cards have different settings. "
+            "The horde may also not have any jobs for the idle card's models. That is not a fault."
+        ),
+        see_also=FindingKind.MULTI_CARD_DISPATCH_SERIALIZATION,
     ),
     FindingSpec(
         kind=FindingKind.HEAD_DISPATCH_STALL,

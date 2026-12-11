@@ -45,6 +45,8 @@ _FAULT_REPORTED_RE = pattern_for("fault_reported")
 _BATCH_IDS_RE = pattern_for("batch_ids")
 _BATCH_ID_ENTRY_RE = pattern_for("batch_id_entry")
 _LINE_SKIP_RE = pattern_for("line_skip")
+_CARD_SCOPED_POP_RE = pattern_for("card_scoped_pop")
+_NO_JOB_AVAILABLE_RE = pattern_for("no_job_available")
 
 _INFERENCE_LANE_RE = pattern_for("inference_lane_started")
 _POST_PROCESS_LANE_RE = pattern_for("post_process_lane_started")
@@ -77,6 +79,13 @@ _SHORT_ID_LENGTH = 8
 truncation is the only join key available across a job's whole lifecycle."""
 
 _IDLE_LANE_STATE = "WAITING_FOR_JOB"
+
+_SCOPED_POP_ANSWER_SECONDS = 60.0
+"""A popped job belongs to the card-scoped request before it only when the pop follows the request within this
+many seconds.
+
+A failed request does not write a log line, so without the bound the parser would tie a later worker-wide pop
+to the failed request."""
 
 
 def short_job_id(job_id: str) -> str:
@@ -142,6 +151,8 @@ class JobRecord:
     popped_at: datetime | None = None
     effective_megapixelsteps: int | None = None
     batch: int | None = None
+    pop_scoped_card: int | None = None
+    """The card whose offer fetched this job, or None when the request was not scoped to one card."""
     uses_loras: bool | None = None
     uses_post_processing: bool | None = None
     dispatched_at: datetime | None = None
@@ -369,6 +380,42 @@ class IpcDrainProfile:
 
 
 @dataclass
+class CardIdleProfile:
+    """Represents how one card's time divides between running a job and waiting, by what was queued.
+
+    The card of a queued job is the card that later ran it, so a job that either card could run counts for
+    the card that took it.
+    """
+
+    device_index: int
+    busy_seconds: float = 0.0
+    """Time with a job between dispatch and the end of inference on this card."""
+    idle_behind_other_cards_seconds: float = 0.0
+    """Idle time in which jobs were queued and every one of them later ran on another card."""
+    idle_with_own_work_seconds: float = 0.0
+    """Idle time with a queued job that later ran on this card, or one that was never dispatched."""
+    idle_empty_queue_seconds: float = 0.0
+    queued_model_seconds: dict[str, float] = field(default_factory=dict)
+    """The :attr:`idle_behind_other_cards_seconds` shared among the models queued at the time."""
+
+    @property
+    def observed_seconds(self) -> float:
+        """The total seconds covered by the four states."""
+        return (
+            self.busy_seconds
+            + self.idle_behind_other_cards_seconds
+            + self.idle_with_own_work_seconds
+            + self.idle_empty_queue_seconds
+        )
+
+    @property
+    def idle_behind_other_cards_share(self) -> float:
+        """The share of the observed span the card spent idle behind other cards' jobs."""
+        observed = self.observed_seconds
+        return self.idle_behind_other_cards_seconds / observed if observed > 0 else 0.0
+
+
+@dataclass
 class JobLifecycleModel:
     """Represents one session's parsed job lifecycle, lane placement, and status census.
 
@@ -386,6 +433,10 @@ class JobLifecycleModel:
     line_skips: list[LineSkipEvent] = field(default_factory=list)
     model_movement: ModelMovement = field(default_factory=ModelMovement)
     ipc_drain_timestamps: list[datetime] = field(default_factory=list)
+    card_scoped_pops: dict[int, int] = field(default_factory=dict)
+    """How many pop requests were scoped to each card's offer."""
+    ended_at: datetime | None = None
+    """The stamp of the session's last record, which closes the wait of a job that was never dispatched."""
     dispatch_events: int = 0
     """How many times the scheduler seated work on an inference lane.
 
@@ -489,6 +540,68 @@ class JobLifecycleModel:
         ]
         return _sweep_concurrency(intervals)
 
+    def card_idle_census(self) -> dict[int, CardIdleProfile]:
+        """Each card's busy and idle time, with the idle time split by which card the queued jobs ran on.
+
+        A job is queued from its pop to its dispatch and busies its card from dispatch to the end of
+        inference. A job that was never dispatched does not have a card, so it counts as work for every card. A
+        job with an unknown card then cannot make a card count as idle behind other cards' jobs. The census
+        takes its cards from the dispatched jobs, so it does not need the boot lines.
+        """
+        cards = sorted({job.device_index for job in self.jobs.values() if job.device_index is not None})
+        events: list[tuple[datetime, int, JobRecord]] = []
+        for job in self.jobs.values():
+            if job.dispatched_at is None and (job.inference_finished_at or job.submitted_at) is not None:
+                # The capture begins after this job's dispatch, so its wait is not in the log.
+                continue
+            if job.dispatched_at is not None and job.device_index is None:
+                continue
+            queue_end = job.dispatched_at or job.faulted_at or self.ended_at
+            if job.popped_at is not None and queue_end is not None and queue_end > job.popped_at:
+                events.append((job.popped_at, _QUEUE_ENTER, job))
+                events.append((queue_end, _QUEUE_LEAVE, job))
+            if (
+                job.dispatched_at is not None
+                and job.inference_finished_at is not None
+                and job.inference_finished_at > job.dispatched_at
+            ):
+                events.append((job.dispatched_at, _BUSY_ENTER, job))
+                events.append((job.inference_finished_at, _BUSY_LEAVE, job))
+        profiles = {card: CardIdleProfile(device_index=card) for card in cards}
+        if not events:
+            return profiles
+        events.sort(key=lambda event: (event[0], event[1]))
+
+        busy = dict.fromkeys(cards, 0)
+        queued: dict[str, JobRecord] = {}
+        previous = events[0][0]
+        for timestamp, kind, job in events:
+            elapsed = (timestamp - previous).total_seconds()
+            previous = timestamp
+            if elapsed > 0:
+                queued_cards = {waiting.device_index for waiting in queued.values()}
+                for card, profile in profiles.items():
+                    if busy[card] > 0:
+                        profile.busy_seconds += elapsed
+                    elif not queued:
+                        profile.idle_empty_queue_seconds += elapsed
+                    elif card in queued_cards or None in queued_cards:
+                        profile.idle_with_own_work_seconds += elapsed
+                    else:
+                        profile.idle_behind_other_cards_seconds += elapsed
+                        for waiting in queued.values():
+                            model = waiting.model or _UNKNOWN_MODEL
+                            profile.queued_model_seconds[model] = profile.queued_model_seconds.get(
+                                model, 0.0
+                            ) + elapsed / len(queued)
+            if kind == _QUEUE_ENTER:
+                queued[job.job_id] = job
+            elif kind == _QUEUE_LEAVE:
+                queued.pop(job.job_id, None)
+            elif job.device_index is not None:
+                busy[job.device_index] += 1 if kind == _BUSY_ENTER else -1
+        return profiles
+
     def line_skip_census(self) -> dict[str, int]:
         """How many jobs were seated ahead of the head, by the scheduler's reason token."""
         census: dict[str, int] = {}
@@ -509,6 +622,11 @@ class JobLifecycleModel:
         stamps = [snapshot.timestamp for snapshot in self.status_snapshots if snapshot.timestamp is not None]
         gaps = [(later - earlier).total_seconds() for earlier, later in zip(stamps, stamps[1:], strict=False)]
         return _median(gaps)
+
+
+_BUSY_LEAVE, _QUEUE_LEAVE, _QUEUE_ENTER, _BUSY_ENTER = range(4)
+"""Census event kinds, in the order the census sorts events that share a stamp."""
+_UNKNOWN_MODEL = "unknown model"
 
 
 def percentile(values: Sequence[float], quantile: float) -> float | None:
@@ -725,6 +843,7 @@ class _LifecycleParser:
         self._moved_to_ram = 0
         self._dispatch_events = 0
         self._last_dispatched: JobRecord | None = None
+        self._scoped_pop: tuple[int, datetime | None] | None = None
         self._open_lanes: list[LaneStatus] = []
         self._open_timestamp: datetime | None = None
         self._snapshot_open = False
@@ -741,6 +860,8 @@ class _LifecycleParser:
     def feed(self, record: LogRecord) -> None:
         """Fold one orchestrator record into the model."""
         message = record.message
+        if record.timestamp is not None:
+            self._model.ended_at = record.timestamp
         if self._feed_status(record, message):
             return
         if self._feed_job(record, message):
@@ -827,8 +948,20 @@ class _LifecycleParser:
             job.popped_at = record.timestamp
             job.effective_megapixelsteps = int(pop.group("emps"))
             job.batch = int(pop.group("batch"))
+            job.pop_scoped_card = self._take_scoped_pop(record.timestamp)
             job.uses_loras = _parse_bool(pop.group("loras"))
             job.uses_post_processing = _parse_bool(pop.group("post"))
+            return True
+
+        scoped = _CARD_SCOPED_POP_RE.search(message)
+        if scoped is not None:
+            card = int(scoped.group("device"))
+            self._scoped_pop = (card, record.timestamp)
+            self._model.card_scoped_pops[card] = self._model.card_scoped_pops.get(card, 0) + 1
+            return True
+
+        if _NO_JOB_AVAILABLE_RE.search(message):
+            self._scoped_pop = None
             return True
 
         dispatch = _DISPATCH_RE.search(message)
@@ -923,6 +1056,20 @@ class _LifecycleParser:
                 job.model = job.model or pending.model
             return True
         return False
+
+    def _take_scoped_pop(self, popped_at: datetime | None) -> int | None:
+        """Return the card of the open card-scoped request before this pop, and close that request."""
+        scoped, self._scoped_pop = self._scoped_pop, None
+        if scoped is None:
+            return None
+        card, requested_at = scoped
+        if (
+            popped_at is not None
+            and requested_at is not None
+            and (popped_at - requested_at).total_seconds() > _SCOPED_POP_ANSWER_SECONDS
+        ):
+            return None
+        return card
 
     # endregion
 

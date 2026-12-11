@@ -46,6 +46,27 @@ def popped_job(ts: str, *, job_id: str, model: str, emps: int = 35, batch: int =
     )
 
 
+def card_scoped_pop(ts: str, *, device: int) -> str:
+    """job_popper.api_job_pop: a pop request whose offer is one card's."""
+    return _line(
+        ts,
+        "DEBUG",
+        "horde_worker_regen.process_management.jobs.job_popper:api_job_pop:2558",
+        f"Card-scoped pop: selecting card {device} due to heterogeneous offer rotation. The request includes "
+        "only combinations supported by that card.",
+    )
+
+
+def no_job_available(ts: str) -> str:
+    """job_popper.api_job_pop: a pop request that returned without a job."""
+    return _line(
+        ts,
+        "INFO",
+        "horde_worker_regen.process_management.jobs.job_popper:api_job_pop:2676",
+        "No job available. Current number of popped jobs: 0. (Skipped reasons: {'models': 12})",
+    )
+
+
 def job_queue(ts: str, *entries: tuple[str, str]) -> str:
     """job_popper._enqueue_popped_job: the pending queue after a pop."""
     body = ", ".join(f"<{job_id[:8]}: {model}>" for job_id, model in entries)
@@ -655,3 +676,95 @@ class TestModelIsCachedAndSafe:
         records = list(read_records(tmp_path / "bridge.log"))
         model = build_job_lifecycle(records)
         assert set(model.jobs) == {_JOB_A[:8]}
+
+
+class TestCardIdleCensus:
+    """Each card's idle time is split by the card that the queued jobs later ran on."""
+
+    def _two_cards(self, *lines: str) -> str:
+        return bridge(
+            inference_lane_started("01:00:00.000", process=3, device=0),
+            inference_lane_started("01:00:00.000", process=4, device=1),
+            *lines,
+        )
+
+    def test_a_card_is_idle_behind_a_job_that_ran_on_the_other_card(self, tmp_path: Path) -> None:
+        """Card 1 idles for the 30 seconds in which the only queued job is one that card 0 later runs."""
+        text = self._two_cards(
+            popped_job("01:00:10.000", job_id=_JOB_A, model="Large"),
+            inference_dispatched("01:00:10.000", job_id=_JOB_A, process=3),
+            popped_job("01:00:20.000", job_id=_JOB_B, model="Large"),
+            inference_finished("01:00:50.000", job_id=_JOB_A, model="Large", process=3, seconds=40.0),
+            inference_dispatched("01:00:50.000", job_id=_JOB_B, process=3),
+            popped_job("01:00:50.000", job_id=_JOB_C, model="Small"),
+            inference_dispatched("01:01:00.000", job_id=_JOB_C, process=4),
+            inference_finished("01:01:10.000", job_id=_JOB_C, model="Small", process=4, seconds=10.0),
+            inference_finished("01:01:10.000", job_id=_JOB_B, model="Large", process=3, seconds=20.0),
+        )
+
+        census = lifecycle_from(text, tmp_path).card_idle_census()
+
+        assert census[1].idle_empty_queue_seconds == 10.0
+        assert census[1].idle_behind_other_cards_seconds == 30.0
+        assert census[1].queued_model_seconds == {"Large": 30.0}
+        assert census[1].idle_with_own_work_seconds == 10.0
+        assert census[1].busy_seconds == 10.0
+        assert census[0].busy_seconds == 60.0
+        assert census[0].idle_behind_other_cards_seconds == 0.0
+        assert census[1].idle_behind_other_cards_share == 0.5
+
+    def test_a_job_that_never_ran_counts_as_work_for_every_card(self, tmp_path: Path) -> None:
+        """A queued job without a dispatch does not have a card, so every card counts it as its own work."""
+        text = self._two_cards(
+            popped_job("01:00:10.000", job_id=_JOB_A, model="Large"),
+            inference_dispatched("01:00:10.000", job_id=_JOB_A, process=3),
+            popped_job("01:00:20.000", job_id=_JOB_B, model="Small"),
+            inference_finished("01:00:50.000", job_id=_JOB_A, model="Large", process=3, seconds=40.0),
+            popped_job("01:00:50.000", job_id=_JOB_C, model="Small"),
+            inference_dispatched("01:00:50.000", job_id=_JOB_C, process=4),
+            inference_finished("01:01:00.000", job_id=_JOB_C, model="Small", process=4, seconds=10.0),
+        )
+
+        census = lifecycle_from(text, tmp_path).card_idle_census()
+
+        assert census[1].idle_behind_other_cards_seconds == 0.0
+        assert census[1].idle_with_own_work_seconds == 30.0
+
+    def test_a_job_dispatched_before_the_capture_is_not_read_as_queued(self, tmp_path: Path) -> None:
+        """A submit line gives the pop time of a job dispatched before the log starts.
+
+        The census leaves that job out of the queue.
+        """
+        text = self._two_cards(
+            submitted_generation("01:00:30.000", job_id=_JOB_A, model="Large", popped_ago=600.0, generate=20.0),
+            popped_job("01:00:40.000", job_id=_JOB_B, model="Small"),
+            inference_dispatched("01:01:00.000", job_id=_JOB_B, process=4),
+            inference_finished("01:01:10.000", job_id=_JOB_B, model="Small", process=4, seconds=10.0),
+        )
+
+        census = lifecycle_from(text, tmp_path).card_idle_census()
+
+        assert set(census) == {1}
+        assert census[1].observed_seconds == 30.0
+
+    def test_a_popped_job_takes_the_card_of_the_scoped_request_before_it(self, tmp_path: Path) -> None:
+        """A `No job available` line or a gap over a minute closes the scoped request.
+
+        A later job is then not tied to it.
+        """
+        text = self._two_cards(
+            card_scoped_pop("01:00:10.000", device=1),
+            popped_job("01:00:11.000", job_id=_JOB_A, model="Large"),
+            card_scoped_pop("01:00:20.000", device=0),
+            no_job_available("01:00:21.000"),
+            popped_job("01:00:22.000", job_id=_JOB_B, model="Large"),
+            card_scoped_pop("01:00:30.000", device=1),
+            popped_job("01:02:00.000", job_id=_JOB_C, model="Small"),
+        )
+
+        model = lifecycle_from(text, tmp_path)
+
+        assert model.card_scoped_pops == {1: 2, 0: 1}
+        assert model.jobs[_JOB_A[:8]].pop_scoped_card == 1
+        assert model.jobs[_JOB_B[:8]].pop_scoped_card is None
+        assert model.jobs[_JOB_C[:8]].pop_scoped_card is None

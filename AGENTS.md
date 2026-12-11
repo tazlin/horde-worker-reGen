@@ -104,6 +104,7 @@ line is registered, update the pattern, the sample, and any detector in the same
 | One card idle with work only it can serve while another card dispatches | none yet | `horde-log jobs --last` for each card's last dispatch, then `inference_dispatched` and `preload_requested` ledger rows per process over the idle span, and `Inference dispatch stalled: head` | `action_ledger.jsonl`, `bridge.log`, `config/vram_footprints.json` |
 | Intake paused while every queued job waits for its files | none yet | pair `Requested aux prefetch for job` with its end line (see logs.md, "Time a job waits for auxiliary files") and look for `Pop governor ENTER:` inside the span | `bridge.log` |
 | A pop claim holding intake with nothing queued | none yet | after `Whole-card pop claim engaged for`, look for `Advertising models in pop request` and `No job available`. When both are absent until `released for`, every pop was withheld | `bridge.log` |
+| One card idle while the queue holds only jobs for another card | `card_idle_behind_other_card_work` | `horde-log diagnose --last`, then `horde-log duty --stats <bundle>/stats --logs <bundle>/logs` for each card's seconds by state and the intake gate behind them | `bridge.log`, `stats/*.jsonl` |
 | Card idle between every job on a one-lane card | none yet | compare each pop (`Advertising models in pop request`) with the previous job's `Inference finished for job` | `bridge.log` |
 
 **Reading duty.** The duty report's "GPU time lost" labels are an order of precedence over what was outstanding

@@ -403,6 +403,20 @@ _MULTI_CARD_CONCURRENCY_CRITICAL_FRACTION = 1 / 3
 _MULTI_CARD_QUEUE_FULL_FRACTION = 0.75
 # Below this many measurable in-flight jobs the concurrency sweep is describing a warm-up, not a session.
 _MULTI_CARD_MIN_MEASURED_JOBS = 10
+_CARD_IDLE_BEHIND_OTHER_CARDS_SHARE = 0.10
+"""The share of the session that a card spends idle behind other cards' jobs before the detector reports it.
+
+A card between two of its own jobs can sit beside a queue of other cards' work for a few seconds each
+time, which stays well under this share."""
+_CARD_IDLE_MIN_OBSERVED_SECONDS = 1800.0
+"""The shortest observed span the detector checks.
+
+A shorter capture is mostly startup and model loads, where one card running first is expected."""
+_CARD_IDLE_QUEUED_MODELS_LISTED = 4
+_SCOPED_POP_MISFETCH_SHARE = 0.10
+"""The share of the jobs fetched by the idle card's own requests that were for a model never run on that card.
+
+At this share the advice adds the `models_to_skip` step."""
 
 # Model movement per dispatch. A lane that keeps its model serves consecutive jobs of it for free, so a
 # preload for every third job means the resident set turns over faster than the work does. A preload that
@@ -5376,6 +5390,87 @@ def detect_multi_card_dispatch_serialization(context: SessionContext) -> list[Fi
     ]
 
 
+def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Finding]:
+    """A card of a multi-card worker idle while every queued job later ran on another card.
+
+    The intake gates bound how many jobs the worker holds. When jobs for one card fill that bound, a card
+    that serves other models does not get new work and idles beside a queue that is not empty. The measure
+    comes from each job's pop, dispatch and finish lines, and a queued job belongs to the card that later ran
+    it.
+
+    When the horde does not have jobs for the idle card's models, the log shows the same pattern. The evidence
+    therefore states how many job requests went out for the card, how many returned a job, and how many of
+    those jobs were for a model never run on that card. A high last figure means the card's offer includes
+    models that the card cannot run.
+    """
+    lifecycle = job_lifecycle_for(context)
+    census = lifecycle.card_idle_census()
+    if len(census) < 2:
+        return []
+    worst = max(census.values(), key=lambda profile: profile.idle_behind_other_cards_seconds)
+    if (
+        worst.observed_seconds < _CARD_IDLE_MIN_OBSERVED_SECONDS
+        or worst.idle_behind_other_cards_share < _CARD_IDLE_BEHIND_OTHER_CARDS_SHARE
+    ):
+        return []
+
+    evidence: list[str] = []
+    for card, profile in sorted(census.items()):
+        observed = profile.observed_seconds or 1.0
+        evidence.append(
+            f"card {card}: running a job {100 * profile.busy_seconds / observed:.0f}% of "
+            f"{observed / 60:.0f} min, idle with only other cards' jobs waiting "
+            f"{100 * profile.idle_behind_other_cards_seconds / observed:.0f}%, idle with a job of its own waiting "
+            f"{100 * profile.idle_with_own_work_seconds / observed:.0f}%, idle with nothing waiting "
+            f"{100 * profile.idle_empty_queue_seconds / observed:.0f}%",
+        )
+    queued_models = sorted(worst.queued_model_seconds.items(), key=lambda item: -item[1])
+    if queued_models:
+        listed = ", ".join(
+            f'"{model}" {seconds / 60:.0f} min' for model, seconds in queued_models[:_CARD_IDLE_QUEUED_MODELS_LISTED]
+        )
+        evidence.append(f"models waiting while card {worst.device_index} was idle, by waiting time: {listed}")
+
+    models_run: dict[int, set[str]] = {}
+    for job in lifecycle.jobs.values():
+        if job.dispatched_at is not None and job.device_index is not None and job.model is not None:
+            models_run.setdefault(job.device_index, set()).add(job.model)
+    misfetch_share = 0.0
+    for card in sorted(census):
+        requests = lifecycle.card_scoped_pops.get(card, 0)
+        if not requests:
+            continue
+        fetched = [job for job in lifecycle.jobs.values() if job.pop_scoped_card == card]
+        never_ran_here = sum(
+            1 for job in fetched if job.dispatched_at is not None and job.model not in models_run.get(card, set())
+        )
+        if card == worst.device_index and fetched:
+            misfetch_share = never_ran_here / len(fetched)
+        evidence.append(
+            f"job requests made for card {card}: {requests}, and {len(fetched)} returned a job. "
+            f"{never_ran_here} of those jobs were for a model never run on that card.",
+        )
+
+    return [
+        Finding(
+            kind=FindingKind.CARD_IDLE_BEHIND_OTHER_CARD_WORK,
+            severity=Severity.WARNING,
+            headline=(
+                f"Card {worst.device_index} was idle for {worst.idle_behind_other_cards_seconds / 60:.0f} "
+                f"minutes, {100 * worst.idle_behind_other_cards_share:.0f}% of the session, while every waiting "
+                "job later ran on another card."
+            ),
+            action_addendum=(
+                "Jobs requested for this card were for models that the card never ran. List the models that the "
+                "card cannot run in its `models_to_skip`."
+                if misfetch_share >= _SCOPED_POP_MISFETCH_SHARE
+                else None
+            ),
+            evidence=evidence,
+        ),
+    ]
+
+
 def _ram_pressure_in_window(context: SessionContext, records: list[LogRecord]) -> list[LogRecord]:
     """RAM holds and deferred loads in the interval covered by these records."""
     if not records:
@@ -6056,6 +6151,7 @@ DETECTORS: list[Detector] = [
     detect_unsatisfiable_head_starvation,
     detect_slow_generation_drop_spiral,
     detect_multi_card_dispatch_serialization,
+    detect_card_idle_behind_other_card_work,
     detect_parent_loop_stall,
     detect_model_churn,
     detect_host_ram_starvation,

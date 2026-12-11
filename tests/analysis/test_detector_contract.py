@@ -77,7 +77,11 @@ from tests.analysis.test_detectors import (
     _text_wedge_hold,
     _whole_card_reserve,
 )
-from tests.analysis.test_dispatch_detectors import _multi_card_session, _safety_stage_session
+from tests.analysis.test_dispatch_detectors import (
+    _multi_card_session,
+    _safety_stage_session,
+    _two_card_intake_session,
+)
 from tests.analysis.test_dispatch_detectors import _stamp as _lifecycle_stamp
 from tests.analysis.test_job_lifecycle import (
     driving_cards,
@@ -386,6 +390,11 @@ CONTRACTS: dict[str, Contract] = {
         # idle lanes that already hold the models it asks for.
         bridge=_multi_card_session(),
         severity=Severity.CRITICAL,
+    ),
+    "detect_card_idle_behind_other_card_work": Contract(
+        # A small card that idles two thirds of each minute while only the large card's jobs wait.
+        bridge=_two_card_intake_session(),
+        severity=Severity.WARNING,
     ),
     "detect_model_churn": Contract(
         # Twenty dispatches against ten preloads and three preloads cleared before they ran.
