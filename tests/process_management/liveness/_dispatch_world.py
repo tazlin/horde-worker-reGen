@@ -3089,6 +3089,7 @@ class _DispatchWorld:
             pop_claim_pacing_exempt=scheduler.pop_claim_pacing_exempt,
             admission_baseline_provider=scheduler.serviceability_baseline_mb,
             whole_card_seat_provider=scheduler.whole_card_seat,
+            fixed_reserved_vram_provider=scheduler.fixed_reserved_vram_mb_by_card,
             on_job_popped=self._note_job_popped,
             clock=lambda: self.now,
         )

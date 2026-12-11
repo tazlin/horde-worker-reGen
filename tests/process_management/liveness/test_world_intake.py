@@ -241,21 +241,20 @@ async def test_the_megapixelstep_pause_runs_in_world_time() -> None:
     assert run.pops_sent_after_a_pause >= 20
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "the pop offer and the popper's card eligibility do not subtract a fixed safety reservation, so a pop "
-        "scoped to the small card lists the large class, and the summed intake gates then hold the small "
-        "card behind jobs that dispatch runs on the large card only"
-    ),
-)
 async def test_a_card_is_fed_when_its_config_lists_a_class_too_large_for_it() -> None:
-    """A card whose config lists a class that dispatch does not run on it still receives jobs for its other class."""
+    """A card whose config lists a class that dispatch does not run on it still receives jobs for its other class.
+
+    The offer and the popper's under-fed card test subtract the fixed safety reservation, as dispatch does. A pop
+    scoped to the small card then does not list the large class. Without the reservation, large jobs fetched
+    by the small card's pops wait for the large card and fill the summed intake gates while the small card is
+    idle.
+    """
     run = await _run(_mixed_card_world(small_card_lists_large=True))
 
     if run.large_jobs_run[_SMALL_CARD] != 0:
         pytest.fail("precondition: dispatch keeps the large class off the small card")
+    assert _BOTH_CLASSES in run.requests, "precondition: the large card's pops list both classes"
+    assert _SMALL_CLASS_ONLY in run.requests, "a pop scoped to the small card lists only the small class"
     assert run.idle_behind_other_card_work_share(_SMALL_CARD) < 0.05
     assert run.busy_share(_SMALL_CARD) >= _BUSY_FLOOR
 

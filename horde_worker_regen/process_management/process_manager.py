@@ -2188,6 +2188,7 @@ class HordeWorkerProcessManager:
             pop_claim_pacing_exempt=self._inference_scheduler.pop_claim_pacing_exempt,
             admission_baseline_provider=self._inference_scheduler.serviceability_baseline_mb,
             whole_card_seat_provider=self._inference_scheduler.whole_card_seat,
+            fixed_reserved_vram_provider=self._inference_scheduler.fixed_reserved_vram_mb_by_card,
             extended_controlnet_ready_provider=self._extended_controlnet_ready,
             post_processing_lane_paused_provider=lambda: self._process_lifecycle.is_post_process_gpu_paused,
             safety_off_gpu_provider=lambda: self._process_lifecycle.is_safety_gpu_paused,
@@ -8797,6 +8798,7 @@ class HordeWorkerProcessManager:
                     admission_baseline_provider=self._inference_scheduler.serviceability_baseline_mb,
                     max_pixels=max_power_to_pixels(card_runtime.config.max_power),
                     whole_card_seat_provider=self._inference_scheduler.whole_card_seat,
+                    fixed_reserved_vram_mb_by_card=self._inference_scheduler.fixed_reserved_vram_mb_by_card(),
                 ):
                     if verdict.tier is ModelServiceabilityTier.UNSERVICEABLE:
                         unserviceable_models.append(model)

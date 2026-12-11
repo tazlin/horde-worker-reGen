@@ -4438,6 +4438,7 @@ class InferenceScheduler:
             admission_baseline_provider=self.serviceability_baseline_mb,
             max_pixels=None,
             whole_card_seat_provider=self.whole_card_seat,
+            fixed_reserved_vram_mb_by_card=self.fixed_reserved_vram_mb_by_card(),
         )
         return held_back_from_offer(verdicts)
 
@@ -4488,6 +4489,7 @@ class InferenceScheduler:
             admission_baseline_provider=self.serviceability_baseline_mb,
             max_pixels=max_power_to_pixels(card_runtime.config.max_power),
             whole_card_seat_provider=self.whole_card_seat,
+            fixed_reserved_vram_mb_by_card=self.fixed_reserved_vram_mb_by_card(),
         )
         if constrained_max_power(verdicts) is not None:
             return PopClaimExemption.CONSTRAINED_LANE
@@ -11906,16 +11908,16 @@ class InferenceScheduler:
             self._card_runtimes,
             baseline=baseline_value,
             weight_mb=weight_mb,
-            fixed_reserved_vram_mb_by_card=self._fixed_reserved_vram_mb_by_card(),
+            fixed_reserved_vram_mb_by_card=self.fixed_reserved_vram_mb_by_card(),
         )
 
-    def _fixed_reserved_vram_mb_by_card(self) -> dict[int, float]:
+    def fixed_reserved_vram_mb_by_card(self) -> dict[int, float]:
         """Device VRAM (MB) each card owes a tenant that no teardown returns, for the whole-card weight fit.
 
-        Only a fixed safety residency (:meth:`_safety_residency_fixed`) produces one today: that card carries
-        safety's whole-device footprint for the session, so a model that would otherwise claim the card is
-        judged against what is left of it and seats on a sibling when it does not fit. Empty on every other
-        topology, where the fit reads the card's whole total exactly as it always has.
+        Only a fixed safety residency (:meth:`_safety_residency_fixed`) produces one. That card holds safety's
+        whole-device footprint for the session, so a whole-card model is checked against the remainder and
+        seats on a sibling when it does not fit. Empty on every other topology, where the check uses the
+        card's whole total. Dispatch eligibility, the pop offer and the card snapshots read it.
         """
         if not self._safety_residency_fixed():
             return {}
@@ -11934,7 +11936,9 @@ class InferenceScheduler:
         subtracts the learned foreign floor, which moves, and a job accepted before the floor rose is owed its one
         real load instead of a fault. The offer and the gate do not read the WDDM paging state. Core weights over
         the card's weight budget fault in every case, and a model below the extra-large tier does not have a seat
-        and keeps the resident rule.
+        and keeps the resident rule. The gate checks weights against each card's whole total. It does not
+        subtract the fixed safety reservation that the offer subtracts, so a job popped before the reservation
+        applied is not faulted here as a resource failure. Dispatch eligibility decides which card runs it.
         """
         if job.model is None or not self._card_runtimes:
             return None

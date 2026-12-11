@@ -305,8 +305,13 @@ Before any of the narrowings above, each offered model is judged against the car
 cannot be resident even with the card to themselves, so every step would stream them from host RAM. Such a
 model is never advertised on that card, whatever its recommended minimum card says. Dispatch eligibility
 (`gpu/gpu_eligibility.py`) calls the same function for each accepted job, so the offer and the dispatch
-verdict agree. For a whole-card model dispatch subtracts a fixed safety residency from the total first; the
-offer has no per-card reservation to subtract and reads the whole total. A model whose smallest legal job
+verdict agree. For a whole-card model both subtract a fixed safety residency from the card's total first. The
+scheduler supplies that figure per card (`InferenceScheduler.fixed_reserved_vram_mb_by_card`). The pop offer,
+the pop claim's checks and the card snapshots pass it to `model_serviceability_verdicts`. A pop scoped to a
+card that hosts fixed safety therefore does not list a whole-card model that the card cannot hold beside
+safety, and the dashboard lists the model as unserviceable on that card. The model stays in the worker's
+offer while another card can host it. The preload gate does not subtract the reservation, so a job popped
+before the reservation applied is not faulted as unserviceable, and dispatch eligibility routes it. A model whose smallest legal job
 cannot fit `total - baseline - noise` is never advertised. A model whose smallest job fits but whose `max_power` job does not is
 *constrained*: it is still offered, at the largest `max_power` it fits. A baseline whose core weights
 alone exceed the card's capacity is never resident on that card at any size (ComfyUI streams it and the

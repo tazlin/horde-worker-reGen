@@ -506,6 +506,7 @@ def model_serviceability_verdicts(
     admission_baseline_provider: Callable[[int | None], float | None] | None,
     max_pixels: int | None,
     whole_card_seat_provider: Callable[[str, int | None], WholeCardSeat | None] | None = None,
+    fixed_reserved_vram_mb_by_card: Mapping[int, float] | None = None,
 ) -> list[tuple[CardRuntime, ModelServiceabilityVerdict]]:
     """Return one serviceability verdict per card that serves ``model``.
 
@@ -522,9 +523,11 @@ def model_serviceability_verdicts(
     returns when the floor recedes. The preload gate's ceiling leaves the floor out, because a job accepted before the
     floor rose is owed its one real load.
 
-    The weight-budget check reads the card's whole total: no per-card fixed reservation reaches this function,
-    so a whole-card model beside a fixed on-GPU safety residency is judged here against a larger budget than
-    dispatch eligibility uses for it.
+    ``fixed_reserved_vram_mb_by_card`` gives the device memory held on each card for the session by a fixed
+    on-GPU safety residency. The weight-budget check subtracts it for a whole-card model, as dispatch
+    eligibility does (``gpu_eligibility.card_eligibility_for``), so the offer and dispatch agree on which
+    cards fit the model's weights. Without the argument, the check uses each card's whole total. The preload
+    gate leaves it out, so that a job popped before the reservation applied is not faulted as unserviceable.
     """
     serving_cards = [card for card in card_runtimes.values() if model in set(card.config.image_models_to_load)]
     if not serving_cards:
@@ -532,6 +535,7 @@ def model_serviceability_verdicts(
     baseline_value = baseline_value_for_model(model_metadata, model)
     figures = model_footprint_figures_for_baseline(baseline_value, model)
     whole_card = is_extra_large_model(model, baseline_value)
+    reserved_by_card = fixed_reserved_vram_mb_by_card or {}
     verdicts: list[tuple[CardRuntime, ModelServiceabilityVerdict]] = []
     for card in serving_cards:
         baseline_mb = (
@@ -551,6 +555,7 @@ def model_serviceability_verdicts(
                     figures=figures,
                     max_pixels=max_pixels,
                     whole_card=whole_card,
+                    fixed_reserved_vram_mb=reserved_by_card.get(card.device_index, 0.0),
                     whole_card_seat=(
                         whole_card_seat_provider(model, card.device_index)
                         if whole_card_seat_provider is not None

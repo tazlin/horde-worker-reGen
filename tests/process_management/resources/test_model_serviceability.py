@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
 
+from horde_worker_regen.process_management.gpu.gpu_eligibility import eligible_card_indices_for
 from horde_worker_regen.process_management.resources.admission_identity import admission_noise_buffer_mb
 from horde_worker_regen.process_management.resources.model_serviceability import (
     ConstrainedLaneState,
@@ -14,11 +15,14 @@ from horde_worker_regen.process_management.resources.model_serviceability import
     assess_model_serviceability,
     check_card_weight_budget,
     decide_constrained_offer,
+    held_back_from_offer,
     max_power_to_pixels,
     model_footprint_figures_for_baseline,
     model_serviceability_verdicts,
 )
+from horde_worker_regen.process_management.resources.resource_budget import predict_job_weight_mb
 from tests.process_management.conftest import (
+    make_job_pop_response,
     make_mock_bridge_data,
     make_mock_model_reference_record,
     make_test_card_runtimes,
@@ -420,6 +424,53 @@ class TestModelServiceabilityVerdicts:
 
         assert [verdict.tier for _, verdict in verdicts] == [ModelServiceabilityTier.SERVICEABLE]
         assert verdicts[0][1].whole_card is True
+
+    def test_the_offer_and_dispatch_use_the_same_cards_under_a_fixed_reservation(self) -> None:
+        """With safety's footprint reserved on one of two 16GB cards, the offer and dispatch both keep Flux off it."""
+        model = "flux_model"
+        config = make_mock_bridge_data(image_models_to_load=[model])
+        config.vram_admission_noise_mb = None
+        metadata = make_test_model_metadata(
+            {model: make_mock_model_reference_record(model, baseline=KNOWN_IMAGE_GENERATION_BASELINE.flux_1)},
+        )
+        cards = make_test_card_runtimes(config=config, total_vram_mb=16384.0, device_indices=(0, 1))
+        reserved = {1: 3044.0}
+
+        def serviceable_cards(reserved_by_card: dict[int, float] | None) -> set[int]:
+            verdicts = model_serviceability_verdicts(
+                model,
+                card_runtimes=cards,
+                model_metadata=metadata,
+                admission_baseline_provider=None,
+                max_pixels=None,
+                fixed_reserved_vram_mb_by_card=reserved_by_card,
+            )
+            return {card.device_index for card, verdict in verdicts if verdict.serviceable}
+
+        job = make_job_pop_response(model=model, width=1024, height=1024)
+        baseline = KNOWN_IMAGE_GENERATION_BASELINE.flux_1.value
+        dispatch_cards = eligible_card_indices_for(
+            job,
+            cards,
+            baseline=baseline,
+            weight_mb=predict_job_weight_mb(job, baseline),
+            fixed_reserved_vram_mb_by_card=reserved,
+        )
+
+        assert serviceable_cards(None) == {0, 1}
+        assert serviceable_cards(reserved) == {0}
+        assert dispatch_cards == {0}
+        only_the_reserved_card = {1: cards[1]}
+        assert held_back_from_offer(
+            model_serviceability_verdicts(
+                model,
+                card_runtimes=only_the_reserved_card,
+                model_metadata=metadata,
+                admission_baseline_provider=None,
+                max_pixels=None,
+                fixed_reserved_vram_mb_by_card=reserved,
+            ),
+        )
 
     def test_a_card_below_the_recommendation_is_unserviceable(self) -> None:
         """An 8GB card cannot meet the recommendation, so the model is neither offered nor preloaded."""

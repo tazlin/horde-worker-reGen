@@ -9,7 +9,7 @@ import hashlib
 import random
 import time
 from asyncio import CancelledError
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
@@ -234,6 +234,7 @@ def _select_models_for_pop(
     admission_baseline_provider: Callable[[int | None], float | None] | None = None,
     serviceability_logged: set[str] | None = None,
     whole_card_seat_provider: Callable[[str, int | None], WholeCardSeat | None] | None = None,
+    fixed_reserved_vram_provider: Callable[[], Mapping[int, float]] | None = None,
 ) -> set[str] | None:
     """Choose which models to include in a pop request.
 
@@ -256,6 +257,9 @@ def _select_models_for_pop(
         serviceability_logged: Mutable set of log keys already emitted for serviceability exclusions.
         whole_card_seat_provider: A rung-2 or pinned model's partial-load seat and the card's achievable
             ceiling, which judge that model's serviceability. None leaves every model on its other rules.
+        fixed_reserved_vram_provider: Returns the device memory (MB) reserved on each card for a fixed safety
+            residency, keyed by device index. A whole-card model's weights are checked against the card's
+            total minus that figure, as dispatch eligibility checks them. With None, no memory is reserved.
 
     Returns:
         A set of model names, or ``None`` if no models are eligible (caller should skip the pop).
@@ -353,6 +357,7 @@ def _select_models_for_pop(
         admission_baseline_provider=admission_baseline_provider,
         serviceability_logged=serviceability_logged,
         whole_card_seat_provider=whole_card_seat_provider,
+        fixed_reserved_vram_provider=fixed_reserved_vram_provider,
     )
     if serviceability_held_back:
         models = models.difference(serviceability_held_back)
@@ -409,6 +414,7 @@ def _serviceability_held_back_models(
     admission_baseline_provider: Callable[[int | None], float | None] | None,
     serviceability_logged: set[str] | None,
     whole_card_seat_provider: Callable[[str, int | None], WholeCardSeat | None] | None = None,
+    fixed_reserved_vram_provider: Callable[[], Mapping[int, float]] | None = None,
 ) -> set[str]:
     """Return models whose smallest legal job cannot fit any card in this pop scope.
 
@@ -418,6 +424,7 @@ def _serviceability_held_back_models(
     if model_metadata is None or card_runtimes is None or len(card_runtimes) == 0:
         return set()
 
+    reserved_by_card = fixed_reserved_vram_provider() if fixed_reserved_vram_provider is not None else None
     held_back: set[str] = set()
     for model in models:
         verdicts = model_serviceability_verdicts(
@@ -427,6 +434,7 @@ def _serviceability_held_back_models(
             admission_baseline_provider=admission_baseline_provider,
             max_pixels=None,
             whole_card_seat_provider=whole_card_seat_provider,
+            fixed_reserved_vram_mb_by_card=reserved_by_card,
         )
         if not held_back_from_offer(verdicts):
             continue
@@ -502,6 +510,7 @@ class JobPopper:
         pop_claim_pacing_exempt: Callable[[str], bool] | None = None,
         admission_baseline_provider: Callable[[int | None], float | None] | None = None,
         whole_card_seat_provider: Callable[[str, int | None], WholeCardSeat | None] | None = None,
+        fixed_reserved_vram_provider: Callable[[], Mapping[int, float]] | None = None,
         post_processing_lane_commitments_provider: Callable[[], int] | None = None,
         extended_controlnet_ready_provider: Callable[[], bool] | None = None,
         post_processing_lane_paused_provider: Callable[[], bool] | None = None,
@@ -552,6 +561,10 @@ class JobPopper:
 
         `whole_card_seat_provider` gives a rung-2 or pinned model's partial-load seat and the card's achievable
         ceiling, by which the offer judges that model. Without it the model keeps the recommended-minimum rule.
+
+        `fixed_reserved_vram_provider` returns the device memory reserved on each card for a fixed safety
+        residency, keyed by device index. The offer and the under-fed card test subtract it for a whole-card
+        model, as dispatch eligibility does. Without it, both use each card's whole total.
 
         `post_processing_lane_commitments_provider` reports non-image work that also occupies the dedicated
         post-processing lane (currently graph alchemy). It is added to image-job post-processing commitments
@@ -630,6 +643,7 @@ class JobPopper:
         self._model_metadata = model_metadata
         self._admission_baseline_provider = admission_baseline_provider
         self._whole_card_seat_provider = whole_card_seat_provider
+        self._fixed_reserved_vram_provider = fixed_reserved_vram_provider
         self._serviceability_exclusion_logged: set[str] = set()
         self._serviceability_cap_logged: dict[str, int] = {}
         self._constrained_lane_state = ConstrainedLaneState()
@@ -814,19 +828,32 @@ class JobPopper:
         held_jobs = self._job_tracker.jobs_pending_inference
         if not held_jobs:
             return None
+        reserved_by_card = self._fixed_reserved_vram_mb_by_card()
         eligible_sets: list[set[int]] = []
         for job in held_jobs:
             baseline = self._model_metadata.get_baseline(job.model) if job.model is not None else None
             baseline_value = baseline.value if isinstance(baseline, KNOWN_IMAGE_GENERATION_BASELINE) else baseline
             weight_mb = predict_job_weight_mb(job, baseline)
             eligible_sets.append(
-                eligible_card_indices_for(job, self._card_runtimes, baseline=baseline_value, weight_mb=weight_mb),
+                eligible_card_indices_for(
+                    job,
+                    self._card_runtimes,
+                    baseline=baseline_value,
+                    weight_mb=weight_mb,
+                    fixed_reserved_vram_mb_by_card=reserved_by_card,
+                ),
             )
         return under_fed_card(
             eligible_sets,
             self._card_runtimes.keys(),
             balance_threshold=self._gpu_pop_balance_threshold(bridge_data),
         )
+
+    def _fixed_reserved_vram_mb_by_card(self) -> Mapping[int, float] | None:
+        """Return the device memory (MB) reserved on each card for fixed safety, or None without a provider."""
+        if self._fixed_reserved_vram_provider is None:
+            return None
+        return self._fixed_reserved_vram_provider()
 
     def _baseline_value_for(self, model_name: str | None) -> str | None:
         """The model's baseline value from the loaded reference, or None when metadata is unavailable.
@@ -917,6 +944,7 @@ class JobPopper:
                 admission_baseline_provider=self._admission_baseline_provider,
                 max_pixels=max_power_to_pixels(pop_max_power),
                 whole_card_seat_provider=self._whole_card_seat_provider,
+                fixed_reserved_vram_mb_by_card=self._fixed_reserved_vram_mb_by_card(),
             )
             model_cap = constrained_max_power(verdicts)
             if model_cap is None:
@@ -2319,6 +2347,7 @@ class JobPopper:
             admission_baseline_provider=self._admission_baseline_provider,
             serviceability_logged=self._serviceability_exclusion_logged,
             whole_card_seat_provider=self._whole_card_seat_provider,
+            fixed_reserved_vram_provider=self._fixed_reserved_vram_provider,
         )
         if models is None:
             self._note_pop_gate(PopGate.NO_ELIGIBLE_MODELS)
