@@ -193,7 +193,8 @@ high-contrast setups) and a spacing density for the Advanced and Developer surfa
 
 **GPUs** shows one collapsed card on a single-GPU host, and flags a card under near-OOM pressure.
 Details density (`F6`) adds the whole-card residency each card holds and any models gone locally
-unservable on it. **Logs** reads the same `logs/bridge.log` and `logs/bridge_n.log` files the worker
+unservable on it. On a worker that counts intake per card, an **Intake** column states whether pops can
+feed each card. It appears at every level, Simple included, when the tab is wide enough. **Logs** reads the same `logs/bridge.log` and `logs/bridge_n.log` files the worker
 already writes; see [Logs](../reference/logs.md) for what is in them.
 
 The descriptions below are the Advanced presentation. Simple shows plain-language equivalents on
@@ -251,7 +252,9 @@ advertise work it never pops.
 
 A **Governance** panel consolidates the pop governors and the scheduler's RAM and preload diagnostics;
 its title says how many governors are actively holding work back. Multi-GPU workers also get a
-per-card strip (one row per GPU: VRAM bar, contexts, active jobs).
+per-card strip (one row per GPU: VRAM bar, contexts, active jobs). On a worker that
+[counts intake per card](run-multiple-gpus.md#concurrency-and-intake-are-per-card), details density
+(`F6`) adds each card's intake state to its row, in the same words as the GPUs tab's **Intake** column.
 
 #### The claim rows of the residency panel
 

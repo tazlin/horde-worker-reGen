@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 CONSECUTIVE_FAILED_JOBS_WAIT_SECONDS: int = 180
 """How long to pause job pops after too many consecutive failures."""
+_CARD_PAUSE_LOG_FLOOR_SECONDS = 2.0
+"""A card's megapixelstep pause of this length or shorter is not logged, since it ends within a pop cycle or two."""
 
 
 class PopThrottler:
@@ -221,16 +223,19 @@ class PopThrottler:
         started = self._card_pause_started.get(card)
         if started is None:
             self._card_pause_started[card] = self._clock()
-            if seconds_to_wait > 2:
+            if seconds_to_wait > _CARD_PAUSE_LOG_FLOOR_SECONDS:
                 logger.info(
                     f"Pausing job pops for card {card} for {round(seconds_to_wait, 2)} seconds so its "
                     f"long-running jobs can make progress ({pending} megapixelsteps charged to the card, "
                     f"budget {budget}).",
                 )
             return True
-        if self._clock() - started <= seconds_to_wait:
+        elapsed = self._clock() - started
+        if elapsed <= seconds_to_wait:
             return True
         self._card_pause_started.pop(card, None)
+        if elapsed > _CARD_PAUSE_LOG_FLOOR_SECONDS:
+            logger.info(f"Job pops for card {card} resume after a {round(elapsed, 2)} second megapixelstep pause.")
         return False
 
     @staticmethod

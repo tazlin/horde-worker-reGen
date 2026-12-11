@@ -295,3 +295,47 @@ def test_the_intake_column_is_left_out_where_no_card_reports_an_intake_state() -
     assert "Max jobs" in without, "the wide columns still appear at the width they appeared at before"
     assert "Intake" in with_intake
     assert "open, 0/0 jobs" in with_intake
+
+
+def test_the_intake_column_appears_at_the_simple_level() -> None:
+    """At Simple the Intake column joins the essential columns, because it shows why a card is not fed."""
+    view = GpusView()
+    counted = _snapshot([_card(0).model_copy(update={"intake_counted_per_card": True}), _card(1)])
+    plain = _snapshot([_card(0), _card(1)])
+
+    with_intake = _render(view._render_table(counted, detailed=False, available_width=240, simple=True), width=240)
+    without = _render(view._render_table(plain, detailed=False, available_width=240, simple=True), width=240)
+
+    assert "Intake" in with_intake
+    assert "open, 0/0 jobs" in with_intake
+    assert "it/s" not in with_intake, "Simple hides the columns above ESSENTIAL"
+    assert "Intake" not in without
+
+
+def test_overview_strip_details_shows_each_cards_intake_state() -> None:
+    """In details mode the strip gives the GPUs tab's intake text for a card that counts intake per card."""
+    counted = _card(0).model_copy(
+        update={
+            "intake_counted_per_card": True,
+            "intake_gate": "queue_full",
+            "intake_jobs": 1,
+            "intake_job_budget": 1,
+        },
+    )
+    snapshot = _snapshot([counted, _card(1)])
+    view = OverviewView()
+
+    detailed = _render(view._render_gpus_strip(snapshot, detailed=True))
+    compact = _render(view._render_gpus_strip(snapshot, detailed=True, compact=True))
+    normal = _render(view._render_gpus_strip(snapshot, detailed=False))
+
+    assert detailed.count("intake ") == 1, "only the card that counts intake per card shows a state"
+    assert "intake full, 1/1 jobs" in detailed
+    assert "intake full, 1/1 jobs" in compact
+    assert "intake" not in normal
+
+
+def test_overview_strip_details_has_no_intake_text_without_a_per_card_count() -> None:
+    """The strip does not show intake text when every card counts intake across the whole queue."""
+    out = _render(OverviewView()._render_gpus_strip(_snapshot([_card(0), _card(1)]), detailed=True))
+    assert "intake" not in out

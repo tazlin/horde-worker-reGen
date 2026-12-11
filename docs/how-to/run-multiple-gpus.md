@@ -146,11 +146,11 @@ their sum:
   finishes, even past its job budget, so a card with one inference process or with `queue_size: 0`
   starts its next job when the process frees. `standby_job_when_busy: false` turns this off (see
   [the standby job](../explanation/performance_and_backpressure.md#the-standby-job)).
-- Where the cards differ, the GPUs tab's **Intake** column shows each card's state, outside the Simple
-  level and when the tab is wide enough: `open` or `full` with the jobs held against the card's job
+- Where the cards differ, the GPUs tab's **Intake** column shows each card's state at every level,
+  when the tab is wide enough: `open` or `full` with the jobs held against the card's job
   budget, `all processes busy`, or `paused` with the seconds left and the card's megapixelsteps against
   its megapixelstep budget. `open` means that no per-card gate holds the card. A worker-wide gate can
-  still hold every pop. The log has a line each time a card's pause of more than two seconds starts. To
+  still hold every pop. The log has a line each time a card's pause of more than two seconds starts and ends. To
   let a paused card hold more work, raise that card's performance mode in `gpu_overrides`. To let a full
   card hold more jobs, raise its `queue_size`, which also starts one more inference process on that card.
 - The **concurrent-sampling ceiling** (how many jobs may sample at once across the whole worker) is the sum

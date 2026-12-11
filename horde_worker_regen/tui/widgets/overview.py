@@ -88,6 +88,7 @@ from horde_worker_regen.tui.trends import (
 )
 from horde_worker_regen.tui.widgets.downloads import summarize_download_activity
 from horde_worker_regen.tui.widgets.earning import claim_earning_row, setting_words, verdict_phrase
+from horde_worker_regen.tui.widgets.gpus import card_intake_text
 from horde_worker_regen.tui.widgets.insights import POOL_LANE_TEXT
 from horde_worker_regen.tui.widgets.overview_layout import OVERVIEW_ELEMENTS
 from horde_worker_regen.update_check import UpdateInfo, current_version
@@ -2281,7 +2282,9 @@ class OverviewView(Vertical):
 
         The single collapsed card on a single-GPU host is intentional (presentational consistency). In
         details mode each row also names the whole-card residency it holds and flags any models gone
-        locally unservable on it, so a pressured or quarantining card stands out without leaving the tab.
+        locally unservable on it, so a pressured or quarantining card stands out without leaving the tab. On a
+        worker that counts intake per card, details mode also gives each card's intake state in the GPUs tab's
+        wording.
         """
         grid = Table.grid(padding=(0, 1 if compact else 2))
         grid.add_column(style="bold", no_wrap=True)
@@ -2298,6 +2301,9 @@ class OverviewView(Vertical):
                     )
                 if card.unservable_models:
                     tail.append_text(Text(f"  ⚠ {len(card.unservable_models)} unservable", style="bold red"))
+                if card.intake_counted_per_card:
+                    tail.append("  intake ", style="grey62")
+                    tail.append_text(card_intake_text(card))
             if compact:
                 details = Text()
                 details.append_text(self._gpus_strip_vram(card))

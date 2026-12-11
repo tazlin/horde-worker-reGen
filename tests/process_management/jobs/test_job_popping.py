@@ -4132,6 +4132,29 @@ class TestPerCardIntake:
         assert len(scoped) == 2
         assert all("selecting card 0 due to a standby job" in message for message in scoped)
 
+    async def test_the_worker_wide_wait_is_not_engaged_while_one_card_is_open(self) -> None:
+        """With one card paused and the other open, pops still go out, so the worker-wide reading is None."""
+        now = [90_000.0]
+        job_tracker = JobTracker()
+        popper = self._two_card_popper(
+            large_card_queue_size=2,
+            job_tracker=job_tracker,
+            session=self._session(),
+            card_budgets={0: 15, 1: 15},
+        )
+        popper._clock = lambda: now[0]
+        popper._pop_throttler._clock = lambda: now[0]
+        large_jobs = [
+            make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)
+        ]
+        await self._hold_jobs_past_the_warm_up(job_tracker, large_jobs)
+        await popper.api_job_pop(urgent=True)
+        now[0] += 5.0
+        bridge_data = popper._runtime_config.bridge_data
+
+        assert popper.card_intake_status(now=now[0])[0].gate == "megapixelstep_wait"
+        assert popper.megapixelstep_wait_remaining(bridge_data, now=now[0]) is None
+
     async def test_the_summed_gates_hold_the_same_queue(self) -> None:
         """Without per-card budgets the same two large jobs pause every pop, since they are over the summed budget."""
         job_tracker = JobTracker()

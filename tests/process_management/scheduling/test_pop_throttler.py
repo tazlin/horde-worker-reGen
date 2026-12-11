@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 from horde_sdk.ai_horde_api.apimodels import LorasPayloadEntry
+from loguru import logger
 
 from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerEventKind, WorkerEventSink
 from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
@@ -583,3 +584,32 @@ class TestCardWaitsForMegapixelsteps:
         assert throttler.card_megapixelstep_wait_remaining(1, pending=50, config=config, now=now[0]) == pytest.approx(
             19.0,
         )
+
+    def test_a_card_pause_logs_its_start_and_its_end(self) -> None:
+        """A pause over two seconds logs one line when it starts and one when it elapses."""
+        now = [80_000.0]
+        throttler = _make_throttler(clock=lambda: now[0])
+        config = make_mock_bridge_data(
+            queue_size=1,
+            max_threads=1,
+            high_performance_mode=False,
+            moderate_performance_mode=False,
+        )
+
+        messages: list[str] = []
+        sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="INFO")
+        try:
+            assert throttler.card_waits_for_megapixelsteps(1, pending=50, budget=15, standby_jobs=1, config=config)
+            now[0] += 36.0
+            assert not throttler.card_waits_for_megapixelsteps(
+                1,
+                pending=50,
+                budget=15,
+                standby_jobs=1,
+                config=config,
+            )
+        finally:
+            logger.remove(sink_id)
+
+        assert any(message.startswith("Pausing job pops for card 1 for 35.0 seconds") for message in messages)
+        assert "Job pops for card 1 resume after a 36.0 second megapixelstep pause." in messages

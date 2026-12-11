@@ -767,6 +767,7 @@ class JobPopper:
         self._lane_free_estimate = lane_free_estimate
         self._pop_round_trip_seconds: float | None = None
         self._standby_pop_logged = False
+        self._per_card_intake_logged = False
 
         self._max_inference_processes = max_inference_processes
         # The constructor value is the provisioned ceiling; the threads advertised in pop requests
@@ -1723,7 +1724,9 @@ class JobPopper:
     def megapixelstep_wait_remaining(self, bridge_data: reGenBridgeData, *, now: float) -> float | None:
         """Seconds the megapixelstep wait is still holding pops, or None when it is not engaged.
 
-        With per-card intake this is the shortest remaining pause among the paused cards.
+        With per-card intake the wait holds pops only while every card is paused, and it then lasts until the
+        first card's pause ends. While one card is not paused, the wait is not engaged, even when another gate
+        holds that card.
         """
         if not self._per_card_intake:
             return self._pop_throttler.megapixelstep_wait_remaining(bridge_data, now=now)
@@ -1741,7 +1744,7 @@ class JobPopper:
             )
             is not None
         ]
-        return min(remaining) if remaining else None
+        return min(remaining) if len(remaining) == len(self._card_runtimes) else None
 
     def card_intake_status(self, *, now: float) -> dict[int, CardIntakeStatus]:
         """Return each card's intake state for the dashboard, or an empty dict without per-card intake.
@@ -2504,6 +2507,12 @@ class JobPopper:
         standby_cards: frozenset[int] = frozenset()
         standby_due = False
         if per_card_intake:
+            if not self._per_card_intake_logged:
+                self._per_card_intake_logged = True
+                logger.info(
+                    "Intake is counted per card. Each card's queue_size and megapixelstep budget count only the "
+                    "jobs charged to that card, so one card's queue does not hold the pops for another card.",
+                )
             card_loads = self._card_intake_loads()
             standby_cards = self._cards_due_a_standby_job(card_loads)
         else:

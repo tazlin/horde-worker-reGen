@@ -46,7 +46,8 @@ defines the structured protocol over it:
   per-card fault/unservable-model health) that the GPUs tab and the Overview per-card
   strip render. On a worker that
   [counts intake per card](../how-to/run-multiple-gpus.md#concurrency-and-intake-are-per-card), it
-  also holds the card's intake state, which the GPUs tab's Intake column shows. Each `ProcessSnapshot` also includes the `device_index` of the card its
+  also holds the card's intake state. The GPUs tab's Intake column shows it at every level, and the
+  Overview strip shows it in details density in the same words. Each `ProcessSnapshot` also includes the `device_index` of the card its
   slot is pinned to. A single-GPU host reports exactly one `CardSnapshot`. GPU duty is carried both
   per card (`gpu_utilization_mean_percent_per_card`, `gpu_utilization_busy_fraction_per_card` and
   `gpu_utilization_samples_per_card`, keyed by device index) and as the long-standing worker-wide
