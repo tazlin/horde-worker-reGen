@@ -173,6 +173,12 @@ The failures encoded here:
   seat, and the preload gate checked it against its recommended minimum card. On a card below that recommendation whose
   seat still fits, the offer advertised the model and the gate faulted every job for it before any child loaded
   it. That is the ``seat below the recommended card`` scenario, and its reinjection takes the seat from the gate.
+- **Jobs passing a cold head took the only card that could seat it.** A job may pass the head onto a card whose
+  capacity the head is not waiting for. A cold head whose preload was deferred by the budget has no load in flight,
+  so every card qualified, including the one card that can seat the head. Jobs of the model resident there were seated
+  on it after each deferral, outside the skip budget and the anti-starvation bound, and the head waited past its
+  deadline. That is the ``cold head's only card`` scenario, and its reinjection excludes only the cards with a
+  load in flight.
 - **A run was judged against a job that could not take its lane.** A rung-1 run ends for a starved head of another
   model. The end read the first job of the whole queue, which was a job of the run's own model waiting for a LoRA,
   so the run stood while the head behind it waited for the run's lane and the other card did not receive any
@@ -10533,4 +10539,269 @@ async def test_defect_reinjection_a_run_judged_against_the_pop_order_head_is_nev
     assert found, f"the Flux run must still be held while the aux-held job heads the pop order. {world.state_dump()}"
     assert world.dispatch_tick(row.head) is None, (
         f"the Krea2 head must never reach sampling while the run holds its only lane. {world.state_dump()}"
+    )
+
+
+_CROSS_CARD_TOTALS = {0: 16275.0, 1: 24576.0}
+"""The 16 GB card first and the 24 GB card second.
+
+The world places lanes on cards in turn, so three inference lanes give the small card two and the large card one."""
+
+_CROSS_CARD_PIXELS = {0: 262_144, 1: 4_194_304}
+"""The small card takes only the 512 px filler, so only the large card can serve the 1024 px Flux and Krea2 jobs."""
+
+_CROSS_CARD_HEAD_TTL_SECONDS = 150
+"""The Flux head's ttl, which sets its anti-starvation age to ``ANTI_STARVATION_TTL_FRACTION`` of it."""
+
+_CROSS_CARD_QUEUED_RUN_JOBS = 2
+"""Krea2 jobs kept queued until the Flux head dispatches.
+
+The first ones are queued ahead of the head, so the Krea2 run has a next job when the head arrives."""
+
+_CROSS_CARD_FOREIGN_MB = 1500.0
+"""Device memory held by another program on the large card from the first tick.
+
+Sized so Flux's learned candidate is a few hundred MB above the large card's measured room and Krea2's candidate fits.
+The budget then defers the head's preload, and the gap is inside the band in which the measured-load probe lets the
+head load on an empty card."""
+
+_CROSS_CARD_RUN_SAMPLE_SECONDS = 18.0
+"""How long each Krea2 job samples, the length of a 1024 px Krea2 Turbo job on a 24 GB card."""
+
+_CROSS_CARD_QUEUED_FILLER_JOBS = 2
+"""SD 1.5 jobs kept queued for the small card for the whole row."""
+
+_CROSS_CARD_ROW_TICKS = 300
+"""Ticks the row runs once the head is queued, twice the head's ttl.
+
+The row runs long enough for the Krea2 jobs seated past a head that never loads to outnumber the skip budget."""
+
+_CROSS_CARD_HANDOVER_SECONDS = 40.0
+"""Seconds the head may take past its anti-starvation age to reach its first step.
+
+They cover the Krea2 job already sampling when the age is reached, the eviction of Krea2 and the load of Flux."""
+
+_CROSS_CARD_FILLER_WAIT_SECONDS = 30.0
+"""Seconds an SD 1.5 job may wait for the small card, a few of its own sampling windows behind the queued filler."""
+
+
+@dataclass
+class CrossCardRunSupplyRow:
+    """Represents the finished world after a steady Krea2 supply queues behind a cold Flux head on mixed cards."""
+
+    world: _DispatchWorld
+    head: ImageGenerateJobPopResponse
+    large_card_lane: int
+    first_deferral_at: float | None
+    """The world clock on the first tick on which the budget deferred the head's preload, or None if it never did."""
+
+
+async def _top_up_queued(
+    world: _DispatchWorld,
+    model: _ModelClass,
+    *,
+    count: int,
+    pixels: int,
+    sample_seconds: float | None = None,
+) -> None:
+    """Pop jobs of ``model`` until ``count`` of them are queued and not yet running.
+
+    ``sample_seconds`` replaces the per-baseline rate for each job popped here, or None to keep it.
+    """
+    in_progress = world._job_tracker.jobs_in_progress
+    queued = sum(
+        1 for job in world._job_tracker.jobs_pending_inference if job.model == model.name and job not in in_progress
+    )
+    for _ in range(count - queued):
+        job = make_job_pop_response(model.name, width=pixels, height=pixels, ddim_steps=4)
+        if sample_seconds is not None:
+            world.sample_seconds_by_job = {**world.sample_seconds_by_job, str(job.id_): sample_seconds}
+        await world.pop(job)
+
+
+async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
+    *, foreign_mb: float = _CROSS_CARD_FOREIGN_MB
+) -> CrossCardRunSupplyRow:
+    """Queue a cold Flux head while a Krea2 run holds the large card, and keep Krea2 jobs arriving behind it.
+
+    The small card has two inference lanes holding SD 1.5 and the post-processing lane, and serves SD 1.5 jobs for
+    the whole row. The large card has one inference lane, holding Krea2 in VRAM, and safety. ``foreign_mb`` of
+    another program's memory on the large card puts Flux's candidate above the measured room, so the budget defers
+    the head's preload and reclaims Krea2's idle copy. Until the head dispatches, ``_CROSS_CARD_QUEUED_RUN_JOBS``
+    Krea2 jobs are kept queued.
+    """
+    world = _DispatchWorld(
+        card=_CARD_24GB,
+        lane_count=3,
+        max_threads=1,
+        queue_depth=8,
+        whole_card_enabled=True,
+        closed_loop=True,
+        tick_seconds=1.0,
+        card_max_pixels=_CROSS_CARD_PIXELS,
+        card_total_mb=_CROSS_CARD_TOTALS,
+        service_contexts=True,
+        safety_card_index=1,
+        post_process_card_index=0,
+        extra_model_classes=(_KREA2,),
+        footprint_store=_large_card_flux_store(),
+        foreign_vram_mb_by_card={1: {1: foreign_mb}},
+    )
+    lanes = world.inference_lane_ids()
+    assert [world.card_of_lane(lane) for lane in lanes] == [0, 1, 0], (
+        "precondition: two inference lanes on the small card and one on the large card"
+    )
+    large_card_lane = lanes[1]
+    world.seed_resident(large_card_lane, _KREA2, in_vram=True)
+    for lane in (lanes[0], lanes[2]):
+        world.seed_resident(lane, _SD15, in_vram=True)
+    for _ in range(2):
+        await _top_up_queued(world, _SD15, count=_CROSS_CARD_QUEUED_FILLER_JOBS, pixels=512)
+        await world.step()
+
+    await _top_up_queued(
+        world,
+        _KREA2,
+        count=_CROSS_CARD_QUEUED_RUN_JOBS,
+        pixels=1024,
+        sample_seconds=_CROSS_CARD_RUN_SAMPLE_SECONDS,
+    )
+    while not any(window.model == _KREA2.name for window in world.job_windows.values()):
+        assert world.tick < 30, f"precondition: the first Krea2 job never dispatched. {world.state_dump()}"
+        await _top_up_queued(world, _SD15, count=_CROSS_CARD_QUEUED_FILLER_JOBS, pixels=512)
+        await world.step()
+
+    head = make_job_pop_response(_FLUX.name, width=1024, height=1024, ddim_steps=4).model_copy(
+        update={"ttl": _CROSS_CARD_HEAD_TTL_SECONDS}
+    )
+    await world.pop(head)
+    head_id = str(head.id_)
+    first_deferral_at: float | None = None
+    for _ in range(_CROSS_CARD_ROW_TICKS):
+        if world.dispatch_tick(head) is None:
+            await _top_up_queued(
+                world,
+                _KREA2,
+                count=_CROSS_CARD_QUEUED_RUN_JOBS,
+                pixels=1024,
+                sample_seconds=_CROSS_CARD_RUN_SAMPLE_SECONDS,
+            )
+        await _top_up_queued(world, _SD15, count=_CROSS_CARD_QUEUED_FILLER_JOBS, pixels=512)
+        await world.step()
+        if first_deferral_at is None and any(
+            record.tick == world.tick
+            and record.decision_kind is DecisionKind.VRAM_ADMISSION
+            and record.subject == head_id
+            and record.inputs.get("decision") == AdmissionDecision.DEFER_BUDGET
+            for record in world.decision_records
+        ):
+            first_deferral_at = world.now
+    return CrossCardRunSupplyRow(
+        world=world,
+        head=head,
+        large_card_lane=large_card_lane,
+        first_deferral_at=first_deferral_at,
+    )
+
+
+async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_it() -> None:
+    """A cold head that only one card can seat gets that card while jobs of the model resident there keep arriving.
+
+    The budget defers the Flux head's preload while Krea2 holds the large card, the only card that can seat the
+    head. A deferred preload leaves no load in flight, so no card counts as the head's own. After the first deferral,
+    at most the skip budget of Krea2 jobs may be seated on the large card ahead of the head. The head reaches its
+    first step within its anti-starvation age plus one handover. The small card cannot seat the head, so SD 1.5 jobs
+    keep passing the head onto it for the whole row.
+    """
+    row = await drive_run_supply_behind_a_cold_head_on_mixed_cards()
+    world = row.world
+    context = "Krea2 supply behind a cold Flux head on mixed cards"
+    head_id = str(row.head.id_)
+
+    eligible_cards = world.scheduler._card_eligibility(row.head).eligible_card_indices
+    assert set(eligible_cards) == {world.card_of_lane(row.large_card_lane)}, (
+        f"{context}: precondition: only the large card may serve the Flux head, not card(s) "
+        f"{sorted(eligible_cards)}. {world.state_dump()}"
+    )
+    assert row.first_deferral_at is not None, (
+        f"{context}: precondition: the budget must defer the Flux head's preload. {world.state_dump()}"
+    )
+
+    head_window = world.job_windows.get(head_id)
+    head_popped_at = world.popped_at[head_id]
+    head_dispatched_at = head_window.dispatched_at if head_window is not None else world.now
+    passed_on_its_card = [
+        window
+        for window in world.job_windows.values()
+        if window.lane_id == row.large_card_lane
+        and window.model == _KREA2.name
+        and row.first_deferral_at <= window.dispatched_at < head_dispatched_at
+    ]
+    assert len(passed_on_its_card) <= _AFFINITY_MAX_SKIPS, (
+        f"{context}: {len(passed_on_its_card)} Krea2 jobs were seated on the large card after the head's preload was "
+        f"first deferred and before the head dispatched, past the skip budget of {_AFFINITY_MAX_SKIPS}. Dispatched at "
+        f"{[round(window.dispatched_at - head_popped_at) for window in passed_on_its_card]} s after the head's pop. "
+        f"{world.state_dump()}"
+    )
+
+    anti_starvation_seconds = ANTI_STARVATION_TTL_FRACTION * _CROSS_CARD_HEAD_TTL_SECONDS
+    head_bound_seconds = anti_starvation_seconds + _CROSS_CARD_HANDOVER_SECONDS
+    assert head_window is not None and head_window.sample_from is not None, (
+        f"{context}: the Flux head never reached its first step in {_CROSS_CARD_ROW_TICKS} ticks. {world.state_dump()}"
+    )
+    head_wait = head_window.sample_from - head_popped_at
+    assert head_wait <= head_bound_seconds, (
+        f"{context}: the Flux head reached its first step {head_wait:.0f} s after its pop. The bound is the "
+        f"{anti_starvation_seconds:.0f} s anti-starvation age plus {_CROSS_CARD_HANDOVER_SECONDS:.0f} s for the "
+        f"handover. {world.state_dump()}"
+    )
+
+    filler_waits = {
+        window.job_id[:8]: window.dispatched_at - world.popped_at[window.job_id]
+        for window in world.job_windows.values()
+        if window.model == _SD15.name and window.dispatched_at >= head_popped_at
+    }
+    filler_cards = {
+        world.card_of_lane(window.lane_id) for window in world.job_windows.values() if window.model == _SD15.name
+    }
+    assert filler_waits and filler_cards == {0}, (
+        f"{context}: precondition: SD 1.5 must run on the small card, not card(s) {sorted(filler_cards)}. "
+        f"{world.state_dump()}"
+    )
+    unserved = [
+        str(job.id_)[:8]
+        for job in world._job_tracker.jobs_pending_inference
+        if job.model == _SD15.name
+        and str(job.id_) not in world.job_windows
+        and world.now - world.popped_at[str(job.id_)] > _CROSS_CARD_FILLER_WAIT_SECONDS
+    ]
+    late = {job_id: wait for job_id, wait in filler_waits.items() if wait > _CROSS_CARD_FILLER_WAIT_SECONDS}
+    assert not late and not unserved, (
+        f"{context}: SD 1.5 job(s) waited past {_CROSS_CARD_FILLER_WAIT_SECONDS:.0f} s for the small card (late "
+        f"{late}, still queued {unserved}), so jobs served by another card stopped passing the head. "
+        f"{world.state_dump()}"
+    )
+
+
+async def test_defect_reinjection_a_cross_card_seat_on_the_cold_heads_card_starves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With only the cards where a load is in flight excluded, jobs passing the cold head keep taking its only card.
+
+    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The row asserts that the budget
+    deferred the head's preload and that the head never dispatched.
+    """
+    monkeypatch.setattr(
+        InferenceScheduler,
+        "_cards_a_cold_head_waits_for",
+        lambda self, head_job: self._cards_loading_model(head_job),
+    )
+    row = await drive_run_supply_behind_a_cold_head_on_mixed_cards()
+    world = row.world
+
+    assert row.first_deferral_at is not None, (
+        f"precondition: the budget must defer the Flux head's preload. {world.state_dump()}"
+    )
+    assert world.dispatch_tick(row.head) is None, (
+        f"the Flux head must never dispatch while Krea2 jobs are seated on its only card. {world.state_dump()}"
     )

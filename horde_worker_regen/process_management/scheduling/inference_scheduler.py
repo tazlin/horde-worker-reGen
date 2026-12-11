@@ -11736,6 +11736,12 @@ class InferenceScheduler:
         sampling window for capacity its own load was already staged against. Cards with no in-flight copy of
         the head's model withhold nothing from it and stay available.
 
+        A cold head whose preload was declined by the budget waits for room on the card that preload targeted, and
+        that card is excluded as well (:meth:`_cards_a_cold_head_waits_for`). A job seated there takes the room the
+        head's next preload needs, and a ``cross_card`` skip does not spend the head's skip budget or read the
+        anti-starvation bound. Jobs resident on that card still pass the head through the seats that those two
+        clocks cover.
+
         The head keeps its queue position, and the skip costs it nothing: the affinity skip budget bounds a
         head being passed *for the lane it is waiting on*, and a dispatch onto another card takes nothing
         from it (see the ``cross_card`` line-skip reason, which the dispatch path deliberately does not
@@ -11743,7 +11749,9 @@ class InferenceScheduler:
         """
         if not self._multi_gpu_routing_active:
             return None
-        excluded_cards = {head_device_index} if head_device_index is not None else self._cards_loading_model(head_job)
+        excluded_cards = (
+            {head_device_index} if head_device_index is not None else self._cards_a_cold_head_waits_for(head_job)
+        )
         # Every card a gate has already withheld a dispatch from this cycle is excluded on the same ground as
         # the head's own: that capacity belongs to the job waiting on it the moment its gate releases.
         excluded_cards |= self._dispatch_holds.declined_cards()
@@ -11761,6 +11769,24 @@ class InferenceScheduler:
                 continue
             return candidate_job, candidate_process
         return None
+
+    def _cards_a_cold_head_waits_for(self, head_job: ImageGenerateJobPopResponse) -> set[int]:
+        """Return the cards with capacity that a head with no resident copy is waiting for.
+
+        With a load in flight these are the cards where the load runs (:meth:`_cards_loading_model`). Without one, it
+        is the card where the budget declined the head's preload in the latest pass, because the room that
+        preload needs is on that card. The run's own jobs reach that card through
+        :meth:`_dominant_run_seat_for_cold_head`, which reads the same decision and ends with the run. A head
+        whose preload was declined for another reason is not waiting for one card's room, so the set is empty.
+        """
+        loading_cards = self._cards_loading_model(head_job)
+        if loading_cards:
+            return loading_cards
+        admission = self.preload_admission_for_job(head_job)
+        if admission is None or admission.decision is not AdmissionDecision.DEFER_BUDGET:
+            return set()
+        target = self._process_map.get(admission.process_id) if admission.process_id is not None else None
+        return {target.device_index} if target is not None else set()
 
     def _cards_loading_model(self, job: ImageGenerateJobPopResponse) -> set[int]:
         """The cards where a load of ``job``'s model is in flight right now.
