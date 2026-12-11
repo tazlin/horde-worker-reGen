@@ -138,6 +138,11 @@ their sum:
 - The **megapixelstep budget** (how much work-in-magnitude may be pending before pops pause) is the sum of
   every card's performance-mode figure (15 normal / 60 moderate / 80 high), each card contributing per its
   own effective mode.
+- When the cards differ in models, features or limits, each card's part of both budgets counts only the
+  work charged to that card. When a card is at its job budget, or paused for its megapixelstep figure,
+  pops are not scoped to it, and the other cards keep receiving pops. A card with `queue_size: 0`
+  therefore does not receive a pop for a job to wait behind its running ones. Cards with equal
+  profiles share one offer and keep the summed budgets.
 - The **concurrent-sampling ceiling** (how many jobs may sample at once across the whole worker) is the sum
   of every card's `max_threads`. Eight cards at `max_threads: 1` run 8 concurrent jobs, not 1.
 - A model busy sampling on one card may be **loaded a second time onto an idle card** when queued demand

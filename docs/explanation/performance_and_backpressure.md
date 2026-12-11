@@ -96,9 +96,20 @@ exceeds it, whatever the sum is then. If the sum is still over the threshold, th
 pause. The threshold is **not** a config field; each driven
 card contributes its effective performance mode's figure, `15` (normal), `60`
 (`moderate_performance_mode`), or `80` (`high_performance_mode`), and the
-worker-wide threshold is the sum, so one card's backlog cannot pause the intake
-that feeds its siblings. A single card with no overrides keeps the flat figure.
+worker-wide threshold is the sum. A single card with no overrides keeps the flat figure.
 How long popping pauses also scales with the backlog and performance mode.
+
+On a worker whose cards have different profiles, three intake gates are checked per card: the job
+count against `queue_size + max_threads`, a free inference process, and the megapixelstep pause. Each
+held job is charged to one card (`gpu_pop_shaping.card_intake_loads`). A running job is charged to
+the card running it. A waiting job is charged to the least-filled eligible card that has its model on
+a lane, since dispatch prefers a lane that holds the model, and otherwise to the least-filled
+eligible card. Each card has a separate pause timer, standby rule (read from the card's `queue_size`)
+and pause length (read from the card's `max_threads` and performance mode). The summed job budget
+stays the cap on the whole queue. Below it, a pop cycle ends at one of these gates only when every
+card is held, and otherwise the pop is scoped to an open card, so the work charged to one card does
+not pause the pops for another. One card, and cards with equal profiles, use the worker-wide form.
+Cards with equal profiles share one union offer, which cannot be scoped to the card that has room.
 
 When local queueing is enabled, the megapixelstep gate preserves the first
 standby inference slot before it starts pausing pops. Pending megapixelsteps

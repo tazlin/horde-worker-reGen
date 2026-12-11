@@ -284,3 +284,84 @@ def under_fed_card(
             worst_unservable_fraction = unservable_fraction
             worst_card = card
     return worst_card
+
+
+@dataclass(frozen=True)
+class HeldJobIntake:
+    """Represents one held job as the per-card intake gates count it."""
+
+    eligible_cards: frozenset[int]
+    """The cards among which a waiting job is charged. These are the eligible cards with the job's model on a
+    lane, or every eligible card when no lane holds the model, since dispatch prefers a lane that already holds
+    the model."""
+    running_card: int | None
+    """The card running the job, or None while the job waits for dispatch."""
+    megapixelsteps: int
+    dispatchable: bool
+    """Whether the job waits for dispatch with its auxiliary files ready, so it could take a free lane."""
+
+
+@dataclass(frozen=True)
+class CardIntakeLoad:
+    """Represents the held work charged to one card."""
+
+    jobs: int
+    megapixelsteps: int
+    standby_jobs: int
+    """How many of the card's jobs could be dispatched to a free lane."""
+
+
+def card_intake_loads(
+    held_jobs: Sequence[HeldJobIntake],
+    job_budgets: Mapping[int, int],
+    *,
+    submit_megapixelsteps_by_card: Mapping[int, int] | None = None,
+) -> dict[int, CardIntakeLoad]:
+    """Charge every held job to one card, so each card's intake gates count only that card's work.
+
+    A running job is charged to the card running it. A waiting job is charged, in queue order, to the eligible
+    card whose job budget is least filled, with ties going to the card with fewer megapixelsteps and then to
+    the lower index.
+    A job without an eligible card among ``job_budgets``, or one running on a card outside it, is charged to
+    the least-filled card of all. Every job is charged once, so the per-card figures sum to the worker's
+    totals, and on one card the figures equal the worker's totals.
+
+    Args:
+        held_jobs: The held jobs in queue order, running jobs included.
+        job_budgets: Each card's intake budget in jobs (``queue_size + max_threads``), keyed by device index.
+        submit_megapixelsteps_by_card: The megapixelstep charge for jobs awaiting submit, by the card that ran
+            them.
+
+    Returns:
+        Each card's load, keyed by device index, for every card in ``job_budgets``.
+    """
+    jobs = dict.fromkeys(job_budgets, 0)
+    megapixelsteps = {card: (submit_megapixelsteps_by_card or {}).get(card, 0) for card in job_budgets}
+    standby = dict.fromkeys(job_budgets, 0)
+    if not job_budgets:
+        return {}
+
+    def fill(card: int) -> tuple[float, int, int]:
+        return (jobs[card] / max(1, job_budgets[card]), megapixelsteps[card], card)
+
+    def charge(job: HeldJobIntake, card: int) -> None:
+        jobs[card] += 1
+        megapixelsteps[card] += job.megapixelsteps
+        if job.dispatchable and job.running_card is None:
+            standby[card] += 1
+
+    waiting: list[HeldJobIntake] = []
+    for job in held_jobs:
+        if job.running_card is None:
+            waiting.append(job)
+        elif job.running_card in job_budgets:
+            charge(job, job.running_card)
+        else:
+            charge(job, min(job_budgets, key=fill))
+    for job in waiting:
+        candidates = [card for card in job.eligible_cards if card in job_budgets] or list(job_budgets)
+        charge(job, min(candidates, key=fill))
+    return {
+        card: CardIntakeLoad(jobs=jobs[card], megapixelsteps=megapixelsteps[card], standby_jobs=standby[card])
+        for card in job_budgets
+    }

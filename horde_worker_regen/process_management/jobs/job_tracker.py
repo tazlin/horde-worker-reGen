@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import enum
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import auto
 
@@ -615,6 +615,7 @@ class JobTracker:
         self._total_num_inference_starts = 0
         self._total_num_post_processing_progress = 0
         self._max_pending_megapixelsteps = 25
+        self._card_megapixelstep_budgets: dict[int, int] = {}
         self._triggered_max_pending_megapixelsteps_flag = False
         self._triggered_max_pending_megapixelsteps_time_value = 0.0
         self._last_job_submitted_time = time.time()
@@ -1469,9 +1470,31 @@ class JobTracker:
 
     # region megapixelstep throttling state
 
-    def set_performance_mode_thresholds(self, max_pending_megapixelsteps: int) -> None:
-        """Set the performance mode thresholds."""
+    def set_performance_mode_thresholds(
+        self,
+        max_pending_megapixelsteps: int,
+        card_budgets: Mapping[int, int] | None = None,
+    ) -> None:
+        """Set the megapixelstep intake budget, worker-wide and per card.
+
+        Args:
+            max_pending_megapixelsteps: The worker-wide budget. With a card plan it is the sum of the cards'
+                budgets.
+            card_budgets: Each card's own budget, keyed by device index. None or empty when the worker
+                does not have a card plan.
+        """
         self._max_pending_megapixelsteps = max_pending_megapixelsteps
+        self._card_megapixelstep_budgets = dict(card_budgets or {})
+
+    @property
+    def card_megapixelstep_budgets(self) -> Mapping[int, int]:
+        """Each card's megapixelstep intake budget, keyed by device index. Empty without a card plan."""
+        return self._card_megapixelstep_budgets
+
+    def dispatched_device_index(self, job: ImageGenerateJobPopResponse) -> int | None:
+        """Return the card of the job's last dispatch, or None before a dispatch and on a host with one card."""
+        tracked = self._tracked_for(job)
+        return tracked.last_dispatched_device_index if tracked is not None else None
 
     def reset_megapixelstep_trigger(self) -> None:
         """Reset the megapixelstep trigger."""

@@ -3094,11 +3094,11 @@ class _DispatchWorld:
             clock=lambda: self.now,
         )
         bridge_data = self._runtime_config.bridge_data
-        if self._card_runtimes:
-            budget = sum(_performance_mode_megapixelsteps(card.config) for card in self._card_runtimes.values())
-        else:
-            budget = _performance_mode_megapixelsteps(bridge_data)
-        self._job_tracker.set_performance_mode_thresholds(budget)
+        card_budgets = {
+            index: _performance_mode_megapixelsteps(card.config) for index, card in (self._card_runtimes or {}).items()
+        }
+        budget = sum(card_budgets.values()) if card_budgets else _performance_mode_megapixelsteps(bridge_data)
+        self._job_tracker.set_performance_mode_thresholds(budget, card_budgets)
         return self.popper
 
     def _note_job_popped(self, job: ImageGenerateJobPopResponse) -> None:

@@ -11,6 +11,10 @@ if TYPE_CHECKING:
     from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse
 
 
+SUBMIT_MEGAPIXELSTEP_CHARGE = 4
+"""The megapixelsteps counted for each job that awaits submit."""
+
+
 class JobQueueAnalyzer:
     """Analyzes job queues to determine pending workload."""
 
@@ -38,7 +42,7 @@ class JobQueueAnalyzer:
             job_megapixelsteps = get_single_job_magnitude(job)
             job_deque_megapixelsteps += job_megapixelsteps
 
-        job_deque_megapixelsteps += jobs_pending_submit_count * 4
+        job_deque_megapixelsteps += jobs_pending_submit_count * SUBMIT_MEGAPIXELSTEP_CHARGE
 
         return job_deque_megapixelsteps
 

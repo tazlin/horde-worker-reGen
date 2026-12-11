@@ -502,7 +502,10 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         surface=GateSurface.POP_GATE,
         kind=GateKind.HOLD,
         subsystem="process_management.jobs.job_popper",
-        engaged_by="the local queue already holds its configured depth of accepted work",
+        engaged_by=(
+            "the local queue already holds its configured depth of accepted work, which on several cards is the "
+            "sum of every card's queue_size plus max_threads"
+        ),
         released_by=(
             "a queued job dispatching or completing, which drops the depth below the configured maximum; a "
             "full queue is a legitimate hold only while it moves"
@@ -586,12 +589,18 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         surface=GateSurface.POP_GATE,
         kind=GateKind.HOLD,
         subsystem="process_management.lifecycle.process_lifecycle",
-        engaged_by="no inference process is available to take work",
+        engaged_by=(
+            "no inference process is available to take work, which on cards with different profiles means every "
+            "card either has no free inference process or holds its own job budget"
+        ),
         released_by="an inference process becoming available, whether by finishing work or by being respawned",
         bound_seconds=None,
         bound_source="",
         backstop=("the recovery coordinator's pool escalation, and " + _POP_GATE_WEDGE_BACKSTOP),
-        observable_at="ProcessMap.get_first_available_inference_process, and the last_pop_gate stamp",
+        observable_at=(
+            "ProcessMap.get_first_available_inference_process, JobPopper._card_intake_gates, and the "
+            "last_pop_gate stamp"
+        ),
     ),
     GateEntry(
         key="no_models_configured",
@@ -622,10 +631,17 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         surface=GateSurface.POP_GATE,
         kind=GateKind.HOLD,
         subsystem="process_management.jobs.pop_throttler",
-        engaged_by="the in-flight megapixelstep total is above the governor's threshold for accepting more work",
-        released_by="in-flight work draining below the threshold as jobs complete",
+        engaged_by=(
+            "the in-flight megapixelstep total is above the governor's threshold for accepting more work, which "
+            "on cards with different profiles means every card with room and a free process is paused for its "
+            "own megapixelstep figure"
+        ),
+        released_by=(
+            "the timed pause elapsing, which lets one pop out whatever the total is then, or in-flight work "
+            "draining below the threshold as jobs complete"
+        ),
         bound_seconds=None,
-        bound_source="the in-flight work's own duration",
+        bound_source="the pause length computed from the pending megapixelsteps",
         backstop=(
             "the idle-fill breaker, which marks a pop urgent and bypasses this governor when a head has sat "
             "starved on an idle device, and then " + _POP_GATE_WEDGE_BACKSTOP

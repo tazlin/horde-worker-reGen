@@ -66,6 +66,8 @@ class PopThrottler:
         self._last_pop_no_jobs_available_time = 0.0
         self._time_spent_no_jobs_available = 0.0
         self._max_time_spent_no_jobs_available = 0.0
+        self._card_pause_started: dict[int, float] = {}
+        """When each card's megapixelstep pause started, for each card whose pause has not yet been cleared."""
 
     @property
     def current_pop_frequency(self) -> float:
@@ -183,6 +185,64 @@ class PopThrottler:
         remaining = self._calculate_megapixelstep_wait(bridge_data) - elapsed
         return remaining if remaining > 0 else None
 
+    def card_waits_for_megapixelsteps(
+        self,
+        card: int,
+        *,
+        pending: int,
+        budget: int,
+        standby_jobs: int,
+        config: reGenBridgeData,
+    ) -> bool:
+        """Return whether pops for one card are paused so that the card's large jobs can drain.
+
+        The per-card form of :meth:`should_wait_for_megapixelsteps`, for a worker that drives several cards.
+        The rules are the same, read from the card's figures. The card is not paused while its queue size is
+        above zero and it does not hold a standby job. Over its budget, a pause starts and runs for a time
+        computed from the card's pending megapixelsteps and the card's effective config. When the pause
+        elapses, one call returns False and clears the timer, so one cycle may pop with the card open.
+
+        Args:
+            card: The card's device index.
+            pending: The megapixelsteps of the held work charged to the card.
+            budget: The card's megapixelstep budget.
+            standby_jobs: How many of the card's jobs could be dispatched to a free lane.
+            config: The card's effective config.
+        """
+        if (config.queue_size > 0 and standby_jobs < 1) or pending <= budget:
+            self._card_pause_started.pop(card, None)
+            return False
+        seconds_to_wait = self._megapixelstep_wait_seconds(pending, config)
+        started = self._card_pause_started.get(card)
+        if started is None:
+            self._card_pause_started[card] = self._clock()
+            if seconds_to_wait > 2:
+                logger.info(
+                    f"Pausing job pops for card {card} for {round(seconds_to_wait, 2)} seconds so its "
+                    f"long-running jobs can make progress ({pending} megapixelsteps charged to the card, "
+                    f"budget {budget}).",
+                )
+            return True
+        if self._clock() - started <= seconds_to_wait:
+            return True
+        self._card_pause_started.pop(card, None)
+        return False
+
+    def card_megapixelstep_wait_remaining(
+        self,
+        card: int,
+        *,
+        pending: int,
+        config: reGenBridgeData,
+        now: float,
+    ) -> float | None:
+        """Seconds one card's megapixelstep pause still holds its pops, or None while the card is not paused."""
+        started = self._card_pause_started.get(card)
+        if started is None:
+            return None
+        remaining = self._megapixelstep_wait_seconds(pending, config) - (now - started)
+        return remaining if remaining > 0 else None
+
     def _should_preserve_standby_job(self, bridge_data: reGenBridgeData) -> bool:
         """Return whether popping should continue to fill the first standby slot.
 
@@ -197,8 +257,11 @@ class PopThrottler:
 
     def _calculate_megapixelstep_wait(self, bridge_data: reGenBridgeData) -> float:
         """Calculate how many seconds to wait based on pending megapixelsteps and config."""
-        pending = self._job_tracker.get_pending_megapixelsteps()
+        return self._megapixelstep_wait_seconds(self._job_tracker.get_pending_megapixelsteps(), bridge_data)
 
+    @staticmethod
+    def _megapixelstep_wait_seconds(pending: int, bridge_data: reGenBridgeData) -> float:
+        """Calculate the pause for ``pending`` megapixelsteps under one config, worker-wide or one card's."""
         if pending < 40:
             seconds_to_wait = pending * 0.5
         elif pending < 80:

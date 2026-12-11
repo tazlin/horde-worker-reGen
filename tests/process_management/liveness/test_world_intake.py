@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import pytest
 from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopRequest, ImageGenerateJobPopResponse
 
+from horde_worker_regen.process_management.jobs.job_popper import JobPopper
 from horde_worker_regen.process_management.simulation._canned_scenarios import GeneratingJobSource, SoakImageTemplate
 from tests.process_management.liveness._dispatch_world import (
     _CARD_24GB,
@@ -246,8 +247,7 @@ async def test_a_card_is_fed_when_its_config_lists_a_class_too_large_for_it() ->
 
     The offer and the popper's under-fed card test subtract the fixed safety reservation, as dispatch does. A pop
     scoped to the small card then does not list the large class. Without the reservation, large jobs fetched
-    by the small card's pops wait for the large card and fill the summed intake gates while the small card is
-    idle.
+    by the small card's pops wait for the large card and hold the intake gates while the small card is idle.
     """
     run = await _run(_mixed_card_world(small_card_lists_large=True))
 
@@ -259,18 +259,31 @@ async def test_a_card_is_fed_when_its_config_lists_a_class_too_large_for_it() ->
     assert run.busy_share(_SMALL_CARD) >= _BUSY_FLOOR
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "the megapixelstep pause compares the queued megapixelsteps of both cards against the summed budget, "
-        "so the small card's two queued jobs hold the pops that would feed the large card"
-    ),
-)
 async def test_the_large_card_is_fed_while_the_small_card_holds_a_full_queue() -> None:
-    """The large card stays busy on a host whose small card has a full queue of the small class."""
+    """The large card stays busy on a host whose small card has a full queue of the small class.
+
+    Each card's megapixelstep pause counts that card's work against that card's budget. The small card's two
+    queued jobs are over its budget and pause its pops only. Counted against the summed budget, the same two jobs
+    pause every pop, and the large card is busy for less than 60% of the run.
+    """
     run = await _run(_mixed_card_world(small_card_lists_large=False))
 
     if run.busy_share(_LARGE_CARD) < _BUSY_FLOOR and run.idle_at_the_pause_share(_LARGE_CARD) < 0.5:
         pytest.fail("the large card is idle for a reason other than the megapixelstep pause")
     assert run.busy_share(_LARGE_CARD) >= _BUSY_FLOOR
+    assert run.busy_share(_SMALL_CARD) >= _BUSY_FLOOR
+    assert run.large_jobs_run[_SMALL_CARD] == 0
+    assert run.most_jobs_held <= _SUMMED_INTAKE_BUDGET
+
+
+async def test_a_summed_megapixelstep_pause_idles_the_large_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the gates counting the whole queue against the summed budgets, the large card is idle at the pause.
+
+    The control for the row above. It turns per-card intake off on the same host, and the large card falls
+    below the busy floor with most of its idle ticks ending at the megapixelstep pause.
+    """
+    monkeypatch.setattr(JobPopper, "_per_card_intake", property(lambda _popper: False))
+    run = await _run(_mixed_card_world(small_card_lists_large=False))
+
+    assert run.busy_share(_LARGE_CARD) < 0.6
+    assert run.idle_at_the_pause_share(_LARGE_CARD) > 0.9

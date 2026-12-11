@@ -8,10 +8,15 @@ policy, and resolution correlations remain intact. A single-card plan reduces to
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
 from horde_worker_regen.process_management.gpu.gpu_pop_shaping import (
+    CardIntakeLoad,
+    HeldJobIntake,
     advertised_capabilities,
+    card_intake_loads,
     requires_card_scoped_pops,
     under_fed_card,
 )
@@ -225,3 +230,123 @@ class TestUnderFedCard:
         eligible_sets = [{0}, {0}, {0, 1}, {0, 1}]
         assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.5) == 1
         assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.75) is None
+
+
+_CARDS = st.integers(min_value=1, max_value=4)
+
+
+@st.composite
+def _held_jobs_and_budgets(
+    draw: st.DrawFn, *, every_card_eligible: bool = False
+) -> tuple[list[HeldJobIntake], dict[int, int]]:
+    card_count = draw(_CARDS)
+    cards = list(range(card_count))
+    budgets = {card: draw(st.integers(min_value=1, max_value=4)) for card in cards}
+    jobs: list[HeldJobIntake] = []
+    for _ in range(draw(st.integers(min_value=0, max_value=10))):
+        eligible = (
+            frozenset(cards)
+            if every_card_eligible
+            else frozenset(draw(st.sets(st.sampled_from(cards), min_size=0, max_size=card_count)))
+        )
+        running_card = draw(st.one_of(st.none(), st.sampled_from(cards)))
+        jobs.append(
+            HeldJobIntake(
+                eligible_cards=eligible,
+                running_card=running_card,
+                megapixelsteps=draw(st.integers(min_value=1, max_value=140)),
+                dispatchable=draw(st.booleans()),
+            ),
+        )
+    return jobs, budgets
+
+
+class TestCardIntakeLoads:
+    """Every held job is charged to one card, and to a card that can run it when one exists."""
+
+    @given(_held_jobs_and_budgets(), st.integers(min_value=0, max_value=40))
+    def test_the_card_loads_sum_to_the_worker_totals(
+        self,
+        held: tuple[list[HeldJobIntake], dict[int, int]],
+        submit_charge: int,
+    ) -> None:
+        """No job is charged twice or dropped, so the worker's status totals are unchanged."""
+        jobs, budgets = held
+        loads = card_intake_loads(jobs, budgets, submit_megapixelsteps_by_card={0: submit_charge})
+
+        assert set(loads) == set(budgets)
+        assert sum(load.jobs for load in loads.values()) == len(jobs)
+        assert sum(load.megapixelsteps for load in loads.values()) == (
+            sum(job.megapixelsteps for job in jobs) + submit_charge
+        )
+        assert sum(load.standby_jobs for load in loads.values()) == sum(
+            1 for job in jobs if job.dispatchable and job.running_card is None
+        )
+
+    @given(_held_jobs_and_budgets(every_card_eligible=True))
+    def test_some_card_is_under_budget_whenever_the_summed_budget_has_room(
+        self,
+        held: tuple[list[HeldJobIntake], dict[int, int]],
+    ) -> None:
+        """Where every card can run every job, a card is under budget whenever the summed count is."""
+        jobs, budgets = held
+        loads = card_intake_loads(jobs, budgets)
+
+        if len(jobs) < sum(budgets.values()):
+            assert any(loads[card].jobs < budgets[card] for card in budgets)
+
+    @given(_held_jobs_and_budgets())
+    def test_a_waiting_job_is_charged_to_a_card_that_can_run_it(
+        self,
+        held: tuple[list[HeldJobIntake], dict[int, int]],
+    ) -> None:
+        """A card's load holds only running jobs on it and waiting jobs that it can run or that no card can run."""
+        jobs, budgets = held
+        loads = card_intake_loads(jobs, budgets)
+
+        for card in budgets:
+            chargeable = sum(
+                1
+                for job in jobs
+                if job.running_card == card
+                or (job.running_card is None and (card in job.eligible_cards or not job.eligible_cards))
+            )
+            assert loads[card].jobs <= chargeable
+
+    def test_jobs_only_one_card_can_run_leave_the_other_card_empty(self) -> None:
+        """Three waiting jobs and one running job for card 0 do not charge anything to card 1."""
+        only_card_0 = frozenset({0})
+        jobs = [
+            HeldJobIntake(eligible_cards=only_card_0, running_card=0, megapixelsteps=25, dispatchable=False),
+            HeldJobIntake(eligible_cards=only_card_0, running_card=None, megapixelsteps=25, dispatchable=True),
+            HeldJobIntake(eligible_cards=only_card_0, running_card=None, megapixelsteps=25, dispatchable=True),
+            HeldJobIntake(eligible_cards=only_card_0, running_card=None, megapixelsteps=25, dispatchable=False),
+        ]
+
+        loads = card_intake_loads(jobs, {0: 1, 1: 3})
+
+        assert loads[0] == CardIntakeLoad(jobs=4, megapixelsteps=100, standby_jobs=2)
+        assert loads[1] == CardIntakeLoad(jobs=0, megapixelsteps=0, standby_jobs=0)
+
+    def test_shared_jobs_go_to_the_least_filled_card(self) -> None:
+        """Shared jobs fill the cards in proportion to their budgets."""
+        both = frozenset({0, 1})
+        waiting = [
+            HeldJobIntake(eligible_cards=both, running_card=None, megapixelsteps=10, dispatchable=True)
+            for _ in range(4)
+        ]
+
+        loads = card_intake_loads(waiting, {0: 1, 1: 3})
+
+        assert (loads[0].jobs, loads[1].jobs) == (1, 3)
+
+    def test_one_card_holds_the_worker_totals(self) -> None:
+        """On one card the load is the whole queue, the summed megapixelsteps and the submit charge."""
+        jobs = [
+            HeldJobIntake(eligible_cards=frozenset({0}), running_card=0, megapixelsteps=30, dispatchable=False),
+            HeldJobIntake(eligible_cards=frozenset(), running_card=None, megapixelsteps=12, dispatchable=True),
+        ]
+
+        loads = card_intake_loads(jobs, {0: 2}, submit_megapixelsteps_by_card={0: 8})
+
+        assert loads == {0: CardIntakeLoad(jobs=2, megapixelsteps=50, standby_jobs=1)}

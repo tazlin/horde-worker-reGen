@@ -3084,7 +3084,7 @@ class HordeWorkerProcessManager:
             threshold = sum(card_budgets.values())
         else:
             threshold = _performance_mode_megapixelsteps(self.bridge_data)
-        self._job_tracker.set_performance_mode_thresholds(threshold)
+        self._job_tracker.set_performance_mode_thresholds(threshold, card_budgets)
 
         if self.bridge_data.high_performance_mode:
             logger.info("High performance mode enabled")

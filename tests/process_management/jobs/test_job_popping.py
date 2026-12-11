@@ -45,6 +45,7 @@ from horde_worker_regen.process_management.lifecycle.horde_process import HordeP
 from horde_worker_regen.process_management.lifecycle.process_info import HordeProcessInfo
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
 from horde_worker_regen.process_management.models.model_availability import ModelAvailability
+from horde_worker_regen.process_management.models.model_metadata import ModelMetadata
 from horde_worker_regen.process_management.resources.run_metrics import WorkerRunMetrics
 from horde_worker_regen.process_management.resources.vram_arbiter import DeviceVramState, MeasuredVramSnapshot
 from horde_worker_regen.process_management.scheduling.governance.whole_card import WholeCardPopClaim
@@ -56,9 +57,11 @@ from tests.process_management.conftest import (
     make_job_pop_response,
     make_mock_bridge_data,
     make_mock_job,
+    make_mock_model_reference_record,
     make_mock_process_info,
     make_test_api_sessions,
     make_test_card_runtimes,
+    make_test_model_metadata,
     make_test_runtime_config,
     make_testable_process_manager,
     track_popped_job_async,
@@ -89,6 +92,7 @@ def _make_popper(
     run_metrics: WorkerRunMetrics | None = None,
     deliberate_safety_rebuild_provider: Callable[[], bool] | None = None,
     clock: Callable[[], float] | None = None,
+    model_metadata: ModelMetadata | None = None,
 ) -> JobPopper:
     """Build a JobPopper with mostly-mocked dependencies."""
     if state is None:
@@ -133,6 +137,7 @@ def _make_popper(
         run_metrics=run_metrics,
         deliberate_safety_rebuild_provider=deliberate_safety_rebuild_provider,
         clock=clock,
+        model_metadata=model_metadata,
     )
 
 
@@ -3915,3 +3920,222 @@ class TestIntakeBudget:
         assert popper._is_queue_full(bridge_data) is False
         await job_tracker.record_popped_job(make_job_pop_response(model="held_7"))
         assert popper._is_queue_full(bridge_data) is True
+
+
+class TestPerCardIntake:
+    """On several cards, a card's intake is held only by the work charged to that card."""
+
+    @staticmethod
+    def _two_card_popper(
+        *,
+        large_card_queue_size: int,
+        job_tracker: JobTracker,
+        session: Mock,
+        card_budgets: dict[int, int] | None,
+    ) -> JobPopper:
+        """Build a popper over a card that serves two models and a card that serves only the small one."""
+        metadata = make_test_model_metadata(
+            {
+                "large-model": make_mock_model_reference_record(
+                    "large-model",
+                    baseline=KNOWN_IMAGE_GENERATION_BASELINE.stable_diffusion_xl,
+                ),
+                "small-model": make_mock_model_reference_record(
+                    "small-model",
+                    baseline=KNOWN_IMAGE_GENERATION_BASELINE.stable_diffusion_1,
+                ),
+            },
+        )
+        large_card = make_mock_bridge_data(
+            image_models_to_load=["large-model", "small-model"],
+            queue_size=large_card_queue_size,
+            max_threads=1,
+            max_power=64,
+        )
+        small_card = make_mock_bridge_data(
+            image_models_to_load=["small-model"],
+            queue_size=2,
+            max_threads=1,
+            max_power=64,
+        )
+        card_runtimes = {
+            0: make_test_card_runtimes(device_indices=(0,), config=large_card)[0],
+            1: make_test_card_runtimes(device_indices=(1,), config=small_card)[1],
+        }
+        process_map = ProcessMap(
+            {
+                0: make_mock_process_info(0, model_name=None, device_index=0),
+                1: make_mock_process_info(1, model_name=None, device_index=1),
+                10: make_mock_process_info(10, model_name=None, process_type=HordeProcessType.SAFETY, device_index=1),
+            },  # type: ignore[arg-type]
+        )
+        if card_budgets is not None:
+            job_tracker.set_performance_mode_thresholds(sum(card_budgets.values()), card_budgets)
+        return _make_popper(
+            state=WorkerState(last_job_pop_time=0.0),
+            process_map=process_map,
+            job_tracker=job_tracker,
+            horde_client_session=session,
+            bridge_data=make_mock_bridge_data(
+                image_models_to_load=["large-model", "small-model"],
+                queue_size=1,
+                max_threads=1,
+            ),
+            card_runtimes=card_runtimes,
+            model_metadata=metadata,
+        )
+
+    @staticmethod
+    def _session() -> Mock:
+        session = Mock()
+        session.submit_request = AsyncMock(return_value=RequestErrorResponse(message="no jobs"))
+        return session
+
+    @staticmethod
+    async def _hold_jobs_past_the_warm_up(job_tracker: JobTracker, jobs: list[ImageGenerateJobPopResponse]) -> None:
+        """Record ``jobs`` as popped and count one earlier completion, so the warm-up gate does not hold the pop."""
+        await job_tracker.increment_jobs_completed()
+        for job in jobs:
+            await job_tracker.record_popped_job(job)
+
+    @pytest.mark.parametrize(
+        ("card_budgets", "expected_models"),
+        [
+            ({0: 15, 1: 15}, {"small-model"}),
+            (None, {"large-model", "small-model"}),
+        ],
+        ids=["per_card_gates", "summed_gates"],
+    )
+    async def test_a_card_at_its_job_budget_does_not_hold_the_other_cards_pops(
+        self,
+        card_budgets: dict[int, int] | None,
+        expected_models: set[str],
+    ) -> None:
+        """A large job fills the large card's one-job budget, so the rotation skips that card.
+
+        The balance threshold is set above the share of held jobs that the small card cannot run, so the
+        under-fed card test does not choose the card. With the summed gates the rotation starts at the large
+        card, whose pop lists both models.
+        """
+        job_tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=0,
+            job_tracker=job_tracker,
+            session=session,
+            card_budgets=card_budgets,
+        )
+        popper._runtime_config.bridge_data.gpu_pop_balance_threshold = 0.9
+        await self._hold_jobs_past_the_warm_up(
+            job_tracker,
+            [make_job_pop_response(model="large-model"), make_job_pop_response(model="small-model")],
+        )
+
+        await popper.api_job_pop(urgent=True)
+
+        requests = [call.args[0] for call in session.submit_request.call_args_list]
+        assert [set(request.models) for request in requests] == [expected_models]
+        assert popper._state.last_pop_gate is None
+
+    async def test_one_cards_megapixelsteps_do_not_pause_the_other_card(self) -> None:
+        """Two large jobs over the large card's budget pause that card's pops, and the small card still pops."""
+        job_tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=2,
+            job_tracker=job_tracker,
+            session=session,
+            card_budgets={0: 15, 1: 15},
+        )
+        large_jobs = [
+            make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)
+        ]
+        await self._hold_jobs_past_the_warm_up(job_tracker, large_jobs)
+        assert job_tracker.get_pending_megapixelsteps() > 30
+
+        await popper.api_job_pop(urgent=True)
+
+        requests = [call.args[0] for call in session.submit_request.call_args_list]
+        assert [set(request.models) for request in requests] == [{"small-model"}]
+        gates = popper._card_intake_gates(extra_allowance=0, megapixelstep_wait=False)
+        assert gates[1] is None
+
+    async def test_the_summed_gates_hold_the_same_queue(self) -> None:
+        """Without per-card budgets the same two large jobs pause every pop, since they are over the summed budget."""
+        job_tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=2,
+            job_tracker=job_tracker,
+            session=session,
+            card_budgets=None,
+        )
+        job_tracker.set_performance_mode_thresholds(30)
+        large_jobs = [
+            make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)
+        ]
+        await self._hold_jobs_past_the_warm_up(job_tracker, large_jobs)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert popper._per_card_intake is False
+        assert session.submit_request.call_count == 0
+        assert popper._state.last_pop_gate == "megapixelstep_wait"
+
+    async def test_every_card_held_ends_the_cycle_at_the_gate(self) -> None:
+        """When each card's work is over that card's budget, the cycle ends at the megapixelstep wait."""
+        job_tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=2,
+            job_tracker=job_tracker,
+            session=session,
+            card_budgets={0: 15, 1: 15},
+        )
+        jobs = [make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)]
+        jobs += [make_job_pop_response(model="small-model", width=1024, height=1024, ddim_steps=40) for _ in range(2)]
+        await self._hold_jobs_past_the_warm_up(job_tracker, jobs)
+
+        await popper.api_job_pop(urgent=True)
+
+        assert session.submit_request.call_count == 0
+        assert popper._state.last_pop_gate == "megapixelstep_wait"
+
+    def test_one_card_keeps_the_worker_wide_gates(self) -> None:
+        """A single card counts the whole queue against the summed budgets."""
+        config = make_mock_bridge_data(queue_size=1, max_threads=1)
+        job_tracker = JobTracker()
+        job_tracker.set_performance_mode_thresholds(15, {0: 15})
+        one_card = _make_popper(
+            bridge_data=config,
+            job_tracker=job_tracker,
+            card_runtimes=make_test_card_runtimes(device_indices=(0,), config=config),
+            model_metadata=make_test_model_metadata({}),
+        )
+
+        assert one_card._per_card_intake is False
+
+    def test_cards_with_equal_profiles_keep_the_worker_wide_gates(self) -> None:
+        """Two cards with one config share a union offer, which cannot be scoped, so they keep the summed gates."""
+        config = make_mock_bridge_data(image_models_to_load=["small-model"], queue_size=1, max_threads=1)
+        job_tracker = JobTracker()
+        job_tracker.set_performance_mode_thresholds(30, {0: 15, 1: 15})
+        popper = _make_popper(
+            bridge_data=config,
+            job_tracker=job_tracker,
+            card_runtimes=make_test_card_runtimes(device_indices=(0, 1), config=config),
+            model_metadata=make_test_model_metadata({}),
+        )
+
+        assert popper._per_card_intake is False
+
+    def test_the_rotation_steps_past_a_held_card(self) -> None:
+        """With one card held, every card-scoped pop goes to the open card, and the rotation resumes afterwards."""
+        config = make_mock_bridge_data(queue_size=1, max_threads=1)
+        popper = _make_popper(
+            bridge_data=config,
+            card_runtimes=make_test_card_runtimes(device_indices=(0, 1, 2), config=config),
+        )
+
+        assert [popper._next_card_scoped_pop({0, 2}) for _ in range(4)] == [0, 2, 0, 2]
+        assert [popper._next_card_scoped_pop() for _ in range(3)] == [0, 1, 2]

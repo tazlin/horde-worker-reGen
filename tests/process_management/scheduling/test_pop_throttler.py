@@ -527,3 +527,59 @@ class TestConstantsIntegrity:
     def test_consecutive_failed_jobs_wait_is_positive(self) -> None:
         """CONSECUTIVE_FAILED_JOBS_WAIT_SECONDS should be a positive number to ensure it actually causes a delay."""
         assert CONSECUTIVE_FAILED_JOBS_WAIT_SECONDS > 0
+
+
+class TestCardWaitsForMegapixelsteps:
+    """The per-card megapixelstep pause reads one card's figures and keeps one timer per card."""
+
+    def test_a_card_at_or_under_its_budget_is_not_paused(self) -> None:
+        """A card whose pending megapixelsteps equal its budget keeps popping."""
+        throttler = _make_throttler()
+        config = make_mock_bridge_data(queue_size=1, max_threads=1)
+
+        assert (
+            throttler.card_waits_for_megapixelsteps(0, pending=15, budget=15, standby_jobs=1, config=config) is False
+        )
+
+    def test_the_standby_rule_reads_the_cards_own_queue_size(self) -> None:
+        """Over budget without a standby job, a card with a queue keeps popping and a card without one pauses."""
+        throttler = _make_throttler()
+        with_queue = make_mock_bridge_data(queue_size=1, max_threads=1)
+        without_queue = make_mock_bridge_data(queue_size=0, max_threads=1)
+
+        assert (
+            throttler.card_waits_for_megapixelsteps(0, pending=50, budget=15, standby_jobs=0, config=with_queue)
+            is False
+        )
+        assert (
+            throttler.card_waits_for_megapixelsteps(1, pending=50, budget=15, standby_jobs=0, config=without_queue)
+            is True
+        )
+
+    def test_each_card_has_its_own_pause_on_the_injected_clock(self) -> None:
+        """One card's pause elapses and releases one pop while the other card, paused later, still holds."""
+        now = [80_000.0]
+        throttler = _make_throttler(clock=lambda: now[0])
+        config = make_mock_bridge_data(
+            queue_size=1,
+            max_threads=1,
+            high_performance_mode=False,
+            moderate_performance_mode=False,
+        )
+
+        def paused(card: int) -> bool:
+            return throttler.card_waits_for_megapixelsteps(card, pending=50, budget=15, standby_jobs=1, config=config)
+
+        assert paused(0) is True
+        first_pause = throttler.card_megapixelstep_wait_remaining(0, pending=50, config=config, now=now[0])
+        assert first_pause == pytest.approx(35.0)
+        now[0] += 20.0
+        assert paused(1) is True
+        now[0] += 16.0
+
+        assert paused(0) is False, "card 0's pause of 35 seconds elapsed, so one pop goes out for it"
+        assert paused(1) is True, "card 1's pause started 16 seconds ago"
+        assert paused(0) is True, "card 0 is still over its budget, so the next check starts a new pause"
+        assert throttler.card_megapixelstep_wait_remaining(1, pending=50, config=config, now=now[0]) == pytest.approx(
+            19.0,
+        )
