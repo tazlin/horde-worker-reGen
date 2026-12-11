@@ -123,6 +123,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     CardEarningRow,
     CardEarningSnapshot,
     CardEarningWindowRestart,
+    CardIntakeSample,
     CardSnapshot,
     DisaggStageRow,
     FeatureInfoRow,
@@ -668,6 +669,21 @@ def _card_intake_snapshot_fields(status: CardIntakeStatus | None) -> dict[str, b
         "intake_megapixelstep_budget": status.megapixelstep_budget,
         "intake_pause_remaining_seconds": status.pause_remaining_seconds,
     }
+
+
+def _card_intake_samples(status: dict[int, CardIntakeStatus]) -> list[CardIntakeSample]:
+    """Return the stats sample's per-card intake entries, ordered by card."""
+    return [
+        CardIntakeSample(
+            device_index=device_index,
+            gate=card.gate,
+            jobs=card.jobs,
+            job_budget=card.job_budget,
+            megapixelsteps=card.megapixelsteps,
+            megapixelstep_budget=card.megapixelstep_budget,
+        )
+        for device_index, card in sorted(status.items())
+    ]
 
 
 def _performance_mode_megapixelsteps(config: reGenBridgeData) -> int:
@@ -8753,7 +8769,10 @@ class HordeWorkerProcessManager:
             rescue_expires_in_seconds=rescue_expires_in,
         )
 
-    def _build_card_snapshots(self) -> list[CardSnapshot]:
+    def _build_card_snapshots(
+        self,
+        intake_status: dict[int, CardIntakeStatus] | None = None,
+    ) -> list[CardSnapshot]:
         """Project per-card multi-GPU state onto wire models, one per driven card.
 
         A single-GPU host has exactly one card runtime, so it reports one ``CardSnapshot`` (the collapsed card
@@ -8764,7 +8783,8 @@ class HordeWorkerProcessManager:
         single-GPU host), so the single-card figure equals the worker-wide one.
         """
         multi_gpu = len(self._card_runtimes) > 1
-        intake_status = self._job_popper.card_intake_status(now=time.time())
+        if intake_status is None:
+            intake_status = self._job_popper.card_intake_status(now=time.time())
         cards: list[CardSnapshot] = []
         for device_index, card_runtime in sorted(self._card_runtimes.items()):
             fault_key = device_index if multi_gpu else None
@@ -9150,6 +9170,7 @@ class HordeWorkerProcessManager:
         device_reading = self.latest_device_reading()
         reading_shadow = self.device_reading_shadow()
         whole_card_residency = self._whole_card_residency_status()
+        card_intake_status = self._job_popper.card_intake_status(now=now)
 
         stats_sample = self._run_metrics.record_stats_sample(
             StatsSample(
@@ -9200,6 +9221,7 @@ class HordeWorkerProcessManager:
                 device_free_ledger_capped_mb=reading_shadow.ledger_capped_free_mb,
                 device_free_adapter_counter_mb=reading_shadow.adapter_counter_free_mb,
                 standing_pop_claims=self._standing_pop_claim_samples(whole_card_residency),
+                card_intake=_card_intake_samples(card_intake_status),
             ),
         )
         latest_stats_sample = stats_sample or self._run_metrics.latest_stats_sample()
@@ -9376,7 +9398,7 @@ class HordeWorkerProcessManager:
             whole_card_residency=whole_card_residency,
             pop_governors=self._pop_governors_status(),
             scheduling_governance=self._scheduling_governance_status(),
-            per_card=self._build_card_snapshots(),
+            per_card=self._build_card_snapshots(card_intake_status),
             system_memory=SystemMemorySnapshot.from_summary(self._sample_system_memory()),
             model_pool=self._model_pool_status(),
         )

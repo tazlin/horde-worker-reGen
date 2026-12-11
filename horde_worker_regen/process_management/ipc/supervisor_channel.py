@@ -924,6 +924,20 @@ class StandingPopClaimSample(BaseModel):
     ``below_the_rest``)."""
 
 
+class CardIntakeSample(BaseModel):
+    """Represents one card's intake state when a stats sample is taken, on a worker that counts intake per card."""
+
+    device_index: int
+    gate: str | None = None
+    """The per-card pop gate that holds the card's intake (``queue_full``, ``no_inference_process`` or
+    ``megapixelstep_wait``), or None when a per-card gate does not hold it."""
+    jobs: int = 0
+    """The held jobs charged to the card, running jobs included."""
+    job_budget: int = 0
+    megapixelsteps: int = 0
+    megapixelstep_budget: int = 0
+
+
 class StatsSample(BaseModel):
     """One lightweight, worker-owned statistics sample for trend history and JSONL export."""
 
@@ -998,6 +1012,8 @@ class StatsSample(BaseModel):
     standing_pop_claims: list[StandingPopClaimSample] = Field(default_factory=list)
     """The whole-card pop claim standing on each card at sample time, with its value verdict. Empty when no
     claim stands."""
+    card_intake: list[CardIntakeSample] = Field(default_factory=list)
+    """Each card's intake state at sample time. Empty unless the worker counts intake per card."""
 
 
 class StatsRollupRow(BaseModel):
@@ -1600,8 +1616,8 @@ class CardSnapshot(BaseModel):
     metadata and per-card megapixelstep budgets are set. The intake fields below are set only then."""
     intake_gate: str | None = None
     """The per-card pop gate that holds this card's intake (``queue_full``, ``no_inference_process`` or
-    ``megapixelstep_wait``), or None while no per-card gate holds it. A worker-wide gate can still hold every
-    pop."""
+    ``megapixelstep_wait``), or None when a per-card gate does not hold it. A worker-wide gate can still hold
+    every pop."""
     intake_jobs: int = 0
     """The held jobs charged to this card, running jobs included."""
     intake_job_budget: int = 0

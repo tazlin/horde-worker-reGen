@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import dataclasses
 
-from horde_worker_regen.process_management.ipc.supervisor_channel import CardSnapshot
+from horde_worker_regen.process_management.ipc.supervisor_channel import CardSnapshot, StatsSample
 from horde_worker_regen.process_management.jobs.job_popper import CardIntakeStatus
-from horde_worker_regen.process_management.process_manager import SystemResources, _card_intake_snapshot_fields
+from horde_worker_regen.process_management.process_manager import (
+    SystemResources,
+    _card_intake_samples,
+    _card_intake_snapshot_fields,
+)
 from horde_worker_regen.process_management.resources.device_info import TorchDeviceInfo, TorchDeviceMap
 from tests.process_management.conftest import (
     make_mock_bridge_data,
@@ -170,6 +174,44 @@ class TestCardIntakeSnapshot:
         assert (card.intake_megapixelsteps, card.intake_megapixelstep_budget) == (52, 15)
         assert card.intake_pause_remaining_seconds == 12.5
         assert _card_intake_snapshot_fields(None) == {}
+
+    def test_a_stats_sample_lists_each_card_status_in_card_order(self) -> None:
+        """The stats stream gets one entry per card with the gate and the figures against their budgets."""
+        paused = CardIntakeStatus(
+            gate="megapixelstep_wait",
+            jobs=2,
+            job_budget=3,
+            megapixelsteps=52,
+            megapixelstep_budget=15,
+            pause_remaining_seconds=12.5,
+        )
+        feeding = dataclasses.replace(paused, gate=None, jobs=0, megapixelsteps=0, pause_remaining_seconds=None)
+
+        sample = StatsSample(card_intake=_card_intake_samples({1: paused, 0: feeding}))
+
+        assert sample.model_dump(mode="json")["card_intake"] == [
+            {
+                "device_index": 0,
+                "gate": None,
+                "jobs": 0,
+                "job_budget": 3,
+                "megapixelsteps": 0,
+                "megapixelstep_budget": 15,
+            },
+            {
+                "device_index": 1,
+                "gate": "megapixelstep_wait",
+                "jobs": 2,
+                "job_budget": 3,
+                "megapixelsteps": 52,
+                "megapixelstep_budget": 15,
+            },
+        ]
+
+    def test_a_stats_sample_has_no_card_entries_without_per_card_intake(self) -> None:
+        """A worker that sums its intake gates writes an empty list, as a single-card worker does."""
+        assert _card_intake_samples({}) == []
+        assert StatsSample().card_intake == []
 
 
 class TestMegapixelstepBudgetScaling:

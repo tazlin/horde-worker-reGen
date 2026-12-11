@@ -105,6 +105,24 @@ asks for it again. These three fields are not on `stats_sample`. A standing entr
 span inside a claim can be split from the rest of a session with this field instead of the engage and release
 lines. Samples written before the field existed omit it.
 
+### Per-card intake on `stats_sample`
+
+`card_intake` lists each card's intake state at sample time, ordered by card. It is empty unless the worker
+counts intake per card, which it does on a host whose cards have different profiles (see
+[Run multiple GPUs](../how-to/run-multiple-gpus.md)). A single-card worker and a host of equal cards write an
+empty list, because their intake gates are worker-wide. Each entry is a
+[`CardIntakeSample`][horde_worker_regen.process_management.ipc.supervisor_channel.CardIntakeSample]:
+
+| Field | Meaning |
+| ----- | ------- |
+| `device_index` | The card. |
+| `gate` | The per-card pop gate that holds the card's intake: `queue_full`, `no_inference_process` or `megapixelstep_wait`. `null` when a per-card gate does not hold it. A worker-wide gate can still hold every pop. |
+| `jobs`, `job_budget` | The held jobs charged to the card, running jobs included, against its `queue_size` plus its `max_threads`. |
+| `megapixelsteps`, `megapixelstep_budget` | The megapixelsteps of the held work charged to the card against the budget from its performance mode. |
+
+The entries come from `JobPopper.card_intake_status`. The dashboard's card rows take their intake fields from the
+same call, so the stream and the GPUs tab show the same state. Samples written before the field existed omit it.
+
 ### Sampling window on `job_completed`
 
 A record for a job that reached its denoise loop has `sampling_window`, stamped by the child on the host's
