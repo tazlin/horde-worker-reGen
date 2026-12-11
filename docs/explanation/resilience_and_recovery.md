@@ -1017,9 +1017,10 @@ DENY for a representative chain, meaning the peak exceeds the card's total less 
 noise buffer and the VRAM other processes hold. A transient shortage is a DEFER,
 which never closes the offer. Dispatch prices the real chain and the arbiter's
 reclaim ladder makes room for it, unloading the coldest idle model no queued or
-running job needs, one per verification settle while the chain is still short. While the head of the queue
-is held for the chain's drain window, a queued job's model is not protected, because the queued job cannot
-start before the chain runs and keeping its copy would hold both. The eviction takes the smallest idle model
+running job needs, one per verification settle while the chain is still short. While a queued job is held for
+the chain's drain window, that job's model is not protected, because the job cannot start before the chain runs
+and keeping its copy would hold both. The held job does not have to be the head of the queue. The eviction takes
+the smallest idle model
 that covers the chain's shortfall alone ahead of the coldest. With `enable_vram_budget: false` that verdict is
 advisory. Its cheapest reclaim rung still runs and the chain dispatches on the same tick. There
 is no sustain window or margin. A host without a device reading has no card to deny

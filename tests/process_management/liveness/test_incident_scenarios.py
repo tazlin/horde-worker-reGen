@@ -7944,6 +7944,18 @@ async def test_z_a_chain_evicts_the_idle_copy_its_held_head_names() -> None:
     _assert_no_lane_sampled_unpriced(world, context=context)
 
 
+def _every_queued_model(scheduler: InferenceScheduler) -> frozenset[str]:
+    """Protect every model named by a pending job from a chain's reclaim, with no exception for a held job."""
+    return frozenset(job.model for job in scheduler._job_tracker.jobs_pending_inference if job.model is not None)
+
+
+def _every_queued_model_unless_the_head_is_held(scheduler: InferenceScheduler) -> frozenset[str]:
+    """Protect every queued model from a chain's reclaim unless the worker's first undispatched job is held."""
+    if scheduler._head_held_for_post_processing_drain():
+        return frozenset()
+    return _every_queued_model(scheduler)
+
+
 async def test_z_defect_reinjection_a_protected_copy_wedges_the_chain_and_its_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7952,7 +7964,7 @@ async def test_z_defect_reinjection_a_protected_copy_wedges_the_chain_and_its_he
     The defect is reinjected only at the chain's protection rule. The row asserts the chain never runs and the
     queue deadlock reaches the structural-wedge horizon.
     """
-    monkeypatch.setattr(InferenceScheduler, "_chain_reclaim_protects_queued_models", lambda _self: True)
+    monkeypatch.setattr(InferenceScheduler, "_models_protected_from_chain_reclaim", _every_queued_model)
     run = await _run_chain_beside_a_copy_the_held_head_names()
     world = run.world
 
@@ -7963,6 +7975,170 @@ async def test_z_defect_reinjection_a_protected_copy_wedges_the_chain_and_its_he
     )
     assert world.structural_queue_wedges, (
         f"the queue deadlock must stand the structural-wedge horizon. {world.state_dump()}"
+    )
+
+
+@dataclass(frozen=True)
+class _HeldBehindHeadRun:
+    """One run of the chain-versus-held-copy row with another job ahead of the held job, and its readings."""
+
+    world: _DispatchWorld
+    finisher: ImageGenerateJobPopResponse
+    held_job: ImageGenerateJobPopResponse
+    held_behind_head_ticks: list[int]
+    """Ticks on which the Krea2 job was held for the pending chain while another job was the undispatched head."""
+    first_deferred_at: float | None
+    """The world clock of the chain's first refusal by the measured admission, or None if it was never refused."""
+
+
+async def _run_chain_beside_a_copy_a_job_behind_the_head_names() -> _HeldBehindHeadRun:
+    """Finish a post-processed job while lane A's Krea2 copy is named by a held job that is not the queue head.
+
+    The world matches the one in ``_run_chain_beside_a_copy_the_held_head_names``. A Flux job is popped between the
+    finisher and the queued Krea2 job, and its LoRA is not on disk, so selection passes over it for the whole run.
+    It stays the worker's first undispatched job while the Krea2 job behind it is held for the chain.
+    """
+    from horde_sdk.ai_horde_api.apimodels import LorasPayloadEntry
+
+    finisher = make_job_pop_response(
+        _SD15.name,
+        width=_CHAIN_COPY_SIDE,
+        height=_CHAIN_COPY_SIDE,
+        ddim_steps=4,
+        post_processing=["GFPGAN", "RealESRGAN_x4plus"],
+    )
+    chain_mb = predict_job_post_processing_vram_mb(finisher, _SD15.baseline.value)
+    assert chain_mb is not None
+    world = _DispatchWorld(
+        card=_CARD_24GB,
+        lane_count=2,
+        max_threads=2,
+        queue_depth=4,
+        whole_card_enabled=False,
+        closed_loop=True,
+        clearance_lease=True,
+        service_contexts=True,
+        tick_seconds=1.0,
+        post_process_chain_peak_mb=chain_mb,
+        post_process_chain_allocation_lag_ticks=2,
+        post_process_chain_hold_ticks=5,
+        post_process_chain_measured_admission=True,
+    )
+    beside_copy_mb = world.card_free_mb(0) - _KREA2.weights_mb - admission_noise_buffer_mb(world.card.total_mb)
+    assert chain_mb > beside_copy_mb, (
+        f"precondition: the {chain_mb:.0f}MB chain must not fit the {beside_copy_mb:.0f}MB left beside lane A's "
+        f"copy, or the chain never waits on it. {world.state_dump()}"
+    )
+
+    await world.pop(make_job_pop_response(_KREA2.name, width=1024, height=1024, ddim_steps=_CHAIN_COPY_LONG_STEPS))
+    await world.pop(finisher)
+    head = make_job_pop_response(
+        _FLUX.name,
+        width=1024,
+        height=1024,
+        ddim_steps=4,
+        loras=[LorasPayloadEntry(name="some_lora", model=1.0, clip=1.0)],
+    )
+    await world.pop(head)
+    world.job_tracker.invalidate_job_aux_preparation(head)
+    held_job = make_job_pop_response(
+        _KREA2.name,
+        width=_CHAIN_COPY_HEAD_SIDE,
+        height=_CHAIN_COPY_HEAD_SIDE,
+        ddim_steps=4,
+        n_iter=_CHAIN_COPY_HEAD_BATCH,
+    )
+    await world.pop(held_job)
+
+    scheduler = world.scheduler
+    orchestrator = world._chain_admission
+    assert orchestrator is not None
+    held_behind_head_ticks: list[int] = []
+    first_deferred_at: float | None = None
+    for _ in range(_CHAIN_COPY_MAX_TICKS):
+        await world.step()
+        record = orchestrator._deferrals.get(str(finisher.id_))
+        if record is not None and first_deferred_at is None:
+            first_deferred_at = record.first_deferred_at
+        undispatched_head = world.job_tracker.undispatched_head()
+        if (
+            world.job_tracker.jobs_pending_post_processing
+            and str(held_job.id_) in scheduler.dispatch_holds.pp_defer_holds
+            and undispatched_head is not None
+            and undispatched_head.id_ != held_job.id_
+        ):
+            held_behind_head_ticks.append(world.tick)
+        if world.dispatch_tick(held_job) is not None:
+            break
+    return _HeldBehindHeadRun(
+        world=world,
+        finisher=finisher,
+        held_job=held_job,
+        held_behind_head_ticks=held_behind_head_ticks,
+        first_deferred_at=first_deferred_at,
+    )
+
+
+async def test_z_a_chain_evicts_the_idle_copy_a_job_behind_the_head_names() -> None:
+    """A pending chain takes an idle copy named by a job held for the chain, whatever job heads the queue.
+
+    The held job cannot start before the chain runs, so protecting its copy wedges both whether or not another
+    job is ahead of it in pop order. A job ahead of it that cannot dispatch must not restore that protection.
+    The row asserts the chain runs within the orchestrator's admission patience, so it is never aged out, and the
+    held job then samples.
+    """
+    run = await _run_chain_beside_a_copy_a_job_behind_the_head_names()
+    world = run.world
+
+    context = "a pending chain beside an idle copy named by a job behind the head"
+    assert run.held_behind_head_ticks, (
+        f"precondition: the queued Krea2 job must be held for the pending chain while another job is the worker's "
+        f"first undispatched job. {world.state_dump()}"
+    )
+    assert run.first_deferred_at is not None, (
+        f"precondition: the measured admission must refuse the chain at least once. {world.state_dump()}"
+    )
+    patience_s = post_process_orchestrator._ADMISSION_PATIENCE_SECONDS
+    chains = [chain for chain in world.post_process_chains if chain.job_id == str(run.finisher.id_)]
+    assert chains, (
+        f"{context}: the chain never ran within {_CHAIN_COPY_MAX_TICKS} ticks, so the orchestrator would fault its "
+        f"job {patience_s:.0f}s after its first refusal. The run recorded {world.post_process_chains}. "
+        f"{world.state_dump()}"
+    )
+    waited_s = chains[0].dispatched_at - run.first_deferred_at
+    assert waited_s < patience_s, (
+        f"{context}: the chain waited {waited_s:.0f}s from its first refusal, past the {patience_s:.0f}s after "
+        f"which the orchestrator faults its job. {world.state_dump()}"
+    )
+    held_dispatch = world.dispatch_tick(run.held_job)
+    assert held_dispatch is not None and held_dispatch >= chains[0].dispatched_tick, (
+        f"{context}: the held job must sample after the chain runs (sampled on tick {held_dispatch}, chain on "
+        f"tick {chains[0].dispatched_tick}). {world.state_dump()}"
+    )
+
+
+async def test_z_defect_reinjection_a_head_keyed_exemption_leaves_a_held_job_behind_the_head_wedged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the exemption read from the queue head, a held job behind the head keeps its copy and the chain waits.
+
+    The defect is reinjected only at the chain's protection rule. The row asserts that the job was held behind
+    another head and that the chain never ran.
+    """
+    monkeypatch.setattr(
+        InferenceScheduler,
+        "_models_protected_from_chain_reclaim",
+        _every_queued_model_unless_the_head_is_held,
+    )
+    run = await _run_chain_beside_a_copy_a_job_behind_the_head_names()
+    world = run.world
+
+    assert run.held_behind_head_ticks, (
+        f"precondition: the job must be held for the chain behind another head. {world.state_dump()}"
+    )
+    assert not world.post_process_chains, (
+        f"the chain must never run while the held job's copy is protected. The run recorded "
+        f"{world.post_process_chains}. {world.state_dump()}"
     )
 
 

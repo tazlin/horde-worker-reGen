@@ -10618,7 +10618,7 @@ class InferenceScheduler:
         """Return whether :meth:`evict_coldest_idle_model` has a resident to unload on the card right now."""
         candidate = self._coldest_idle_resident(
             device_index,
-            protect_queued_models=self._chain_reclaim_protects_queued_models(),
+            protected_models=self._models_protected_from_chain_reclaim(),
         )
         return candidate is not None
 
@@ -10626,26 +10626,34 @@ class InferenceScheduler:
         """Unload one idle inference resident on the card for a post-processing chain (:class:`VramActuator`).
 
         The arbiter issues this eviction only for a chain, so it applies the chain's protection rule
-        (:meth:`_chain_reclaim_protects_queued_models`) and covers ``shortfall_mb`` in one unload when a single
+        (:meth:`_models_protected_from_chain_reclaim`) and covers ``shortfall_mb`` in one unload when a single
         resident can.
         """
         candidate = self._coldest_idle_resident(
             device_index,
-            protect_queued_models=self._chain_reclaim_protects_queued_models(),
+            protected_models=self._models_protected_from_chain_reclaim(),
             shortfall_mb=shortfall_mb,
         )
         if candidate is None:
             return False
         return self.unload_idle_model(candidate.process_id, device_index=device_index)
 
-    def _chain_reclaim_protects_queued_models(self) -> bool:
-        """Whether a post-processing chain's reclaim spares an idle resident because a queued job names it.
+    def _models_protected_from_chain_reclaim(self) -> frozenset[str]:
+        """Return the models with idle copies spared by a post-processing chain's reclaim.
 
-        False while the undispatched head is held for a pending chain's drain window. The protection spares a
-        reload, but in that state the queued job cannot start until the chain runs and the chain cannot run until
-        a copy leaves the card, so keeping the copy wedges both.
+        A queued job names each of these models.
+
+        A model is left out while the dispatch pass's post-processing co-residency gate holds a job that names it.
+        The protection spares a reload, but that job cannot start until the chain runs and the chain cannot run
+        until a copy leaves the card, so keeping the copy wedges both. The held job does not have to be the queue
+        head, because a job ahead of it that waits on something else still leaves the two holds standing.
+        One held job is enough to leave its model out. Its other queued jobs sample at the same price on the same
+        card, so the gate holds them as well when it reaches them.
         """
-        return not self._head_held_for_post_processing_drain()
+        held_job_ids = self._dispatch_holds.pp_defer_holds
+        pending = [job for job in self._job_tracker.jobs_pending_inference if job.model is not None]
+        held_models = {job.model for job in pending if job.id_ is not None and str(job.id_) in held_job_ids}
+        return frozenset(job.model for job in pending if job.model is not None and job.model not in held_models)
 
     def _head_held_for_post_processing_drain(self) -> bool:
         """Whether the dispatch pass's post-processing co-residency gate is holding the undispatched head."""
@@ -10656,21 +10664,21 @@ class InferenceScheduler:
         self,
         device_index: int | None,
         *,
-        protect_queued_models: bool = True,
+        protected_models: frozenset[str] | None = None,
         shortfall_mb: float | None = None,
     ) -> IdleResidentCandidate | None:
         """Return the least-recently-demanded idle inference resident no queued or running job needs, if any.
 
-        Candidates come from :meth:`_idle_reclaim_residents`, the reclaim ladder's exclusion rule. Every model a
-        pending job names is protected unless ``protect_queued_models`` is False, since unloading one of those
-        would only force an immediate reload. With ``shortfall_mb``, the smallest resident that covers it alone
-        goes ahead of the coldest. ``device_index`` scopes the search to one card, and None considers every card.
+        Candidates come from :meth:`_idle_reclaim_residents`, the reclaim ladder's exclusion rule. Without
+        ``protected_models``, every model named by a pending job is protected, since unloading one of those would
+        only force an immediate reload. A caller with a narrower rule passes its own set. With ``shortfall_mb``,
+        the smallest resident that covers it alone goes ahead of the coldest. ``device_index`` scopes the search
+        to one card, and None considers every card.
         """
-        protected_models = (
-            frozenset(job.model for job in self._job_tracker.jobs_pending_inference if job.model is not None)
-            if protect_queued_models
-            else frozenset()
-        )
+        if protected_models is None:
+            protected_models = frozenset(
+                job.model for job in self._job_tracker.jobs_pending_inference if job.model is not None
+            )
         residents = self._idle_reclaim_residents(device_index, protected_models=protected_models)
         chosen = smallest_covering_resident(residents, shortfall_mb) or min(
             residents,
