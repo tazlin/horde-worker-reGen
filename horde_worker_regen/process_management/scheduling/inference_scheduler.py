@@ -10661,8 +10661,8 @@ class InferenceScheduler:
         The protection spares a reload, but that job cannot start until the chain runs and the chain cannot run
         until a copy leaves the card, so keeping the copy wedges both. The held job does not have to be the queue
         head, because a job ahead of it that waits on something else still leaves the two holds standing.
-        One held job is enough to leave its model out. Its other queued jobs sample at the same price on the same
-        card, so the gate holds them as well when it reaches them.
+        One held job is enough to leave its model out. Even a smaller follower must not keep the chain
+        waiting for the same weights. The candidate search is limited to the chain's card.
         """
         held_job_ids = self._dispatch_holds.pp_defer_holds
         pending = [job for job in self._job_tracker.jobs_pending_inference if job.model is not None]

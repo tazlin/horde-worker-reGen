@@ -1000,6 +1000,30 @@ class TestColdestIdleResidentSelection:
             assert candidate.process_id == slot.process_id
             assert candidate.model_name == "resident-model"
 
+    async def test_chain_reclaim_stays_on_the_target_card(self) -> None:
+        """A hold permits local reclaim even with a smaller follower, without evicting the sibling copy."""
+        manager = make_testable_process_manager()
+        manager._process_map.clear()
+        for card in (0, 1):
+            pid = card + 3
+            manager._process_map[pid] = make_mock_process_info(
+                pid, model_name="shared", device_index=card, state=HordeProcessState.WAITING_FOR_JOB
+            )
+            _mark_on_card(manager, model="shared", process_id=pid)
+        tracker = manager._job_tracker
+        held = make_job_pop_response("shared", width=1024, height=1024)
+        await track_popped_job_async(tracker, held)
+        await track_popped_job_async(tracker, make_job_pop_response("shared", width=512, height=512))
+        scheduler = manager._inference_scheduler
+        assert not scheduler.has_evictable_idle_resident(0)
+        scheduler._dispatch_holds.note_pp_defer(str(held.id_), deferred=True)
+        assert scheduler.has_evictable_idle_resident(0)
+        assert scheduler.evict_coldest_idle_model(0, shortfall_mb=1)
+        assert manager._process_map[3].last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM
+        assert manager._process_map[4].last_control_flag != HordeControlFlag.UNLOAD_MODELS_FROM_VRAM
+        scheduler._dispatch_holds.note_pp_defer(str(held.id_), deferred=False)
+        assert not scheduler.has_evictable_idle_resident(1)
+
 
 class TestPostProcessResultHandling:
     """The dispatcher's handling of lane results."""
