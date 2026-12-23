@@ -269,6 +269,18 @@ def job_record_to_dict(job: JobRecord) -> dict[str, object]:
         "submitted_at": job.submitted_at.isoformat() if job.submitted_at else None,
         "process_id": job.process_id,
         "device_index": job.device_index,
+        "attempts": [
+            {
+                "dispatched_at": attempt.dispatched_at.isoformat(),
+                "process_id": attempt.process_id,
+                "device_index": attempt.device_index,
+                "finished_at": attempt.finished_at.isoformat() if attempt.finished_at else None,
+                "generation_seconds": attempt.generation_seconds,
+                "requeued_at": attempt.requeued_at.isoformat() if attempt.requeued_at else None,
+                "uncertain_until": attempt.uncertain_until.isoformat() if attempt.uncertain_until else None,
+            }
+            for attempt in job.attempts
+        ],
         "batch": job.batch,
         "effective_megapixelsteps": job.effective_megapixelsteps,
         "pre_inference_seconds": job.pre_inference_seconds,
@@ -359,6 +371,9 @@ def render_job_lifecycle(session: WorkerSession, model: JobLifecycleModel, *, li
             f"{_fmt_seconds(job.inference_seconds):>10}"
             f"{_fmt_seconds(job.post_inference_seconds):>10}",
         )
+        for attempt in job.attempts[1:]:
+            target = str(attempt.device_index) if attempt.device_index is not None else "unknown"
+            lines.append(f"  retry at {_fmt_ts(attempt.dispatched_at)} on process {attempt.process_id}, card {target}")
     if limit is not None and len(ordered) > limit:
         lines.append(f"... {count_text(len(ordered) - limit, 'more job')} not shown (use --limit 0 for all)")
 

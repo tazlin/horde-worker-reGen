@@ -2876,11 +2876,12 @@ class _DroppedJob:
 
     def ran_on(self, process_id: int, moment: datetime) -> bool:
         """Whether this job was generating on ``process_id`` at ``moment``."""
-        job = self.job
-        if job is None or job.process_id != process_id or job.dispatched_at is None:
-            return False
-        ended = job.inference_finished_at or self.abort.timestamp
-        return ended is not None and job.dispatched_at <= moment <= ended
+        return (
+            self.job is not None
+            and self.abort.timestamp is not None
+            and moment <= self.abort.timestamp
+            and self.job.ran_on(process_id, moment)
+        )
 
 
 def _dropped_jobs(lifecycle: JobLifecycleModel, aborts: list[LogRecord]) -> list[_DroppedJob]:
@@ -5307,7 +5308,7 @@ def detect_multi_card_dispatch_serialization(context: SessionContext) -> list[Fi
     measured = sum(
         1
         for job in lifecycle.jobs.values()
-        if job.dispatched_at is not None and job.inference_finished_at is not None and job.device_index is not None
+        if any(attempt.finished_at is not None and attempt.device_index is not None for attempt in job.attempts)
     )
     if mean_busy is None or measured < _MULTI_CARD_MIN_MEASURED_JOBS:
         return []
@@ -5434,8 +5435,9 @@ def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Fin
 
     models_run: dict[int, set[str]] = {}
     for job in lifecycle.jobs.values():
-        if job.dispatched_at is not None and job.device_index is not None and job.model is not None:
-            models_run.setdefault(job.device_index, set()).add(job.model)
+        for attempt in job.attempts:
+            if attempt.device_index is not None and job.model is not None:
+                models_run.setdefault(attempt.device_index, set()).add(job.model)
     misfetch_share = 0.0
     for card in sorted(census):
         requests = lifecycle.card_scoped_pops.get(card, 0)

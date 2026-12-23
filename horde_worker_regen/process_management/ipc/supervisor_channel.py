@@ -955,6 +955,8 @@ class StatsSample(BaseModel):
     gpu_duty_percent: float | None = None
     gpu_busy_fraction: float | None = None
     pending_megapixelsteps: int = 0
+    image_jobs_undispatched: int | None = None
+    """Popped image jobs currently queued for inference, including requeues. Absent on older workers."""
     jobs_pending_inference: int = 0
     jobs_in_progress: int = 0
     jobs_pending_safety_check: int = 0

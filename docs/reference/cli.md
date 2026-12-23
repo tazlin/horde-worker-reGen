@@ -215,20 +215,24 @@ The report has five more views of the data in a support bundle:
   whose log has no epoch near its start, prints no section.
 - **Per card.** With `--logs`, a session with inference processes on two or more cards gets one line per card with
   the card's seconds in each state. The stats stream does not say which card a process is on, so the report takes it
-  from the log. A `Starting inference for job` line gives the job and the process, and the job's
-  `job_completed` record gives the card. Matching launch logs also locate lanes without dispatches from
-  their spawn lines. Placements change at the recorded time. A capture that
-  begins mid-session is enough. The report weights each stats sample by the gap to the next sample, capped at 5 s,
+  from the log. Spawn lines place each launch, including lanes without dispatches. A dispatch common to
+  the log and stats anchors the clock offset. A partial log can locate a process by joining the job ID
+  to `job_completed`. Its device applies only to the last observed attempt. With no anchor the split is
+  omitted. The JSON `window_seconds` gives the denominator used for each card. The report weights each stats sample by the gap to the next sample, capped at 5 s,
   and puts each card in the first state that applies:
     - `sampling`: one of its inference processes is in `INFERENCE_STARTING`.
     - `a process loading or preparing`: one of them is outside `WAITING_FOR_JOB`, `PRELOADED_MODEL` or `INFERENCE_COMPLETE`.
     - `missing lane observations`: no lane is placed on the card or an expected lane is absent from this sample.
+    - `idle with incomplete queue evidence`: the reconstructed waits disagree with
+      [`image_jobs_undispatched`](stats.md#per-card-intake-on-stats_sample). For older samples the report
+      compares `jobs_pending_inference` against completed jobs from pop to detach, falling back to first
+      dispatch when detach is missing. With neither count it can only use the captured waits.
     - `idle with a job of its own queued`: a job that was popped and not yet dispatched later ran on this card.
       A queued job without a recorded card counts here.
     - `idle with only other cards' jobs queued`: jobs were queued and each of them later ran on another card.
     - `idle with nothing queued`.
 
-    A queued job belongs to the card that ran it, so a job that either card could run counts for the card that
+    Each wait, including a logged requeue, belongs to the card of its next dispatch, so a job that either card could run counts for the card that
     took it. Under each card, a second line splits the `idle with only other cards' jobs queued` seconds by the
     card's intake gate at each sample, taken from the
     [`card_intake`](stats.md#per-card-intake-on-stats_sample) field:
@@ -861,6 +865,12 @@ from the log rather than guessed:
 | `pop->disp` | the pop line to `Starting inference for job` | a scheduling problem: the job waited for a lane |
 | `generate` | the child's own reported generation time | a GPU/config problem: it sampled slowly |
 | `->submit` | `Inference finished for job` to the submit line | a pipeline-balance problem: safety, upload or submit backed up |
+
+The process, card and `pop->disp` columns refer to the first dispatch. Retries appear beneath the job
+and in the JSON `attempts` list. Each dispatch uses the placement known at that time. Only attempts with
+a matching finish and a known card enter the concurrency histogram. A fault explicitly requeued for
+another attempt starts a new wait. A batch member shares the generation time reported for its
+completed attempt, even when that job first ran on a different lane.
 
 Under the table it prints the median and p90 of each segment, the card count and worker-wide intake
 budget, the **sampling-concurrency histogram** (the share of time 0, 1, 2 ... cards held an in-flight

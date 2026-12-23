@@ -710,6 +710,7 @@ class _EpochTimeline:
     start: float
     end: float
     dispatches: dict[int, list[_Dispatch]] = field(default_factory=dict)
+    requeues: dict[str, list[float]] = field(default_factory=dict)
     grants: dict[int, list[float]] = field(default_factory=dict)
     unpriced: dict[int, list[float]] = field(default_factory=dict)
     first_step_kind: dict[str, str] = field(default_factory=dict)
@@ -750,6 +751,9 @@ def _read_epoch_timeline(epoch_lines: list[str]) -> _EpochTimeline | None:
             timeline.dispatches.setdefault(int(match.group("process")), []).append(
                 _Dispatch(seconds=seconds, job=match.group("job").lower()),
             )
+        elif "faulted on process" in line and SIGNATURES["fault_requeued_suffix"].pattern.search(line):
+            if match := SIGNATURES["job_faulted_on_process"].pattern.search(line):
+                timeline.requeues.setdefault(match.group("job")[:8].lower(), []).append(seconds)
         elif "into its load-and-sample window" in line and (
             match := SIGNATURES["clearance_sample_granted"].pattern.search(line)
         ):
@@ -819,12 +823,12 @@ def _host_clock_offset(timeline: _EpochTimeline, jobs: list[dict[str, Any]]) -> 
             stamp = stages.get(_DISPATCH_STAGE)
             if isinstance(stamp, int | float):
                 dispatched_at[job_id[:8].lower()] = float(stamp)
-    differences = [
-        dispatch.seconds - dispatched_at[dispatch.job]
-        for dispatches in timeline.dispatches.values()
-        for dispatch in dispatches
-        if dispatch.job in dispatched_at
-    ]
+    # Stats retain only the first entry to INFERENCE_IN_PROGRESS, including on a retry.
+    first: dict[str, float] = {}
+    for dispatches in timeline.dispatches.values():
+        for dispatch in dispatches:
+            first[dispatch.job] = min(first.get(dispatch.job, dispatch.seconds), dispatch.seconds)
+    differences = [first[key] - stamp for key, stamp in dispatched_at.items() if key in first]
     if not differences:
         return None
     return round(statistics.median(differences) / _HOST_OFFSET_STEP_SECONDS) * _HOST_OFFSET_STEP_SECONDS
@@ -1112,6 +1116,7 @@ class CardState(StrEnum):
     WORKING = "a process loading or preparing"
     """The card does not have a sampling process, and one of its processes is in a state other than
     a waiting or completed state."""
+    UNKNOWN_QUEUE = "idle with incomplete queue evidence"
     IDLE_OWN_WORK = "idle with a job of its own queued"
     IDLE_OTHER_CARDS_WORK = "idle with only other cards' jobs queued"
     IDLE_EMPTY_QUEUE = "idle with nothing queued"
@@ -1147,56 +1152,98 @@ class CardDuty:
         return sum(self.state_seconds.values())
 
 
-def _lane_cards(log_lines: list[str], jobs: list[dict[str, Any]]) -> list[tuple[float, int, int]]:
-    """Return placement changes in UTC, anchored by dispatches belonging to this stats session.
+@dataclass
+class _CardHistory:
+    """UTC lane placements, image queue intervals, and pending counts for legacy samples."""
 
-    Use the matching launch's spawn records for lanes that never ran a job. When the capture lacks the
-    launch banner, use only dispatches joined by job id. The first dispatch locates a lane back to the
-    start of a partial capture unless a spawn already places it.
+    placements: list[tuple[float, int, int]] = field(default_factory=list)
+    waits: list[tuple[float, float, int | None]] = field(default_factory=list)
+    starts: list[float] = field(default_factory=list)
+    ends: list[float] = field(default_factory=list)
+
+    def queue_incomplete(self, sample: dict[str, Any], stamp: float, queued: int) -> bool:
+        """Cross-check the reconstructed waits against image-only counts when available."""
+        expected = sample.get("image_jobs_undispatched")
+        if isinstance(expected, int):
+            return queued != expected
+        # Legacy pending includes running images. jobs_in_progress also counts other workloads.
+        pending = sample.get("jobs_pending_inference")
+        held = bisect.bisect_right(self.starts, stamp) - bisect.bisect_right(self.ends, stamp)
+        return isinstance(pending, int) and pending != held
+
+
+def _card_history(log_lines: list[str], jobs: list[dict[str, Any]]) -> _CardHistory:
+    """Join dispatch attempts and their preceding waits to the launch that actually ran them.
+
+    A completed job's card is evidence for only its last attempt. Never move a lane placed by a
+    spawn on the strength of a completion. Without a launch, infer the initial placement from
+    a single-attempt job, but never project a retry's final device back over its earlier attempt.
     """
-    job_cards = {
-        job["job_id"][:8].lower(): job["device_index"]
-        for job in jobs
-        if isinstance(job.get("job_id"), str) and isinstance(job.get("device_index"), int)
-    }
+    history = _CardHistory()
     timeline = _read_epoch_timeline(log_lines)
-    if timeline is None:
-        return []
-    offset = _host_clock_offset(timeline, jobs)
-    if offset is None:
-        return []
-    changes: list[tuple[float, int, int]] = []
+    if timeline is None or (offset := _host_clock_offset(timeline, jobs)) is None:
+        return history
+    spawns: dict[int, list[tuple[float, int]]] = {}
     spawn = SIGNATURES["inference_lane_started"].pattern
     for line in log_lines:
         if (match := spawn.search(line)) is not None and (stamp := _parse_ts(line)) is not None:
-            changes.append((_host_seconds(stamp) - offset, int(match.group("process")), int(match.group("device"))))
-    spawned = {process for _, process, _ in changes}
+            process = int(match.group("process"))
+            card = int(match.group("device"))
+            start = _host_seconds(stamp) - offset
+            spawns.setdefault(process, []).append((start, card))
+            history.placements.append((start, process, card))
+
+    attempts: dict[str, list[tuple[float, int]]] = {}
     for process, dispatches in timeline.dispatches.items():
         for dispatch in dispatches:
-            card = job_cards.get(dispatch.job)
-            if card is None:
-                continue
-            start = dispatch.seconds - offset if process in spawned else float("-inf")
-            changes.append((start, process, card))
-            spawned.add(process)
-    return sorted(changes, key=lambda change: change[0])
-
-
-def _queue_spans(jobs: list[dict[str, Any]]) -> list[tuple[float, float, int | None]]:
-    """Return each job's pop time, dispatch time and card, ordered by pop time.
-
-    A job without a dispatch stamp is left out, because its record does not say when it left the queue.
-    """
-    spans: list[tuple[float, float, int | None]] = []
+            attempts.setdefault(dispatch.job, []).append((dispatch.seconds - offset, process))
+    inferred: list[tuple[float, int, int, bool]] = []
     for job in jobs:
-        popped = job.get("time_popped")
         stages = job.get("stage_timestamps")
-        dispatched = stages.get(_DISPATCH_STAGE) if isinstance(stages, dict) else None
-        if isinstance(popped, int | float) and isinstance(dispatched, int | float) and dispatched > popped:
-            card = job.get("device_index")
-            spans.append((float(popped), float(dispatched), card if isinstance(card, int) else None))
-    spans.sort(key=lambda span: span[0])
-    return spans
+        popped = job.get("time_popped")
+        if not isinstance(stages, dict):
+            continue
+        first = stages.get(_DISPATCH_STAGE)
+        if not isinstance(first, int | float):
+            continue
+        key = str(job.get("job_id") or "")[:8].lower()
+        final = job.get("device_index")
+        final_card = final if isinstance(final, int) else None
+        runs = sorted(attempts.get(key, []))
+        requeues = iter(timeline.requeues.get(key, []))
+        retry = next(requeues, None)
+        waiting = popped if isinstance(popped, int | float) else None
+        for index, (start, process) in enumerate(runs):
+            card = next((device for when, device in reversed(spawns.get(process, [])) if when <= start), None)
+            if card is None and index == len(runs) - 1 and final_card is not None:
+                card = final_card
+                inferred.append((start, process, card, len(runs) == 1))
+            dispatch_at = first if index == 0 else start
+            if waiting is not None and dispatch_at > waiting:
+                history.waits.append((waiting, dispatch_at, card))
+            waiting = None
+            if retry is not None and index + 1 < len(runs) and start <= retry - offset <= runs[index + 1][0]:
+                waiting = retry - offset
+                retry = next(requeues, None)
+        if not runs and waiting is not None and first > waiting:
+            # A batch passenger can have stats without its own dispatch line.
+            history.waits.append((waiting, first, final_card))
+        detached = stages.get("DETACHED")
+        # A single pop-to-detach span includes retries, just as jobs_pending_inference does.
+        end = detached if isinstance(detached, int | float) and detached >= first else first
+        if isinstance(popped, int | float) and end > popped:
+            history.starts.append(popped)
+            history.ends.append(end)
+    placed: set[int] = set()
+    for start, process, card, single in sorted(inferred):
+        when = float("-inf") if single and process not in placed else start
+        history.placements.append((when, process, card))
+        placed.add(process)
+    history.placements.sort(key=lambda change: change[0])
+    history.waits.sort(key=lambda span: span[0])
+    history.starts.sort()
+    history.ends.sort()
+    return history
 
 
 def _card_intake_gate(sample: dict[str, Any], card: int) -> str:
@@ -1220,8 +1267,8 @@ def summarize_card_duty(
     card with a sampling process is sampling. Otherwise the card is working when one of its processes is in
     any state other than waiting. An idle card's time is split by the jobs queued at the sample, from each
     job's pop and dispatch stamps: a job of its own, only jobs that later ran on other cards, or nothing. A
-    queued job without a recorded card counts as the card's own. The seconds behind other cards' jobs are also
-    split by the card's intake gate, from the sample's ``card_intake`` field.
+    queue depth that disagrees with the image count is incomplete. An unplaced job counts as the card's own.
+    The seconds behind other cards' jobs are also split by gate, from the sample's ``card_intake`` field.
 
     Args:
         samples: The session's ``stats_sample`` payloads.
@@ -1232,7 +1279,8 @@ def summarize_card_duty(
     Returns:
         One entry per card, ordered by card. Empty when the log places the processes on fewer than two cards.
     """
-    lane_cards = _lane_cards(log_lines, jobs)
+    history = _card_history(log_lines, jobs)
+    lane_cards = history.placements
     cards = sorted({card for _, _, card in lane_cards})
     placement: dict[int, int] = {}
     next_change = 0
@@ -1253,7 +1301,7 @@ def summarize_card_duty(
         ),
         key=lambda entry: entry[0],
     )
-    spans = _queue_spans(jobs)
+    spans = history.waits
     next_span = 0
     queued: list[tuple[float, float, int | None]] = []
     for index, (stamp, sample) in enumerate(stamped):
@@ -1267,6 +1315,7 @@ def summarize_card_duty(
             next_span += 1
         queued = [span for span in queued if span[1] > stamp]
         queued_cards = {span[2] for span in queued}
+        incomplete = history.queue_incomplete(sample, stamp, len(queued))
         lane_states = _inference_lane_states(sample)
         while next_change < len(lane_cards) and lane_cards[next_change][0] <= stamp:
             _, process, target = lane_cards[next_change]
@@ -1281,6 +1330,8 @@ def summarize_card_duty(
                 state = CardState.WORKING
             elif not current or any(process not in lane_states for process in current):
                 state = CardState.UNKNOWN
+            elif incomplete:
+                state = CardState.UNKNOWN_QUEUE
             elif not queued:
                 state = CardState.IDLE_EMPTY_QUEUE
             elif card in queued_cards or None in queued_cards:
@@ -1297,7 +1348,9 @@ def render_card_duty(duties: list[CardDuty]) -> list[str]:
     """Render the per-card split as report lines, or an empty list for a worker with one card."""
     if not duties:
         return []
-    out = ["   per card, from each process's state and the jobs queued at each stats sample:"]
+    out = [
+        f"   per card over {duties[0].window_seconds:.0f}s of weighted samples, from process states and queued jobs:",
+    ]
     for duty in duties:
         window = duty.window_seconds
         if window <= 0.0:
@@ -1490,7 +1543,9 @@ def run_duty_report(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 for session_payload, digests, attribution, card_duty in zip(payload, holds, idle, cards, strict=True):
                     session_payload["clearance_holds"] = [asdict(digest) for digest in digests]
                     session_payload["idle_attribution"] = attribution.to_dict() if attribution else None
-                    session_payload["card_duty"] = [asdict(duty) for duty in card_duty]
+                    session_payload["card_duty"] = [
+                        {**asdict(duty), "window_seconds": duty.window_seconds} for duty in card_duty
+                    ]
             print(json.dumps(payload, indent=2))
             return 0
         blocks = [

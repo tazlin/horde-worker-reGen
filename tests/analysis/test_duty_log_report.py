@@ -37,6 +37,7 @@ from horde_worker_regen.process_management.resources.vram_footprints import (
     LearnedFootprintStore,
     ResolutionBucket,
 )
+from tests.analysis.test_job_lifecycle import retry_history
 
 # Two sessions in one appended log: each opens with a process-manager __init__ burst (the epoch
 # boundary), prints a status block (identity + perf-mode config), then periodic duty-cycle lines. The
@@ -700,6 +701,57 @@ def _card_jobs(*, second_card: int = 1) -> list[dict]:
 class TestCardDuty:
     """A multi-card session's time is split by state for each card, from the stats and the dispatch lines."""
 
+    def test_spawns_and_retry_waits_use_the_card_of_each_dispatch(self) -> None:
+        """Waiting follows the next dispatch and the final device never moves the original lane."""
+        lines = [_IDLE_DAY + line[10:] for line in retry_history()]
+        jobs = _card_jobs()[:2]
+        jobs[0]["device_index"] = 1
+        jobs[1]["time_popped"] = _epoch_of("01:10:04.000")
+        jobs[1]["stage_timestamps"]["INFERENCE_IN_PROGRESS"] = jobs[1]["time_popped"]
+        samples = _card_samples()[1:9]
+        for second, sample in enumerate(samples, 1):
+            a = "INFERENCE_STARTING" if second == 2 or 4 <= second < 8 else "WAITING_FOR_JOB"
+            b = "INFERENCE_STARTING" if second >= 6 else "WAITING_FOR_JOB"
+            sample.update(
+                process_state_summary=f"inference#3={a} inference#4={b}",
+                image_jobs_undispatched=int(second == 1 or 3 <= second < 6),
+            )
+        first, second_card = summarize_card_duty(samples, lines, jobs)
+        assert first.processes == [3]
+        assert second_card.processes == [4]
+        assert first.window_seconds == second_card.window_seconds == 8
+        assert first.state_seconds["sampling"] == 5
+        assert second_card.state_seconds["sampling"] == 3
+        assert first.state_seconds["idle with a job of its own queued"] == 1
+        assert second_card.state_seconds["idle with a job of its own queued"] == 3
+
+    def test_queue_disagreement_does_not_count_as_starvation_or_empty(self) -> None:
+        """Incomplete waits do not inflate the time attributed to a per-card gate."""
+        samples = _card_samples()[:2]
+        for sample in samples:
+            sample.update(jobs_pending_inference=3, jobs_in_progress=3)
+        samples[0]["image_jobs_undispatched"] = 3
+        for card in summarize_card_duty(samples, _CARD_LOG_LINES, _card_jobs()):
+            assert card.state_seconds == {"idle with incomplete queue evidence": 2.0}
+            assert not card.starved_gate_seconds
+        for sample in samples:
+            sample.update(jobs_pending_inference=1, image_jobs_undispatched=1)
+        assert summarize_card_duty(samples, _CARD_LOG_LINES, []) == []
+        # One completed dispatch anchors the clock but its pop predates these samples.
+        for sample in samples:
+            sample["timestamp"] += 20
+        for card in summarize_card_duty(samples, _CARD_LOG_LINES, _card_jobs()):
+            assert card.state_seconds == {"idle with incomplete queue evidence": 2.0}
+
+    def test_legacy_count_includes_running_images_and_excludes_text(self) -> None:
+        """Count both queued and running images when checking the legacy pending figure."""
+        sample = _card_samples()[3]
+        sample.update(jobs_pending_inference=2, jobs_in_progress=3)
+        jobs = _card_jobs()
+        jobs[0]["stage_timestamps"]["DETACHED"] = _epoch_of("01:10:04.000")
+        _, idle = summarize_card_duty([sample], _CARD_LOG_LINES, jobs)
+        assert idle.state_seconds == {"idle with only other cards' jobs queued": 1.0}
+
     def test_each_card_gets_its_states_and_the_gate_behind_its_starved_seconds(self) -> None:
         """Card 1's six idle seconds behind card 0's jobs are split by the intake gate of each sample."""
         card_0, card_1 = summarize_card_duty(_card_samples(), _CARD_LOG_LINES, _card_jobs())
@@ -790,4 +842,5 @@ class TestCardDuty:
             "no per-card gate 2s, not recorded 1s"
         ) in output
         assert [duty["device_index"] for duty in card_duty] == [0, 1]
+        assert card_duty[1]["window_seconds"] == 10
         assert card_duty[1]["starved_gate_seconds"]["megapixelstep_wait"] == 3.0

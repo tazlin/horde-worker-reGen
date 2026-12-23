@@ -1233,6 +1233,11 @@ class JobTracker:
         return tuple(t.job_info for t in self._jobs_in_stage(JobStage.PENDING_SUBMIT) if t.job_info is not None)
 
     @property
+    def image_jobs_undispatched(self) -> int:
+        """Count queued images without running inference, text or other workloads."""
+        return sum(t.stage is JobStage.PENDING_INFERENCE and t.time_popped is not None for t in self._jobs.values())
+
+    @property
     def jobs_pending_inference(self) -> tuple[ImageGenerateJobPopResponse, ...]:
         """Return the pop responses for queued jobs, in pop order.
 

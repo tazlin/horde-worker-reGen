@@ -25,6 +25,7 @@ from tests.analysis.test_job_lifecycle import (
     inference_finished,
     inference_lane_started,
     ipc_drain,
+    job_faulted,
     model_preloading,
     model_unloaded,
     popped_job,
@@ -301,6 +302,20 @@ class TestCardIdleBehindOtherCardWork:
             "job requests made for card 1: 40, and 40 returned a job. 40 of those jobs were for a model never "
             "run on that card."
         ) in finding.evidence
+
+    def test_the_retry_card_also_served_the_model(self, tmp_path: Path) -> None:
+        """A retry on the requesting card disproves a claim that the card never ran that model."""
+        text = _two_card_intake_session(scoped_pops=True)
+        job = _job_id(39)
+        text = text.replace(
+            inference_finished(_stamp(2520), job_id=job, model="Large model", process=3, seconds=60.0),
+            job_faulted(_stamp(2520), job_id=job, process=3).removesuffix(".") + "; requeued for another attempt.",
+        )
+        text += "\n" + inference_dispatched(_stamp(2530), job_id=job, process=4)
+        text += "\n" + inference_finished(_stamp(2540), job_id=job, model="Large model", process=4, seconds=10)
+        finding = diagnose(tmp_path, text)["card_idle_behind_other_card_work"]
+        assert finding.action_addendum is None
+        assert "job. 0 of those jobs were for a model never run on that card." in " ".join(finding.evidence)
 
     def test_silent_when_the_small_card_is_fed(self, tmp_path: Path) -> None:
         """A small card that runs back to back does not idle, however long the large card's queue is."""

@@ -22,7 +22,6 @@ yields ``card_count is None``, and either simply narrows what the derived views 
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -42,6 +41,7 @@ _INFERENCE_FINISHED_RE = pattern_for("inference_finished")
 _SAFETY_RE = pattern_for("safety_checked")
 _SUBMIT_RE = pattern_for("submitted_generation")
 _JOB_FAULTED_RE = pattern_for("job_faulted_on_process")
+_REQUEUED_RE = pattern_for("fault_requeued_suffix")
 _FAULT_REPORTED_RE = pattern_for("fault_reported")
 _BATCH_IDS_RE = pattern_for("batch_ids")
 _BATCH_ID_ENTRY_RE = pattern_for("batch_id_entry")
@@ -138,6 +138,20 @@ class CardIntake:
 
 
 @dataclass
+class InferenceAttempt:
+    """One dispatch on one launch. A batch shares this record across its jobs."""
+
+    dispatched_at: datetime
+    process_id: int
+    device_index: int | None
+    finished_at: datetime | None = None
+    generation_seconds: float | None = None
+    uncertain_until: datetime | None = None
+    """Upper bound when a replacement, retry or terminal line closes an unmatched dispatch."""
+    requeued_at: datetime | None = None
+
+
+@dataclass
 class JobRecord:
     """Represents one job's passage through the worker, keyed by its eight-character short id.
 
@@ -156,7 +170,9 @@ class JobRecord:
     """The card whose offer fetched this job, or None when the request was not scoped to one card."""
     uses_loras: bool | None = None
     uses_post_processing: bool | None = None
+    attempts: list[InferenceAttempt] = field(default_factory=list)
     dispatched_at: datetime | None = None
+    """First dispatch, with its process and card. Job latency spans any subsequent retries."""
     process_id: int | None = None
     device_index: int | None = None
     inference_finished_at: datetime | None = None
@@ -173,6 +189,14 @@ class JobRecord:
 
     The worker names only the lead job in its dispatch and finish lines and lists the rest in the batch
     line that follows, so a batch member's timings are the lead's and only the batch line joins them."""
+
+    def ran_on(self, process_id: int, moment: datetime) -> bool:
+        """Whether a dispatch to this lane covers the moment, bounded by any interruption."""
+        return any(
+            attempt.process_id == process_id and attempt.dispatched_at <= moment <= end
+            for attempt in self.attempts
+            if (end := attempt.finished_at or attempt.uncertain_until) is not None
+        )
 
     @property
     def pre_inference_seconds(self) -> float | None:
@@ -471,7 +495,7 @@ class JobLifecycleModel:
         )
 
     def latest_placement(self, process_id: int, *, before: datetime | None = None) -> LanePlacement | None:
-        """The most recent placement of ``process_id`` at (or before) ``before``, or its first if none is."""
+        """The most recent placement of ``process_id`` at (or before) ``before``, or None without prior evidence."""
         placements = [placement for placement in self.lane_history if placement.process_id == process_id]
         if not placements:
             return None
@@ -482,7 +506,7 @@ class JobLifecycleModel:
             for placement in placements
             if placement.started_at is not None and placement.started_at <= before
         ]
-        return prior[-1] if prior else placements[0]
+        return prior[-1] if prior else None
 
     def current_placements(self) -> dict[int, LanePlacement]:
         """The latest known placement of every lane the capture saw spawn, keyed by process id."""
@@ -535,12 +559,12 @@ class JobLifecycleModel:
     def sampling_concurrency(self) -> ConcurrencyProfile:
         """Time-weighted distinct cards holding an in-flight job across the session."""
         intervals = [
-            (job.dispatched_at, job.inference_finished_at, job.device_index)
+            (attempt.dispatched_at, attempt.finished_at, attempt.device_index)
             for job in self.jobs.values()
-            if job.dispatched_at is not None
-            and job.inference_finished_at is not None
-            and job.device_index is not None
-            and job.inference_finished_at > job.dispatched_at
+            for attempt in job.attempts
+            if attempt.finished_at is not None
+            and attempt.device_index is not None
+            and attempt.finished_at > attempt.dispatched_at
         ]
         return _sweep_concurrency(intervals)
 
@@ -553,49 +577,34 @@ class JobLifecycleModel:
         includes lanes with no dispatch and treats a missing inference end as uncertain until the next
         dispatch or replacement on that lane, a terminal record, or the end of the capture.
         """
-        cards = {job.device_index for job in self.jobs.values() if job.device_index is not None}
-        lane_edges: dict[int, list[datetime]] = {}
-        for placement in self.lane_history:
-            if placement.role is LaneRole.INFERENCE and placement.device_index is not None:
-                cards.add(placement.device_index)
-            if placement.started_at is not None:
-                lane_edges.setdefault(placement.process_id, []).append(placement.started_at)
+        cards = {
+            placement.device_index
+            for placement in self.lane_history
+            if placement.role is LaneRole.INFERENCE and placement.device_index is not None
+        }
+        events: list[tuple[datetime, int, JobRecord, int | None]] = []
         for job in self.jobs.values():
-            if job.process_id is not None and job.dispatched_at is not None:
-                lane_edges.setdefault(job.process_id, []).append(job.dispatched_at)
-        for edges in lane_edges.values():
-            edges.sort()
-        events: list[tuple[datetime, int, JobRecord]] = []
-        for job in self.jobs.values():
-            if job.dispatched_at is None and (job.inference_finished_at or job.submitted_at) is not None:
+            if not job.attempts and (job.inference_finished_at or job.submitted_at) is not None:
                 # The capture begins after this job's dispatch, so its wait is not in the log.
                 continue
-            if job.dispatched_at is not None and job.device_index is None:
-                continue
-            queue_end = job.dispatched_at or job.faulted_at or self.ended_at
-            if job.popped_at is not None and queue_end is not None and queue_end > job.popped_at:
-                events.append((job.popped_at, _QUEUE_ENTER, job))
-                events.append((queue_end, _QUEUE_LEAVE, job))
-            if (
-                job.dispatched_at is not None
-                and job.inference_finished_at is not None
-                and job.inference_finished_at > job.dispatched_at
-            ):
-                events.append((job.dispatched_at, _BUSY_ENTER, job))
-                events.append((job.inference_finished_at, _BUSY_LEAVE, job))
-            elif job.dispatched_at is not None and job.inference_finished_at is None:
-                ends = [self.ended_at, job.faulted_at, job.submitted_at]
-                if job.process_id is not None:
-                    edges = lane_edges[job.process_id]
-                    index = bisect_right(edges, job.dispatched_at)
-                    if index < len(edges):
-                        ends.append(edges[index])
-                end = min(
-                    (moment for moment in ends if moment is not None and moment > job.dispatched_at), default=None
-                )
-                if end is not None:
-                    events.append((job.dispatched_at, _UNKNOWN_ENTER, job))
-                    events.append((end, _UNKNOWN_LEAVE, job))
+            waiting_since = job.popped_at
+            for attempt in job.attempts:
+                start = attempt.dispatched_at
+                card = attempt.device_index
+                if waiting_since is not None and start > waiting_since:
+                    events.append((waiting_since, _QUEUE_ENTER, job, card))
+                    events.append((start, _QUEUE_LEAVE, job, card))
+                waiting_since = attempt.requeued_at
+                end = attempt.finished_at or attempt.uncertain_until or self.ended_at
+                if end is None or end <= start:
+                    continue
+                known = attempt.finished_at is not None and card is not None
+                events.append((start, _BUSY_ENTER if known else _UNKNOWN_ENTER, job, card))
+                events.append((end, _BUSY_LEAVE if known else _UNKNOWN_LEAVE, job, card))
+            queue_end = job.faulted_at or self.ended_at
+            if waiting_since is not None and queue_end is not None and queue_end > waiting_since:
+                events.append((waiting_since, _QUEUE_ENTER, job, None))
+                events.append((queue_end, _QUEUE_LEAVE, job, None))
         profiles = {card: CardIdleProfile(device_index=card) for card in sorted(cards)}
         if not events:
             return profiles
@@ -603,13 +612,13 @@ class JobLifecycleModel:
 
         busy = dict.fromkeys(cards, 0)
         unknown = dict.fromkeys(cards, 0)
-        queued: dict[str, JobRecord] = {}
+        queued: dict[str, tuple[JobRecord, int | None]] = {}
         previous = events[0][0]
-        for timestamp, kind, job in events:
+        for timestamp, kind, job, target in events:
             elapsed = (timestamp - previous).total_seconds()
             previous = timestamp
             if elapsed > 0:
-                queued_cards = {waiting.device_index for waiting in queued.values()}
+                queued_cards = {device for _, device in queued.values()}
                 for card, profile in profiles.items():
                     if busy[card] > 0:
                         profile.busy_seconds += elapsed
@@ -621,20 +630,21 @@ class JobLifecycleModel:
                         profile.idle_with_own_work_seconds += elapsed
                     else:
                         profile.idle_behind_other_cards_seconds += elapsed
-                        for waiting in queued.values():
+                        for waiting, _ in queued.values():
                             model = waiting.model or _UNKNOWN_MODEL
                             profile.queued_model_seconds[model] = profile.queued_model_seconds.get(
                                 model, 0.0
                             ) + elapsed / len(queued)
             if kind == _QUEUE_ENTER:
-                queued[job.job_id] = job
+                queued[job.job_id] = (job, target)
             elif kind == _QUEUE_LEAVE:
                 queued.pop(job.job_id, None)
-            elif job.device_index is not None:
-                if kind in (_UNKNOWN_ENTER, _UNKNOWN_LEAVE):
-                    unknown[job.device_index] += 1 if kind == _UNKNOWN_ENTER else -1
-                else:
-                    busy[job.device_index] += 1 if kind == _BUSY_ENTER else -1
+            elif kind in (_UNKNOWN_ENTER, _UNKNOWN_LEAVE):
+                # An unplaced attempt might belong to any otherwise idle card.
+                for device in cards if target is None else (target,):
+                    unknown[device] += 1 if kind == _UNKNOWN_ENTER else -1
+            elif target is not None:
+                busy[target] += 1 if kind == _BUSY_ENTER else -1
         return profiles
 
     def line_skip_census(self) -> dict[str, int]:
@@ -876,12 +886,33 @@ class _LifecycleParser:
         self._expiries = 0
         self._loads = 0
         self._moved_to_ram = 0
+        self._active: dict[int, InferenceAttempt] = {}
         self._dispatch_events = 0
         self._last_dispatched: JobRecord | None = None
         self._scoped_pop: tuple[int, datetime | None] | None = None
         self._open_lanes: list[LaneStatus] = []
         self._open_timestamp: datetime | None = None
         self._snapshot_open = False
+
+    def _interrupt(self, process: int, stamp: datetime | None) -> None:
+        """Bound an unfinished attempt when its lane can no longer be running it."""
+        previous = self._active.pop(process, None)
+        if previous is not None:
+            previous.uncertain_until = stamp
+
+    def _attach(self, job: JobRecord, attempt: InferenceAttempt) -> None:
+        """Keep the first dispatch for latency and follow later attempts independently."""
+        if job.attempts:
+            prior = job.attempts[-1]
+            if prior is attempt:
+                return
+            if self._active.get(prior.process_id) is prior:
+                self._interrupt(prior.process_id, attempt.dispatched_at)
+        else:
+            job.dispatched_at = attempt.dispatched_at
+            job.process_id = attempt.process_id
+            job.device_index = attempt.device_index
+        job.attempts.append(attempt)
 
     def _job(self, job_id: str) -> JobRecord:
         """The record for ``job_id``'s short form, created on first sight of any of its lines."""
@@ -1005,9 +1036,14 @@ class _LifecycleParser:
         dispatch = _DISPATCH_RE.search(message)
         if dispatch is not None:
             job = self._job(dispatch.group("job"))
-            if job.dispatched_at is None:
-                job.dispatched_at = record.timestamp
-            job.process_id = int(dispatch.group("process"))
+            process = int(dispatch.group("process"))
+            self._interrupt(process, record.timestamp)
+            if record.timestamp is not None:
+                placement = self._model.latest_placement(process, before=record.timestamp)
+                card = placement.device_index if placement and placement.role is LaneRole.INFERENCE else None
+                attempt = InferenceAttempt(record.timestamp, process, card)
+                self._attach(job, attempt)
+                self._active[process] = attempt
             self._dispatch_events += 1
             self._last_dispatched = job
             return True
@@ -1021,16 +1057,26 @@ class _LifecycleParser:
                     if member is not lead:
                         member.full_job_id = member.full_job_id or entry.group(0)
                         member.batch_lead_job_id = lead.job_id
+                        if lead.attempts:
+                            self._attach(member, lead.attempts[-1])
             return True
 
         finished = _INFERENCE_FINISHED_RE.search(message)
         if finished is not None:
             job = self._job(finished.group("job"))
+            process = int(finished.group("process"))
+            if job.attempts:
+                attempt = job.attempts[-1]
+                if self._active.get(process) is not attempt:
+                    return True
+                attempt.finished_at = record.timestamp
+                attempt.generation_seconds = float(finished.group("seconds"))
+                self._active.pop(process)
             if job.inference_finished_at is None:
                 job.inference_finished_at = record.timestamp
                 job.generation_seconds = float(finished.group("seconds"))
             job.model = job.model or finished.group("model")
-            job.process_id = job.process_id if job.process_id is not None else int(finished.group("process"))
+            job.process_id = job.process_id if job.process_id is not None else process
             return True
 
         safety = _SAFETY_RE.search(message)
@@ -1059,7 +1105,14 @@ class _LifecycleParser:
         if faulted is not None:
             job = self._job(faulted.group("job"))
             job.full_job_id = job.full_job_id or faulted.group("job")
-            job.faulted_at = job.faulted_at or record.timestamp
+            process = int(faulted.group("process"))
+            requeued = _REQUEUED_RE.search(message) is not None
+            if job.attempts and self._active.get(process) is job.attempts[-1]:
+                self._interrupt(process, record.timestamp)
+                if requeued:
+                    job.attempts[-1].requeued_at = record.timestamp
+            if not requeued:
+                job.faulted_at = job.faulted_at or record.timestamp
             return True
 
         reported = _FAULT_REPORTED_RE.search(message)
@@ -1122,6 +1175,7 @@ class _LifecycleParser:
         ):
             match = pattern.search(message)
             if match is not None:
+                self._interrupt(int(match.group("process")), record.timestamp)
                 self._model.lane_history.append(
                     LanePlacement(
                         process_id=int(match.group("process")),
@@ -1133,6 +1187,7 @@ class _LifecycleParser:
                 return True
         safety = _SAFETY_LANE_RE.search(message)
         if safety is not None:
+            self._interrupt(int(safety.group("process")), record.timestamp)
             self._model.lane_history.append(
                 LanePlacement(
                     process_id=int(safety.group("process")),
@@ -1207,21 +1262,21 @@ class _LifecycleParser:
         )
         self._model.dispatch_events = self._dispatch_events
         for job in self._model.jobs.values():
-            lead_id = job.batch_lead_job_id
-            if lead_id is None:
+            if not job.attempts:
                 continue
-            lead = self._model.jobs.get(lead_id)
-            if lead is None:
-                continue
-            job.dispatched_at = job.dispatched_at or lead.dispatched_at
-            job.process_id = job.process_id if job.process_id is not None else lead.process_id
-            job.inference_finished_at = job.inference_finished_at or lead.inference_finished_at
-        for job in self._model.jobs.values():
-            if job.process_id is None:
-                continue
-            placement = self._model.latest_placement(job.process_id, before=job.dispatched_at)
-            if placement is not None:
-                job.device_index = placement.device_index
+            attempt = job.attempts[-1]
+            job.inference_finished_at = job.inference_finished_at or attempt.finished_at
+            if job.generation_seconds is None:
+                job.generation_seconds = attempt.generation_seconds
+            if attempt.finished_at is None:
+                attempt.uncertain_until = min(
+                    (
+                        stamp
+                        for stamp in (attempt.uncertain_until, job.faulted_at, job.submitted_at, self._model.ended_at)
+                        if stamp is not None and stamp >= attempt.dispatched_at
+                    ),
+                    default=None,
+                )
         return self._model
 
 

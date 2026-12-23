@@ -21,6 +21,7 @@ from horde_worker_regen.analysis.job_lifecycle import (
 )
 from horde_worker_regen.analysis.log_ingest import read_records
 from horde_worker_regen.analysis.sessions import segment_sessions
+from horde_worker_regen.analysis.triage_report import job_record_to_dict
 
 _DAY = "2026-09-09"
 _STARTUP = "Setting up logger for main process"
@@ -383,6 +384,27 @@ class TestWaitSegments:
         assert job.faulted_before_dispatch is True
         assert job.pre_inference_seconds is None
 
+    def test_batch_passenger_retry_excludes_failed_attempt_and_queue_gap(self, tmp_path: Path) -> None:
+        """The final lead's generation time applies only to the attempt the passenger shared."""
+        model = lifecycle_from(
+            bridge(
+                popped_job("01:00:00.000", job_id=_JOB_B, model="A"),
+                inference_dispatched("01:00:01.000", job_id=_JOB_B, process=3),
+                job_faulted("01:00:02.000", job_id=_JOB_B, process=3).removesuffix(".")
+                + "; requeued for another attempt.",
+                popped_job("01:00:05.000", job_id=_JOB_A, model="A"),
+                inference_dispatched("01:00:10.000", job_id=_JOB_A, process=4),
+                batch_ids("01:00:10.000", _JOB_A, _JOB_B),
+                inference_finished("01:00:25.000", job_id=_JOB_A, model="A", process=4, seconds=14.5),
+            ),
+            tmp_path,
+        )
+        member = model.jobs[_JOB_B[:8]]
+        assert member.process_id == 3
+        assert member.pre_inference_seconds == 1.0
+        assert member.inference_seconds == 14.5
+        assert model.dispatch_count == 2
+
     def test_batched_jobs_inherit_the_lead_job_timings(self, tmp_path: Path) -> None:
         """Only the lead job is named in the dispatch line; the batch line joins the rest to it."""
         model = lifecycle_from(
@@ -677,6 +699,22 @@ class TestModelIsCachedAndSafe:
         assert set(model.jobs) == {_JOB_A[:8]}
 
 
+def retry_history() -> list[str]:
+    """A moves to card 1 after a fault while B takes over A's first lane."""
+    return [
+        inference_lane_started("01:10:00.000", process=3, device=0),
+        inference_lane_started("01:10:00.000", process=4, device=1),
+        popped_job("01:10:01.000", job_id=_JOB_A, model="A"),
+        inference_dispatched("01:10:02.000", job_id=_JOB_A, process=3),
+        job_faulted("01:10:03.000", job_id=_JOB_A, process=3).removesuffix(".") + "; requeued for another attempt.",
+        popped_job("01:10:04.000", job_id=_JOB_B, model="B"),
+        inference_dispatched("01:10:04.000", job_id=_JOB_B, process=3),
+        inference_dispatched("01:10:06.000", job_id=_JOB_A, process=4),
+        inference_finished("01:10:08.000", job_id=_JOB_B, model="B", process=3, seconds=4.0),
+        inference_finished("01:10:09.000", job_id=_JOB_A, model="A", process=4, seconds=3.0),
+    ]
+
+
 class TestCardIdleCensus:
     """Each card's idle time is split by the card that the queued jobs later ran on."""
 
@@ -686,6 +724,45 @@ class TestCardIdleCensus:
             inference_lane_started("01:00:00.000", process=4, device=1),
             *lines,
         )
+
+    def test_requeue_moves_the_wait_and_keeps_the_first_job_latency(self, tmp_path: Path) -> None:
+        """Each wait follows its own dispatch and the first lane is free to serve another job."""
+        model = lifecycle_from(bridge(retry_history()), tmp_path)
+        job = model.jobs[_JOB_A[:8]]
+        assert (job.process_id, job.device_index, job.pre_inference_seconds) == (3, 0, 1.0)
+        assert job.inference_seconds == 3.0
+        during_retry = datetime.fromisoformat("2026-09-09T01:10:07")
+        assert job.ran_on(4, during_retry)
+        assert not job.ran_on(3, during_retry)
+        assert not job.ran_on(3, during_retry.replace(second=5))
+        assert not job.faulted
+        assert [(a.process_id, a.device_index) for a in job.attempts] == [(3, 0), (4, 1)]
+        assert job.attempts[0].finished_at is None
+        assert job.attempts[0].requeued_at == job.attempts[0].uncertain_until
+        attempts = job_record_to_dict(job)["attempts"]
+        assert isinstance(attempts, list) and len(attempts) == 2
+        assert model.sampling_concurrency().seconds_by_card_count == {1: 3.0, 2: 2.0}
+        first, second = model.card_idle_census().values()
+        assert first.observed_seconds == second.observed_seconds == 8.0
+        assert (first.busy_seconds, first.unknown_seconds, first.idle_with_own_work_seconds) == (4, 1, 1)
+        assert (second.busy_seconds, second.unknown_seconds, second.idle_with_own_work_seconds) == (3, 0, 3)
+        assert first.queued_model_seconds == second.queued_model_seconds == {"A": 1.0}
+
+    def test_reused_lane_cannot_finish_the_previous_launch_or_place_it_retroactively(self, tmp_path: Path) -> None:
+        """A late finish on a reused process cannot erase the uncertainty before its spawn."""
+        text = bridge(
+            inference_lane_started("01:00:00.000", process=4, device=0),
+            inference_dispatched("01:00:01.000", job_id=_JOB_A, process=3),
+            inference_lane_started("01:00:02.000", process=3, device=1),
+            inference_finished("01:00:03.000", job_id=_JOB_A, model="A", process=3, seconds=2.0),
+            inference_dispatched("01:00:04.000", job_id=_JOB_A, process=3),
+            inference_finished("01:00:05.000", job_id=_JOB_A, model="A", process=3, seconds=1.0),
+        )
+        model = lifecycle_from(text, tmp_path)
+        job = model.jobs[_JOB_A[:8]]
+        assert [attempt.device_index for attempt in job.attempts] == [None, 1]
+        assert model.sampling_concurrency().seconds_by_card_count == {1: 1.0}
+        assert all(profile.unknown_seconds == 1.0 for profile in model.card_idle_census().values())
 
     def test_a_card_is_idle_behind_a_job_that_ran_on_the_other_card(self, tmp_path: Path) -> None:
         """Card 1 idles for the 30 seconds in which the only queued job is one that card 0 later runs."""

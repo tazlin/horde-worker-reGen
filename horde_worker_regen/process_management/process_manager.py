@@ -9189,6 +9189,7 @@ class HordeWorkerProcessManager:
                 gpu_duty_percent=gpu_utilization_mean_percent,
                 gpu_busy_fraction=gpu_utilization_busy_fraction,
                 pending_megapixelsteps=self._job_tracker.get_pending_megapixelsteps(),
+                image_jobs_undispatched=self._job_tracker.image_jobs_undispatched,
                 jobs_pending_inference=len(self._job_tracker.jobs_pending_inference),
                 jobs_in_progress=len(self._job_tracker.jobs_in_progress) + jobs_in_hand_other_flows,
                 jobs_pending_safety_check=len(self._job_tracker.jobs_pending_safety_check),

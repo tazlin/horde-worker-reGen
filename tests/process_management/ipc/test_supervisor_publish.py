@@ -383,6 +383,7 @@ def test_text_work_reaches_the_whole_worker_counters() -> None:
     assert snapshot.seconds_since_last_pop < 60.0
     assert snapshot.latest_stats_sample is not None
     assert snapshot.latest_stats_sample.jobs_submitted == 5
+    assert snapshot.latest_stats_sample.image_jobs_undispatched == 0
     # The per-workload split is what it was: the headline is a sum, not a replacement.
     assert (snapshot.text_total_submitted, snapshot.text_total_faulted, snapshot.text_jobs_in_flight) == (4, 1, 1)
 
@@ -902,3 +903,25 @@ class TestStartupContextReadings:
         readings = startup_context_readings(selections, first_context_override_mb=None)
 
         assert [reading.device_index for reading in readings] == [0, 1]
+
+
+async def test_image_queue_sample_excludes_running_images_and_reports_only_fresh_empty_answers() -> None:
+    """Compare live evidence with the next periodic sample and count queued work only."""
+    manager = make_testable_process_manager()
+    running = await track_popped_job_async(manager._job_tracker, make_job_pop_response("running"))
+    await track_popped_job_async(manager._job_tracker, make_job_pop_response("queued"))
+    await manager._job_tracker.mark_inference_started(running)
+    manager._state.conclude_image_pop(time.time(), empty=True)
+    snapshot = manager._build_worker_state_snapshot()
+    sample = snapshot.latest_stats_sample
+    assert sample is not None
+    assert sample.jobs_pending_inference == 2
+    assert sample.image_jobs_undispatched == 1
+    assert sample.last_pop_no_jobs_available and snapshot.last_pop_no_jobs_available
+    manager._state.conclude_image_pop(time.time())
+    assert not manager._build_worker_state_snapshot().last_pop_no_jobs_available
+    manager._run_metrics._last_stats_sample_time -= 10
+    snapshot = manager._build_worker_state_snapshot()
+    assert snapshot.latest_stats_sample is not None
+    assert not snapshot.latest_stats_sample.last_pop_no_jobs_available
+    assert not snapshot.last_pop_no_jobs_available

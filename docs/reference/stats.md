@@ -107,6 +107,11 @@ lines. Samples written before the field existed omit it.
 
 ### Per-card intake on `stats_sample`
 
+`image_jobs_undispatched` counts popped image jobs waiting for inference, including jobs waiting for
+auxiliary files and jobs returned to the queue for a retry. Older samples omit it.
+`jobs_pending_inference` also includes running images. `jobs_in_progress` includes other workloads such
+as text, so subtracting the two counters can hide waiting images.
+
 `card_intake` lists each card's intake state at sample time, ordered by card. It is empty unless the worker
 counts intake per card, which it does on a host whose cards have different profiles (see
 [Run multiple GPUs](../how-to/run-multiple-gpus.md)). A single-card worker and a host of equal cards write an
