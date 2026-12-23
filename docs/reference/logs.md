@@ -332,13 +332,14 @@ line. The gates are listed in order under
 | The safety and submit backlogs | `Withholding job pops: ...`, the safety form repeated on a timer |
 | One card's megapixelstep pause, on a worker that counts intake per card | `Pausing job pops for card <n> for <s> seconds ...` with the megapixelsteps charged to the card and its budget, then `Job pops for card <n> resume after a <s> second megapixelstep pause.` A pause set to 2 s or less does not log the first line, and a pause that lasts 2 s or less does not log the second. |
 | Intake counted per card | `Intake is counted per card.`, once per session, at the first pop cycle that reaches the queue-full gate on a worker whose cards have different profiles |
-| A pop scoped to one card | `Card-scoped pop: selecting card <n> due to <reason>` (DEBUG), before `Advertising models in pop request` |
+| A card selected before offer filtering | `Card-scoped pop: selecting card <n> due to <reason>` (DEBUG), before `Advertising models in pop request` |
 | A standby request that is due while every inference process is busy | `Requesting a standby job`, at INFO for the first of a session and at DEBUG after it, with `for card <n>` on a worker that counts intake per card |
 | An offer emptied by every stage | `Every advertisable model was narrowed out of this pop's offer`, on the first such cycle |
 | No configured models | an error on every cycle |
 | Queue full, warm-up, no serving safety process, no available inference process, the pop frequency, and a claim whose offer an earlier stage emptied | no line |
 
-A sent pop logs `Advertising models in pop request` (DEBUG), and an empty reply logs `No job available`. When a
+A request reaching the API call logs `Sending image pop for card <n>.` (DEBUG), with `None` for a worker-wide
+request. Selection and advertising can precede a withheld pop. An empty reply logs `No job available`. When a
 span has both lines absent, its pops were held at a gate. The 60 s pop-liveness line (`Pop liveness: no pop attempt has
 reached the horde`) reports the gate when the silence lasts that long. The live status snapshot's `pop_gate` and
 `pop_gate_since` fields (`WorkerStateSnapshot`) also report it while it holds.

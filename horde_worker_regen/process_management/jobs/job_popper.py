@@ -2644,6 +2644,7 @@ class JobPopper:
         # Equivalent cards form one safe union. Heterogeneous cards cannot: the wire shape would combine
         # models/features/limits contributed by different cards into jobs no card necessarily serves.
         advertised = self._advertised_capabilities()
+        target_card: int | None = None
         advertised_card_runtimes = self._card_runtimes
 
         # Adaptive targeting: when the local queue is lopsided away from one card (most held work is servable
@@ -2945,6 +2946,7 @@ class JobPopper:
                     queue_depth_counter.add(1)
             else:
                 with span_job_pop(models=",".join(sorted(models))):
+                    logger.debug(f"Sending image pop for card {target_card}.")
                     job_pop_response = await asyncio.wait_for(
                         self._api_sessions.require_horde_client_session().submit_request(
                             job_pop_request,

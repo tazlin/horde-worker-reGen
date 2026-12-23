@@ -46,14 +46,13 @@ def popped_job(ts: str, *, job_id: str, model: str, emps: int = 35, batch: int =
     )
 
 
-def card_scoped_pop(ts: str, *, device: int) -> str:
+def card_scoped_pop(ts: str, *, device: int | None) -> str:
     """job_popper.api_job_pop: a pop request whose offer is one card's."""
     return _line(
         ts,
         "DEBUG",
         "horde_worker_regen.process_management.jobs.job_popper:api_job_pop:2558",
-        f"Card-scoped pop: selecting card {device} due to heterogeneous offer rotation. The request includes "
-        "only combinations supported by that card.",
+        f"Sending image pop for card {device}.",
     )
 
 
@@ -744,7 +743,8 @@ class TestCardIdleCensus:
 
         census = lifecycle_from(text, tmp_path).card_idle_census()
 
-        assert set(census) == {1}
+        assert set(census) == {0, 1}
+        assert census[0].idle_behind_other_cards_seconds == 20.0
         assert census[1].observed_seconds == 30.0
 
     def test_a_popped_job_takes_the_card_of_the_scoped_request_before_it(self, tmp_path: Path) -> None:
@@ -768,3 +768,33 @@ class TestCardIdleCensus:
         assert model.jobs[_JOB_A[:8]].pop_scoped_card == 1
         assert model.jobs[_JOB_B[:8]].pop_scoped_card is None
         assert model.jobs[_JOB_C[:8]].pop_scoped_card is None
+
+    def test_selection_is_not_a_request_and_union_send_resets_scope(self, tmp_path: Path) -> None:
+        """A withheld selection never went out and a later union send supersedes a failed scoped send."""
+        text = self._two_cards(
+            card_scoped_pop("01:00:10.000", device=1).replace(
+                "Sending image pop for card 1.", "Card-scoped pop: selecting card 1 due to queue imbalance."
+            ),
+            popped_job("01:00:11.000", job_id=_JOB_A, model="Large"),
+            card_scoped_pop("01:00:20.000", device=0),
+            card_scoped_pop("01:00:21.000", device=None),
+            popped_job("01:00:22.000", job_id=_JOB_B, model="Large"),
+        )
+        model = lifecycle_from(text, tmp_path)
+        assert model.card_scoped_pops == {0: 1}
+        assert all(job.pop_scoped_card is None for job in model.jobs.values())
+
+    def test_unfinished_job_is_uncertain_until_lane_restarts(self, tmp_path: Path) -> None:
+        """An absent finish cannot prove idle time. A replacement bounds the missing interval."""
+        text = self._two_cards(
+            popped_job("01:00:10.000", job_id=_JOB_A, model="Large"),
+            inference_dispatched("01:00:10.000", job_id=_JOB_A, process=3),
+            popped_job("01:00:20.000", job_id=_JOB_B, model="Small"),
+            inference_lane_started("01:00:50.000", process=3, device=0),
+            inference_dispatched("01:01:00.000", job_id=_JOB_B, process=4),
+            no_job_available("01:01:10.000"),
+        )
+        census = lifecycle_from(text, tmp_path).card_idle_census()
+        assert census[0].unknown_seconds == 40.0
+        assert census[0].idle_behind_other_cards_seconds == 10.0
+        assert census[1].unknown_seconds == 10.0

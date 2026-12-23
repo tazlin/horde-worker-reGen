@@ -1108,15 +1108,16 @@ class CardState(StrEnum):
     """What one card was doing at a stats sample, in order of precedence."""
 
     SAMPLING = "sampling"
+    UNKNOWN = "missing lane observations"
     WORKING = "a process loading or preparing"
     """The card does not have a sampling process, and one of its processes is in a state other than
-    ``WAITING_FOR_JOB``."""
+    a waiting or completed state."""
     IDLE_OWN_WORK = "idle with a job of its own queued"
     IDLE_OTHER_CARDS_WORK = "idle with only other cards' jobs queued"
     IDLE_EMPTY_QUEUE = "idle with nothing queued"
 
 
-_IDLE_LANE_STATE = "WAITING_FOR_JOB"
+_IDLE_LANE_STATES = {"WAITING_FOR_JOB", "PRELOADED_MODEL", "INFERENCE_COMPLETE"}
 _NO_CARD_GATE = "no per-card gate"
 """The sample has an entry for the card, and the entry's gate is null."""
 _GATE_NOT_RECORDED = "not recorded"
@@ -1146,28 +1147,39 @@ class CardDuty:
         return sum(self.state_seconds.values())
 
 
-def _lane_cards(log_lines: list[str], jobs: list[dict[str, Any]]) -> dict[int, int]:
-    """Return each inference process's card, from the dispatch lines paired with the jobs' recorded cards.
+def _lane_cards(log_lines: list[str], jobs: list[dict[str, Any]]) -> list[tuple[float, int, int]]:
+    """Return placement changes in UTC, anchored by dispatches belonging to this stats session.
 
-    The stats stream does not say which card a process is on. A dispatch line gives the job and the process,
-    and the job's record gives the card, so each process gets the card on which most of its jobs ran. Only this
-    session's `job_completed` records match, so dispatch lines from another session in the same log are
-    ignored.
+    Use the matching launch's spawn records for lanes that never ran a job. When the capture lacks the
+    launch banner, use only dispatches joined by job id. The first dispatch locates a lane back to the
+    start of a partial capture unless a spawn already places it.
     """
     job_cards = {
         job["job_id"][:8].lower(): job["device_index"]
         for job in jobs
         if isinstance(job.get("job_id"), str) and isinstance(job.get("device_index"), int)
     }
-    cards_by_process: dict[int, list[int]] = {}
-    pattern = SIGNATURES["inference_dispatched"].pattern
+    timeline = _read_epoch_timeline(log_lines)
+    if timeline is None:
+        return []
+    offset = _host_clock_offset(timeline, jobs)
+    if offset is None:
+        return []
+    changes: list[tuple[float, int, int]] = []
+    spawn = SIGNATURES["inference_lane_started"].pattern
     for line in log_lines:
-        if "Starting inference for job" not in line or (match := pattern.search(line)) is None:
-            continue
-        card = job_cards.get(match.group("job").lower())
-        if card is not None:
-            cards_by_process.setdefault(int(match.group("process")), []).append(card)
-    return {process: statistics.mode(cards) for process, cards in cards_by_process.items()}
+        if (match := spawn.search(line)) is not None and (stamp := _parse_ts(line)) is not None:
+            changes.append((_host_seconds(stamp) - offset, int(match.group("process")), int(match.group("device"))))
+    spawned = {process for _, process, _ in changes}
+    for process, dispatches in timeline.dispatches.items():
+        for dispatch in dispatches:
+            card = job_cards.get(dispatch.job)
+            if card is None:
+                continue
+            start = dispatch.seconds - offset if process in spawned else float("-inf")
+            changes.append((start, process, card))
+            spawned.add(process)
+    return sorted(changes, key=lambda change: change[0])
 
 
 def _queue_spans(jobs: list[dict[str, Any]]) -> list[tuple[float, float, int | None]]:
@@ -1221,13 +1233,15 @@ def summarize_card_duty(
         One entry per card, ordered by card. Empty when the log places the processes on fewer than two cards.
     """
     lane_cards = _lane_cards(log_lines, jobs)
-    cards = sorted(set(lane_cards.values()))
+    cards = sorted({card for _, _, card in lane_cards})
+    placement: dict[int, int] = {}
+    next_change = 0
     if len(cards) < 2:
         return []
     duties = {
         card: CardDuty(
             device_index=card,
-            processes=sorted(process for process, lane_card in lane_cards.items() if lane_card == card),
+            processes=sorted({process for _, process, lane_card in lane_cards if lane_card == card}),
         )
         for card in cards
     }
@@ -1254,12 +1268,19 @@ def summarize_card_duty(
         queued = [span for span in queued if span[1] > stamp]
         queued_cards = {span[2] for span in queued}
         lane_states = _inference_lane_states(sample)
+        while next_change < len(lane_cards) and lane_cards[next_change][0] <= stamp:
+            _, process, target = lane_cards[next_change]
+            placement[process] = target
+            next_change += 1
         for card, duty in duties.items():
-            states = {lane_states[process] for process in duty.processes if process in lane_states}
+            current = [process for process in duty.processes if placement.get(process) == card]
+            states = {lane_states[process] for process in current if process in lane_states}
             if states & _SAMPLING_LANE_STATES:
                 state = CardState.SAMPLING
-            elif states - {_IDLE_LANE_STATE}:
+            elif states - _IDLE_LANE_STATES:
                 state = CardState.WORKING
+            elif not current or any(process not in lane_states for process in current):
+                state = CardState.UNKNOWN
             elif not queued:
                 state = CardState.IDLE_EMPTY_QUEUE
             elif card in queued_cards or None in queued_cards:
@@ -1457,7 +1478,12 @@ def run_duty_report(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             else None
             for report, lines, (samples, jobs) in zip(stats_reports, epochs, rows, strict=True)
         ]
-        cards = [summarize_card_duty(samples, log_lines, jobs) for samples, jobs in rows]
+        # Without a matched epoch, only use job-id joins. Spawn lines could belong to a different launch.
+        dispatch_lines = [line for line in log_lines if "Starting inference for job" in line]
+        cards = [
+            summarize_card_duty(samples, lines or dispatch_lines, jobs)
+            for lines, (samples, jobs) in zip(epochs, rows, strict=True)
+        ]
         if args.json:
             payload = [report.to_dict() for report in stats_reports]
             if log_lines:

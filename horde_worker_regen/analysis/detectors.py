@@ -416,7 +416,7 @@ _CARD_IDLE_QUEUED_MODELS_LISTED = 4
 _SCOPED_POP_MISFETCH_SHARE = 0.10
 """The share of the jobs fetched by the idle card's own requests that were for a model never run on that card.
 
-At this share the advice adds the `models_to_skip` step."""
+At this share the advice asks the operator to check the model placement."""
 
 # Model movement per dispatch. A lane that keeps its model serves consecutive jobs of it for free, so a
 # preload for every third job means the resident set turns over faster than the work does. A preload that
@@ -5400,8 +5400,8 @@ def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Fin
 
     When the horde does not have jobs for the idle card's models, the log shows the same pattern. The evidence
     therefore states how many job requests went out for the card, how many returned a job, and how many of
-    those jobs were for a model never run on that card. A high last figure means the card's offer includes
-    models that the card cannot run.
+    those jobs were for a model never run on that card. The scheduler can prefer a resident copy on another card
+    even when both cards can run the model.
     """
     lifecycle = job_lifecycle_for(context)
     census = lifecycle.card_idle_census()
@@ -5422,7 +5422,8 @@ def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Fin
             f"{observed / 60:.0f} min, idle with only other cards' jobs waiting "
             f"{100 * profile.idle_behind_other_cards_seconds / observed:.0f}%, idle with a job of its own waiting "
             f"{100 * profile.idle_with_own_work_seconds / observed:.0f}%, idle with nothing waiting "
-            f"{100 * profile.idle_empty_queue_seconds / observed:.0f}%",
+            f"{100 * profile.idle_empty_queue_seconds / observed:.0f}%, "
+            f"unknown {100 * profile.unknown_seconds / observed:.0f}%",
         )
     queued_models = sorted(worst.queued_model_seconds.items(), key=lambda item: -item[1])
     if queued_models:
@@ -5442,7 +5443,9 @@ def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Fin
             continue
         fetched = [job for job in lifecycle.jobs.values() if job.pop_scoped_card == card]
         never_ran_here = sum(
-            1 for job in fetched if job.dispatched_at is not None and job.model not in models_run.get(card, set())
+            1
+            for job in fetched
+            if job.dispatched_at is not None and job.model is not None and job.model not in models_run.get(card, set())
         )
         if card == worst.device_index and fetched:
             misfetch_share = never_ran_here / len(fetched)
@@ -5461,8 +5464,7 @@ def detect_card_idle_behind_other_card_work(context: SessionContext) -> list[Fin
                 "job later ran on another card."
             ),
             action_addendum=(
-                "Jobs requested for this card were for models that the card never ran. List the models that the "
-                "card cannot run in its `models_to_skip`."
+                "Check which cards can run these models and whether another card already had them loaded."
                 if misfetch_share >= _SCOPED_POP_MISFETCH_SHARE
                 else None
             ),

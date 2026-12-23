@@ -22,6 +22,7 @@ yields ``card_count is None``, and either simply narrows what the derived views 
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -45,7 +46,7 @@ _FAULT_REPORTED_RE = pattern_for("fault_reported")
 _BATCH_IDS_RE = pattern_for("batch_ids")
 _BATCH_ID_ENTRY_RE = pattern_for("batch_id_entry")
 _LINE_SKIP_RE = pattern_for("line_skip")
-_CARD_SCOPED_POP_RE = pattern_for("card_scoped_pop")
+_IMAGE_POP_SENT_RE = pattern_for("image_pop_sent")
 _NO_JOB_AVAILABLE_RE = pattern_for("no_job_available")
 
 _INFERENCE_LANE_RE = pattern_for("inference_lane_started")
@@ -395,17 +396,20 @@ class CardIdleProfile:
     idle_with_own_work_seconds: float = 0.0
     """Idle time with a queued job that later ran on this card, or one that was never dispatched."""
     idle_empty_queue_seconds: float = 0.0
+    unknown_seconds: float = 0.0
+    """Time a dispatched job had no finish line and might still be running."""
     queued_model_seconds: dict[str, float] = field(default_factory=dict)
     """The :attr:`idle_behind_other_cards_seconds` shared among the models queued at the time."""
 
     @property
     def observed_seconds(self) -> float:
-        """The total seconds covered by the four states."""
+        """The total seconds covered by all states."""
         return (
             self.busy_seconds
             + self.idle_behind_other_cards_seconds
             + self.idle_with_own_work_seconds
             + self.idle_empty_queue_seconds
+            + self.unknown_seconds
         )
 
     @property
@@ -546,9 +550,21 @@ class JobLifecycleModel:
         A job is queued from its pop to its dispatch and busies its card from dispatch to the end of
         inference. A job that was never dispatched does not have a card, so it counts as work for every card. A
         job with an unknown card then cannot make a card count as idle behind other cards' jobs. The census
-        takes its cards from the dispatched jobs, so it does not need the boot lines.
+        includes lanes with no dispatch and treats a missing inference end as uncertain until the next
+        dispatch or replacement on that lane, a terminal record, or the end of the capture.
         """
-        cards = sorted({job.device_index for job in self.jobs.values() if job.device_index is not None})
+        cards = {job.device_index for job in self.jobs.values() if job.device_index is not None}
+        lane_edges: dict[int, list[datetime]] = {}
+        for placement in self.lane_history:
+            if placement.role is LaneRole.INFERENCE and placement.device_index is not None:
+                cards.add(placement.device_index)
+            if placement.started_at is not None:
+                lane_edges.setdefault(placement.process_id, []).append(placement.started_at)
+        for job in self.jobs.values():
+            if job.process_id is not None and job.dispatched_at is not None:
+                lane_edges.setdefault(job.process_id, []).append(job.dispatched_at)
+        for edges in lane_edges.values():
+            edges.sort()
         events: list[tuple[datetime, int, JobRecord]] = []
         for job in self.jobs.values():
             if job.dispatched_at is None and (job.inference_finished_at or job.submitted_at) is not None:
@@ -567,12 +583,26 @@ class JobLifecycleModel:
             ):
                 events.append((job.dispatched_at, _BUSY_ENTER, job))
                 events.append((job.inference_finished_at, _BUSY_LEAVE, job))
-        profiles = {card: CardIdleProfile(device_index=card) for card in cards}
+            elif job.dispatched_at is not None and job.inference_finished_at is None:
+                ends = [self.ended_at, job.faulted_at, job.submitted_at]
+                if job.process_id is not None:
+                    edges = lane_edges[job.process_id]
+                    index = bisect_right(edges, job.dispatched_at)
+                    if index < len(edges):
+                        ends.append(edges[index])
+                end = min(
+                    (moment for moment in ends if moment is not None and moment > job.dispatched_at), default=None
+                )
+                if end is not None:
+                    events.append((job.dispatched_at, _UNKNOWN_ENTER, job))
+                    events.append((end, _UNKNOWN_LEAVE, job))
+        profiles = {card: CardIdleProfile(device_index=card) for card in sorted(cards)}
         if not events:
             return profiles
         events.sort(key=lambda event: (event[0], event[1]))
 
         busy = dict.fromkeys(cards, 0)
+        unknown = dict.fromkeys(cards, 0)
         queued: dict[str, JobRecord] = {}
         previous = events[0][0]
         for timestamp, kind, job in events:
@@ -583,6 +613,8 @@ class JobLifecycleModel:
                 for card, profile in profiles.items():
                     if busy[card] > 0:
                         profile.busy_seconds += elapsed
+                    elif unknown[card] > 0:
+                        profile.unknown_seconds += elapsed
                     elif not queued:
                         profile.idle_empty_queue_seconds += elapsed
                     elif card in queued_cards or None in queued_cards:
@@ -599,7 +631,10 @@ class JobLifecycleModel:
             elif kind == _QUEUE_LEAVE:
                 queued.pop(job.job_id, None)
             elif job.device_index is not None:
-                busy[job.device_index] += 1 if kind == _BUSY_ENTER else -1
+                if kind in (_UNKNOWN_ENTER, _UNKNOWN_LEAVE):
+                    unknown[job.device_index] += 1 if kind == _UNKNOWN_ENTER else -1
+                else:
+                    busy[job.device_index] += 1 if kind == _BUSY_ENTER else -1
         return profiles
 
     def line_skip_census(self) -> dict[str, int]:
@@ -624,7 +659,7 @@ class JobLifecycleModel:
         return _median(gaps)
 
 
-_BUSY_LEAVE, _QUEUE_LEAVE, _QUEUE_ENTER, _BUSY_ENTER = range(4)
+_BUSY_LEAVE, _UNKNOWN_LEAVE, _QUEUE_LEAVE, _QUEUE_ENTER, _BUSY_ENTER, _UNKNOWN_ENTER = range(6)
 """Census event kinds, in the order the census sorts events that share a stamp."""
 _UNKNOWN_MODEL = "unknown model"
 
@@ -953,8 +988,11 @@ class _LifecycleParser:
             job.uses_post_processing = _parse_bool(pop.group("post"))
             return True
 
-        scoped = _CARD_SCOPED_POP_RE.search(message)
+        scoped = _IMAGE_POP_SENT_RE.search(message)
         if scoped is not None:
+            if scoped.group("device") == "None":
+                self._scoped_pop = None
+                return True
             card = int(scoped.group("device"))
             self._scoped_pop = (card, record.timestamp)
             self._model.card_scoped_pops[card] = self._model.card_scoped_pops.get(card, 0) + 1

@@ -290,12 +290,13 @@ class TestCardIdleBehindOtherCardWork:
         assert 'models waiting while card 1 was idle, by waiting time: "Large model"' in joined
         assert "job requests made for card" not in joined
 
-    def test_names_the_skip_list_when_the_cards_requests_fetch_models_it_never_ran(self, tmp_path: Path) -> None:
-        """When requests made for the small card return the large card's model, the advice adds the skip list."""
+    def test_asks_about_placement_when_the_cards_requests_fetch_models_it_never_ran(self, tmp_path: Path) -> None:
+        """Placement alone cannot show incompatibility."""
         finding = diagnose(tmp_path, _two_card_intake_session(scoped_pops=True))["card_idle_behind_other_card_work"]
 
         assert finding.action_addendum is not None
-        assert "`models_to_skip`" in finding.action_addendum
+        assert "models_to_skip" not in finding.action_addendum
+        assert "already had them loaded" in finding.action_addendum
         assert (
             "job requests made for card 1: 40, and 40 returned a job. 40 of those jobs were for a model never "
             "run on that card."
@@ -315,7 +316,9 @@ class TestCardIdleBehindOtherCardWork:
     def test_silent_on_a_single_card_worker(self, tmp_path: Path) -> None:
         """A worker with one card does not have another card whose jobs it could wait behind."""
         text = _two_card_intake_session()
-        one_card = "\n".join(line for line in text.splitlines() if "process 4" not in line and "#4" not in line)
+        one_card = "\n".join(
+            line for line in text.splitlines() if "process 4" not in line and "#4" not in line and "PID 4" not in line
+        )
         assert "card_idle_behind_other_card_work" not in diagnose(tmp_path, one_card)
 
 

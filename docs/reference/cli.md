@@ -213,14 +213,16 @@ The report has five more views of the data in a support bundle:
   target, so the biggest segment is where that gap is. The log's host clock is aligned to the stats' epoch
   seconds from the dispatch stamps both record; a session whose epoch has no dispatch of a recorded job, or
   whose log has no epoch near its start, prints no section.
-- **Per card.** With `--logs`, a session whose processes ran on two or more cards gets one line per card with
+- **Per card.** With `--logs`, a session with inference processes on two or more cards gets one line per card with
   the card's seconds in each state. The stats stream does not say which card a process is on, so the report takes it
   from the log. A `Starting inference for job` line gives the job and the process, and the job's
-  `job_completed` record gives the card. The lines need not come from the session's start, so a capture that
+  `job_completed` record gives the card. Matching launch logs also locate lanes without dispatches from
+  their spawn lines. Placements change at the recorded time. A capture that
   begins mid-session is enough. The report weights each stats sample by the gap to the next sample, capped at 5 s,
   and puts each card in the first state that applies:
     - `sampling`: one of its inference processes is in `INFERENCE_STARTING`.
-    - `a process loading or preparing`: one of them is in any state other than `WAITING_FOR_JOB`.
+    - `a process loading or preparing`: one of them is outside `WAITING_FOR_JOB`, `PRELOADED_MODEL` or `INFERENCE_COMPLETE`.
+    - `missing lane observations`: no lane is placed on the card or an expected lane is absent from this sample.
     - `idle with a job of its own queued`: a job that was popped and not yet dispatched later ran on this card.
       A queued job without a recorded card counts here.
     - `idle with only other cards' jobs queued`: jobs were queued and each of them later ran on another card.

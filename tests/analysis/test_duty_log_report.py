@@ -41,7 +41,7 @@ from horde_worker_regen.process_management.resources.vram_footprints import (
 # Two sessions in one appended log: each opens with a process-manager __init__ burst (the epoch
 # boundary), prints a status block (identity + perf-mode config), then periodic duty-cycle lines. The
 # second session is the "tuned" one (lower churn, higher duty) so a test can assert the split.
-_LOG = """\
+_LOG: str = """\
 2026-06-19 18:21:00.000 | DEBUG    | horde_worker_regen.process_management.process_manager:__init__:503 - Models to load: [...]
 2026-06-19 18:21:00.100 | DEBUG    | horde_worker_regen.process_management.process_manager:__init__:560 - Total RAM: 63.9 GB
 2026-06-19 18:21:05.000 | INFO     | horde_worker_regen.reporting.status_reporter:_print_worker_info:425 -   dreamer_name: tazlin-tui-example | (v12.16.0) | horde user: Tazlin#6572 | num_models: 111 | custom_models: False | max_power: 32 (1024x1024) | max_threads: 1 | queue_size: 3 | safety_on_gpu: True
@@ -720,6 +720,27 @@ class TestCardDuty:
             "sampling": 2.0,
         }
         assert card_1.starved_gate_seconds == {"megapixelstep_wait": 3.0, "no per-card gate": 2.0, "not recorded": 1.0}
+
+    def test_missing_lanes_and_completed_preloads(self) -> None:
+        """A completed preload can accept work. Missing lanes cannot be assumed idle."""
+        samples = _card_samples()
+        samples[0]["process_state_summary"] = "inference#3=PRELOADED_MODEL"
+        first, second = summarize_card_duty(samples, _CARD_LOG_LINES, _card_jobs())
+        assert first.state_seconds["missing lane observations"] == 1.0
+        assert second.state_seconds["idle with only other cards' jobs queued"] == 6.0
+
+    def test_unserved_lane_and_replacement(self) -> None:
+        """A process can move cards without a first job on its new card."""
+        lines = [
+            *_CARD_LOG_LINES,
+            f"{_local('01:10:00.000')} | Starting inference process on PID 4 (device 2)",
+            f"{_local('01:10:05.000')} | Starting inference process on PID 4 (device 3)",
+        ]
+        _, _, initial, later = summarize_card_duty(_card_samples(), lines, _card_jobs())
+        assert initial.state_seconds["missing lane observations"] == 5.0
+        assert initial.state_seconds["idle with only other cards' jobs queued"] == 5.0
+        assert later.state_seconds["missing lane observations"] == 5.0
+        assert later.state_seconds["idle with only other cards' jobs queued"] == 3.0
 
     def test_a_worker_with_one_card_has_no_split(self) -> None:
         """Every job ran on card 0, so the processes are on one card and the report does not split the time."""
