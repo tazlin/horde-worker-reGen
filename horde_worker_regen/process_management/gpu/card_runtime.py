@@ -56,6 +56,13 @@ class CardRuntime:
     :attr:`kind` when the worker drives more than one card or the operator explicitly selected cards, so
     each process is masked to exactly its device."""
 
+    def live_thread_limit(self, *, base_threads: int, live_threads: int) -> int:
+        """Apply the worker's live thread change to this card's multi-GPU sampling limit.
+
+        Config reloads replace the per-card setting. Only a drained resize can change provisioned capacity.
+        """
+        return max(1, min(self.max_concurrent_inference, self.config.max_threads + (live_threads - base_threads)))
+
 
 def safety_permitted_card_indices(card_runtimes: Mapping[int, CardRuntime]) -> frozenset[int]:
     """Return the driven cards whose effective config permits hosting the on-GPU safety process.

@@ -1000,7 +1000,7 @@ class ClearanceController:
             device_index: The card this controller governs (for logging).
             slot_cap: The steady-state cap on concurrent grants (the configured sampling-lease slot count).
             tail_overlap: Whether the one-extra-grant handoff window is enabled for this card.
-            live_cap: The worker's live concurrent-inference cap. New grants never exceed the smaller of
+            live_cap: The card's live concurrent-inference cap. New grants never exceed the smaller of
                 this and ``slot_cap``, so a cap lowered by the supervisor, a reload or the resource
                 governor takes effect at the next clearance without a drained resize. Grants already
                 held are left to finish. Omitted, ``slot_cap`` alone applies.

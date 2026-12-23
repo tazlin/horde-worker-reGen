@@ -255,6 +255,10 @@ its title says how many governors are actively holding work back. Multi-GPU work
 per-card strip (one row per GPU: VRAM bar, contexts, active jobs). On a worker that
 [counts intake per card](run-multiple-gpus.md#concurrency-and-intake-are-per-card), details density
 (`F6`) adds each card's intake state to its row, in the same words as the GPUs tab's **Intake** column.
+On the GPUs tab, **Max jobs** shows the live dispatch limit followed by the provisioned limit when
+they differ. For example, `1/2` allows one concurrent job on a card provisioned for two. A single
+number means the limits agree or an older worker reported only provisioned capacity. Sampling grants
+can be lower when the operator configured fewer lease slots.
 
 #### The claim rows of the residency panel
 
@@ -337,7 +341,11 @@ A change to any of these settings marks the trends as stabilizing:
 
 - `max_threads`, read as the live concurrent-inference cap. A config reload moves it, and so do the
   supervisor's concurrency and capacity commands.
-- The number of offered image models, `max_power`, `queue_size` and `max_batch`.
+- `standby_job_when_busy`, `max_power`, `queue_size` and `max_batch`.
+- Each driven card's index, configured and provisioned threads, queue size, power and batch limits,
+  safety permission, image feature permissions (including painting, excluding NSFW), and effective image model names
+  after literal skips. Moving a model to another card or swapping models at the same count restarts
+  the window. Reordering or repeating names and temporary offer narrowing leave the comparison unchanged.
 - `safety_on_gpu`, `allow_img2img`, `allow_lora`, `allow_controlnet`, `allow_sdxl_controlnet` and
   `allow_post_processing`.
 - `high_performance_mode`, `moderate_performance_mode` and `extra_slow_worker`.

@@ -253,6 +253,26 @@ class OrchestrationIntentSnapshot(BaseModel):
     updated_at: float = Field(default_factory=time.time)
 
 
+class CardWorkloadSettings(BaseModel):
+    """Configured limits and permissions for a stable card, independent of momentary pressure."""
+
+    model_config = ConfigDict(frozen=True)
+
+    device_index: int
+    provisioned_threads: int
+    max_threads: int
+    queue_size: int
+    max_power: int
+    max_batch: int
+    safety_on_gpu: bool
+    allow_img2img: bool
+    allow_inpainting: bool
+    allow_lora: bool
+    allow_controlnet: bool
+    allow_sdxl_controlnet: bool
+    allow_post_processing: bool
+
+
 class CapacityWorkloadSettings(BaseModel):
     """Represents the capacity and workload settings that the measured figures depend on.
 
@@ -285,6 +305,11 @@ class CapacityWorkloadSettings(BaseModel):
     alchemy_max_concurrency: int
     alchemy_vram_headroom_mb: int
     alchemy_forms: tuple[str, ...]
+    standby_job_when_busy: bool = True
+    card_models: tuple[tuple[int, tuple[str, ...]], ...] = ()
+    """Effective configured names by stable device, sorted for order-independent comparison."""
+    card_profiles: tuple[CardWorkloadSettings, ...] = ()
+    """Configured and provisioned limits. Live changes are already represented by max_threads."""
     whole_card_claim_always: bool = False
     """Whether ``whole_card_claim_policy`` is ``always``. The policy decides whether a model that earns below the
     rest of its card is measured with the card held for it, so figures taken under one policy do not describe the
@@ -1596,7 +1621,9 @@ class CardSnapshot(BaseModel):
     target_process_count: int = 0
     """How many inference processes this card aims to run (its queue/concurrency-derived target)."""
     max_concurrent_inference: int = 0
-    """This card's concurrent-sampling ceiling."""
+    """Provisioned sampling ceiling, also used in offers."""
+    live_max_concurrent_inference: int | None = None
+    """Current dispatch cap before optional sampling-lease limits. Missing on older workers."""
 
     jobs_completed: int = 0
     """Cumulative jobs this card has finished; the receiver derives jobs/hr from successive deltas."""

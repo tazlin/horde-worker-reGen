@@ -1236,6 +1236,13 @@ class InferenceScheduler:
         """
         return self._runtime_config.effective_max_threads
 
+    def card_thread_limit(self, card: CardRuntime) -> int:
+        """Return the live sampling limit for one card before an explicit lease slot cap."""
+        live = self._runtime_config.effective_max_threads
+        if not self._multi_gpu_routing_active:
+            return live
+        return card.live_thread_limit(base_threads=self._runtime_config.bridge_data.max_threads, live_threads=live)
+
     def worker_wide_concurrency_ceiling(self) -> int:
         """The number of jobs this worker may have sampling at once across every card it drives.
 
@@ -1252,11 +1259,7 @@ class InferenceScheduler:
         live_cap = self._runtime_config.effective_max_threads
         if not self._multi_gpu_routing_active:
             return live_cap
-        thread_delta = live_cap - self._runtime_config.bridge_data.max_threads
-        return sum(
-            max(1, min(card.max_concurrent_inference, card.config.max_threads + thread_delta))
-            for card in self._card_runtimes.values()
-        )
+        return sum(self.card_thread_limit(card) for card in self._card_runtimes.values())
 
     def _expected_sampling_seconds(
         self,
@@ -7800,7 +7803,7 @@ class InferenceScheduler:
             return max(1, in_scope)
 
         if card is not None:
-            concurrent_ceiling = card.max_concurrent_inference
+            concurrent_ceiling = self.card_thread_limit(card)
             process_ceiling = card.target_process_count
         else:
             concurrent_ceiling = self.worker_wide_concurrency_ceiling()
@@ -11999,7 +12002,7 @@ class InferenceScheduler:
         card = self._card_runtimes.get(device_index)
         if card is None:
             return False
-        return len(self._jobs_in_progress_on_card(device_index)) < card.max_concurrent_inference
+        return len(self._jobs_in_progress_on_card(device_index)) < self.card_thread_limit(card)
 
     def resident_process_for_job(
         self,
@@ -12287,7 +12290,7 @@ class InferenceScheduler:
             if device_index is None:
                 continue
             card = self._card_runtimes.get(device_index)
-            cap = card.max_concurrent_inference if card is not None else self._max_concurrent_inference_processes
+            cap = self.card_thread_limit(card) if card is not None else self._max_concurrent_inference_processes
             if self._process_map.card_inference_load(device_index) >= cap:
                 at_capacity.add(device_index)
         return frozenset(at_capacity)

@@ -95,6 +95,13 @@ def _contexts_cell(row: _CardRow) -> Text:
     return Text(f"{card.busy_contexts}/{card.loaded_contexts}▸{card.target_process_count}", style=style)
 
 
+def _max_jobs_cell(row: _CardRow) -> str:
+    """Show the live dispatch limit beside the provisioned ceiling when they differ."""
+    provisioned = row.card.max_concurrent_inference
+    live = row.card.live_max_concurrent_inference
+    return str(provisioned) if live is None or live == provisioned else f"{live}/{provisioned}"
+
+
 def _its_cell(row: _CardRow) -> str:
     """The it/s cell: the card's combined sampling rate across its busy processes."""
     return format_its(row.its_per_second)
@@ -182,7 +189,7 @@ _CARD_COLUMNS: list[ColumnSpec[_CardRow]] = [
     ColumnSpec("Procs", DensityTier.ESSENTIAL, _contexts_cell, justify="right", width=10, no_wrap=True),
     ColumnSpec("it/s", DensityTier.NORMAL, _its_cell, justify="right", width=9),
     ColumnSpec("Jobs/hr", DensityTier.NORMAL, _jobs_cell, min_width=12, no_wrap=True),
-    ColumnSpec("Max jobs", DensityTier.WIDE, lambda r: str(r.card.max_concurrent_inference), justify="right", width=8),
+    ColumnSpec("Max jobs", DensityTier.WIDE, _max_jobs_cell, justify="right", width=8),
     ColumnSpec("Duty", DensityTier.WIDE, _duty_cell, width=9, no_wrap=True),
     ColumnSpec("Residency", DensityTier.DETAILS, _residency_cell, min_width=18, no_wrap=True),
     ColumnSpec("Faults", DensityTier.DETAILS, _faults_cell, min_width=14, no_wrap=True),

@@ -129,6 +129,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     CardEarningWindowRestart,
     CardIntakeSample,
     CardSnapshot,
+    CardWorkloadSettings,
     DisaggStageRow,
     FeatureInfoRow,
     FeatureReadinessSummary,
@@ -2551,7 +2552,8 @@ class HordeWorkerProcessManager:
                 device_index=index,
                 slot_cap=per_card_concurrency[index].gpu_sampling_lease_slots,
                 tail_overlap=per_card_concurrency[index].gpu_sampling_lease_tail_overlap,
-                live_cap=lambda: self._runtime_config.effective_max_threads,
+                # Resolve the current runtime at grant time, since reload and resize replace entries.
+                live_cap=lambda index=index: self._inference_scheduler.card_thread_limit(card_runtimes[index]),
             )
             for index in device_indices
             if self.bridge_data.gpu_sampling_lease_enabled
@@ -8869,6 +8871,7 @@ class HordeWorkerProcessManager:
                     busy_contexts=busy_contexts,
                     target_process_count=card_runtime.target_process_count,
                     max_concurrent_inference=card_runtime.max_concurrent_inference,
+                    live_max_concurrent_inference=self._inference_scheduler.card_thread_limit(card_runtime),
                     jobs_completed=self._job_tracker.get_card_inference_results(fault_key),
                     residency_model=residency_model,
                     residency_phase=residency_phase,
@@ -9549,8 +9552,30 @@ class HordeWorkerProcessManager:
         change it as a reload does.
         """
         bridge_data = self.bridge_data
+        cards = sorted(self._card_runtimes.items())
+        models = tuple((index, tuple(sorted(set(effective_image_models(card.config))))) for index, card in cards)
         return CapacityWorkloadSettings(
-            num_models=len(bridge_data.image_models_to_load),
+            num_models=len(self._fleet_image_models()),
+            standby_job_when_busy=bridge_data.standby_job_when_busy,
+            card_models=models,
+            card_profiles=tuple(
+                CardWorkloadSettings(
+                    device_index=index,
+                    provisioned_threads=card.max_concurrent_inference,
+                    max_threads=card.config.max_threads,
+                    queue_size=card.config.queue_size,
+                    max_power=card.config.max_power,
+                    max_batch=card.config.max_batch,
+                    safety_on_gpu=card.config.safety_on_gpu,
+                    allow_img2img=card.config.allow_img2img,
+                    allow_inpainting=card.config.allow_inpainting,
+                    allow_lora=card.config.allow_lora,
+                    allow_controlnet=card.config.allow_controlnet,
+                    allow_sdxl_controlnet=card.config.allow_sdxl_controlnet,
+                    allow_post_processing=card.config.allow_post_processing,
+                )
+                for index, card in cards
+            ),
             max_power=bridge_data.max_power,
             max_threads=self.max_concurrent_inference_processes,
             queue_size=bridge_data.queue_size,

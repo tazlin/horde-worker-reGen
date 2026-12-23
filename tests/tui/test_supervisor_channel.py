@@ -18,6 +18,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     SUPERVISOR_PROTOCOL_VERSION,
     TEXT_BACKEND_PROCESS_ID,
     CapacityWorkloadSettings,
+    CardWorkloadSettings,
     DisaggStageRow,
     ModelPoolBenchRow,
     ModelPoolSeatReadiness,
@@ -959,6 +960,24 @@ def test_a_map_derived_row_is_never_external() -> None:
 
 def _capacity_workload_settings() -> CapacityWorkloadSettings:
     return CapacityWorkloadSettings(
+        card_profiles=(
+            CardWorkloadSettings(
+                device_index=0,
+                provisioned_threads=2,
+                max_threads=2,
+                queue_size=1,
+                max_power=8,
+                max_batch=1,
+                safety_on_gpu=False,
+                allow_img2img=True,
+                allow_inpainting=True,
+                allow_lora=False,
+                allow_controlnet=False,
+                allow_sdxl_controlnet=False,
+                allow_post_processing=True,
+            ),
+        ),
+        card_models=((0, ("A", "B", "C")),),
         num_models=3,
         max_power=8,
         max_threads=2,
@@ -987,7 +1006,7 @@ def _changed_value(current: object) -> object:
     if isinstance(current, int):
         return current + 1
     if isinstance(current, tuple):
-        return (*current, "strip_background")
+        return current[:-1]
     raise AssertionError(f"no change rule for {current!r}")
 
 

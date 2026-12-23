@@ -291,6 +291,16 @@ def test_intake_column_shows_each_cards_gate_and_figures() -> None:
     assert "no available lane, 1/2 jobs" in out
 
 
+def test_max_jobs_shows_the_live_limit_against_the_provisioned_ceiling() -> None:
+    """A lowered cap is visible and legacy rows with no live reading retain the old format."""
+    live = _card(0).model_copy(update={"live_max_concurrent_inference": 2, "max_concurrent_inference": 4})
+    legacy = _card(1).model_copy(update={"max_concurrent_inference": 3})
+    table = GpusView()._render_table(_snapshot([live, legacy]), detailed=False, available_width=240)
+    rendered = _render(table, width=240)
+    assert "2/4" in rendered
+    assert "/3" not in rendered
+
+
 def test_the_intake_column_is_left_out_where_no_card_reports_an_intake_state() -> None:
     """Without a per-card intake state the table keeps its columns and the widths at which they appear."""
     view = GpusView()

@@ -152,6 +152,8 @@ def join_words(words: list[str]) -> str:
 
 CAPACITY_SETTING_WORDS: dict[str, str] = {
     "num_models": "the number of models in `models_to_load`",
+    "card_models": "the image models configured on each card",
+    "card_profiles": "per-card capacity or feature settings",
     "alchemy_concurrent": "`alchemy_allow_concurrent`",
     "alchemy_forms": "`forms`",
     "whole_card_claim_always": "`whole_card_claim_policy`",

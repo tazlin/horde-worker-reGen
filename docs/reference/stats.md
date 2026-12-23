@@ -303,8 +303,11 @@ The file records the fingerprint of the capacity and workload settings that the 
 The settings are the dashboard's list in
 [Capacity and workload settings](../how-to/use-the-dashboard.md#capacity-and-workload-settings), reduced to one
 value by `capacity_workload_fingerprint`. Load discards the buckets of a file written under another fingerprint,
-and a file without one counts as another. The control loop compares the fingerprint once per tick, so a config
-reload and the supervisor's concurrency and capacity commands all restart the window. A restart drops the
+and a file without one counts as another. The first launch after upgrading from a version without
+standby and per-card settings in the fingerprint therefore starts a fresh window. Model comparisons
+and claim decisions need fresh observations before they can use those rates. The control loop compares
+the fingerprint once per tick. A reload or supervisor command restarts the window only when it changes
+the measured settings. A restart drops the
 retained buckets and adopts the new fingerprint. It does not touch the session totals behind the per-model
 rollups. One INFO line reports each restart that drops figures. LoRA work suspended by a download or a full
 disk does not restart the window. The read is

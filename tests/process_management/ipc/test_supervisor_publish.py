@@ -579,6 +579,32 @@ def test_a_concurrency_change_changes_the_fingerprint() -> None:
     assert _snapshot_fingerprint(manager) != before
 
 
+def test_reordered_or_skipped_models_keep_earnings_but_a_same_size_swap_restarts_them() -> None:
+    """Use configured model identities after literal skips, ignoring ordering and duplicates."""
+    manager = make_testable_process_manager(image_models_to_load=["A", "B"], image_models_to_skip=["C"])
+    before = _snapshot_fingerprint(manager)
+    manager.bridge_data.image_models_to_load = ["B", "C", "A", "A"]
+    assert _snapshot_fingerprint(manager) == before
+    manager.bridge_data.image_models_to_load = ["A", "D"]
+    assert _snapshot_fingerprint(manager) != before
+    manager._restart_card_earning_window_if_changed()
+    restart = manager._build_worker_state_snapshot().card_earning.last_restart
+    assert restart is not None and restart.changed_settings == ["card_models"]
+
+
+def test_standby_changes_the_same_window_as_the_dashboard_notice() -> None:
+    """Changing intake lookahead changes how much time the model has to earn on the card."""
+    manager = make_testable_process_manager(standby_job_when_busy=True)
+    before = _snapshot_fingerprint(manager)
+    manager.bridge_data.standby_job_when_busy = False
+    manager._restart_card_earning_window_if_changed()
+    snapshot = manager._build_worker_state_snapshot()
+    assert snapshot.config.config_fingerprint != before
+    assert snapshot.config.standby_job_when_busy is False
+    restart = snapshot.card_earning.last_restart
+    assert restart is not None and restart.changed_settings == ["standby_job_when_busy"]
+
+
 def test_a_workload_setting_changes_the_fingerprint() -> None:
     """A listed workload flag is part of the fingerprint."""
     manager = make_testable_process_manager()

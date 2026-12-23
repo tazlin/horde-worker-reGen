@@ -161,8 +161,17 @@ their sum:
   still hold every pop. The log has a line each time a card's pause of more than two seconds starts and ends. To
   let a paused card hold more work, raise that card's performance mode in `gpu_overrides`. To let a full
   card hold more jobs, raise its `queue_size`, which also starts one more inference process on that card.
-- The **concurrent-sampling ceiling** (how many jobs may sample at once across the whole worker) is the sum
-  of every card's `max_threads`. Eight cards at `max_threads: 1` run 8 concurrent jobs, not 1.
+- The worker's **concurrent-sampling ceiling** sums the cards' live limits. A supervisor adjustment
+  from a global `max_threads` of 2 to 1 subtracts one thread on every card. Cards configured for 1 and 4
+  therefore have limits of 1 and 3. Each card stays between one and its provisioned ceiling. A smaller
+  explicit `gpu_sampling_lease_slots` can further restrict grants. The GPUs tab shows live/provisioned
+  under **Max jobs** when they differ.
+- Pop requests advertise provisioned threads for the cards in the offer. The intake budget uses each
+  card's configured `max_threads` plus `queue_size`. Lowering concurrency leaves both unchanged.
+  A paused, drained capacity resize changes the chosen card's provisioned capacity and configured
+  thread count, and sets the live global cap to the largest provisioned card. Reloading the file
+  reapplies its thread settings within the new ceilings. Gates, lease slots and process targets
+  keep their resized capacities.
 - A model busy sampling on one card may be **loaded a second time onto an idle card** when queued demand
   warrants it; the VRAM budget and displacement guards still gate the load. The second copy goes to a card
   that can run it now: a card already serving the model and sitting at its `max_threads` ranks last, since a

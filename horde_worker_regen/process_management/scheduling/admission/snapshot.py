@@ -645,7 +645,13 @@ def build_scheduling_snapshot(
             arbiter_state=arbiter_state(key),
             whole_card_model=held_model,
             whole_card_phase=phase if held_model is not None else None,
-            max_concurrent_inference=runtime.max_concurrent_inference if runtime is not None else None,
+            max_concurrent_inference=(
+                runtime.live_thread_limit(
+                    base_threads=bridge_data.max_threads, live_threads=max_concurrent_inference_processes
+                )
+                if runtime is not None
+                else None
+            ),
             target_process_count=runtime.target_process_count if runtime is not None else None,
             config=runtime.config if runtime is not None else bridge_data,
             reserved_by_pid={

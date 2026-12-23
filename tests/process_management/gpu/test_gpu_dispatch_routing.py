@@ -52,9 +52,9 @@ from tests.process_management.conftest import (
 )
 
 
-def _card_config(*, models: list[str], max_pixels: int) -> Mock:
+def _card_config(*, models: list[str], max_pixels: int, max_threads: int = 1) -> Mock:
     """A per-card effective config mock with the fields the eligibility check reads."""
-    cfg = make_mock_bridge_data()
+    cfg = make_mock_bridge_data(max_threads=max_threads)
     cfg.image_models_to_load = models
     cfg.max_pixels = max_pixels
     cfg.nsfw = True  # keep the nsfw axis from excluding either card; resolution is the differentiator
@@ -108,13 +108,13 @@ def _two_cards(*, card0_max_pixels: int, card1_max_pixels: int, max_threads: int
     """
     rt0 = make_test_card_runtimes(
         device_indices=(0,),
-        config=_card_config(models=["stable_diffusion"], max_pixels=card0_max_pixels),
+        config=_card_config(models=["stable_diffusion"], max_pixels=card0_max_pixels, max_threads=max_threads),
         total_vram_mb=24576.0,
         max_concurrent_inference=max_threads,
     )
     rt1 = make_test_card_runtimes(
         device_indices=(1,),
-        config=_card_config(models=["stable_diffusion"], max_pixels=card1_max_pixels),
+        config=_card_config(models=["stable_diffusion"], max_pixels=card1_max_pixels, max_threads=max_threads),
         total_vram_mb=8192.0,
         max_concurrent_inference=max_threads,
     )
@@ -353,11 +353,16 @@ class TestPreloadCardPlacement:
         assert chosen is not None
         assert chosen.device_index == 1
 
-    async def test_sticky_prefers_a_serving_card_that_can_still_run_another_copy(self) -> None:
+    @pytest.mark.parametrize(("live_threads", "expected_device"), [(2, 0), (1, 1)])
+    async def test_sticky_prefers_a_serving_card_that_can_still_run_another_copy(
+        self,
+        live_threads: int,
+        expected_device: int,
+    ) -> None:
         """A card already serving the model wins the preload while it has spare sampling capacity.
 
         Its second lane can start the copy the moment it lands, so the sticky preference costs nothing and
-        keeps the model's copies together.
+        keeps the model's copies together. Lowering the live limit removes that spare slot.
         """
         process_map = ProcessMap(
             {
@@ -376,10 +381,11 @@ class TestPreloadCardPlacement:
             process_map=process_map,
             card_runtimes=_two_cards(card0_max_pixels=5_000_000, card1_max_pixels=5_000_000, max_threads=2),
         )
+        scheduler._runtime_config.set_effective_max_threads(live_threads)
         job = make_job_pop_response(model="stable_diffusion", width=512, height=512)
         chosen = await _preload_target(scheduler, job)
         assert chosen is not None
-        assert chosen.device_index == 0
+        assert chosen.device_index == expected_device
 
     async def test_a_serving_card_at_its_cap_ranks_last_for_a_second_copy(self) -> None:
         """With one sampling slot per card, the copy goes to a card that can run it, not beside the busy one.
@@ -549,7 +555,7 @@ class TestCardConfigTracksConfigReload:
     @staticmethod
     def _manager(**bridge_overrides: object) -> HordeWorkerProcessManager:
         """A manager whose reload path can be driven without a live download process."""
-        manager = make_testable_process_manager(**bridge_overrides)
+        manager = make_testable_process_manager(bridge_data=make_mock_bridge_data(**bridge_overrides))
         manager._process_lifecycle = Mock()  # pyrefly: ignore - a stub stands in for the lifecycle manager
         manager._download_coordinator._process_lifecycle = manager._process_lifecycle
         manager._download_coordinator.initial_download_requested = True
@@ -1409,6 +1415,7 @@ class TestDegradedRetryIsolation:
 
     def _mark_degraded(self, scheduler: InferenceScheduler, job: ImageGenerateJobPopResponse) -> None:
         """Flag ``job`` for the isolated retry the tracker grants after a resource failure."""
+        assert job.id_ is not None
         tracked = scheduler._job_tracker.get_tracked_job(job.id_)
         assert tracked is not None
         tracked.needs_degraded_dispatch = True
@@ -1923,6 +1930,7 @@ class TestEveryWithheldDispatchIsRecorded:
         scheduler.begin_scheduling_cycle()
         retry_job, sibling_job = await _queue(scheduler, "model_a", "model_b")
         await _seat(scheduler, sibling_job, sibling_lane)
+        assert retry_job.id_ is not None
         tracked = scheduler._job_tracker.get_tracked_job(retry_job.id_)
         assert tracked is not None
         tracked.needs_degraded_dispatch = True

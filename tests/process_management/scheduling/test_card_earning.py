@@ -433,6 +433,22 @@ class TestConfigurationWindow:
         assert rate.model_kudos_per_second == pytest.approx(12.0 / 30.0)
         assert rate.jobs == 1
 
+    def test_pre_profile_settings_validate_and_retained_rates_restart_once(self, tmp_path: Path) -> None:
+        """Settings without per-card evidence load, and only a matching card profile retains rates."""
+        old = SETTINGS.model_dump(exclude={"standby_job_when_busy", "card_profiles", "card_models"})
+        restored = CapacityWorkloadSettings.model_validate(old)
+        assert restored.card_profiles == () and restored.standby_job_when_busy
+        path = tmp_path / "card_earning.json"
+        _accumulator_with_one_job(path=path).save()
+        profile = restored.model_copy(update={"card_models": ((0, ("A", "B", "C")),)})
+        accumulator = _accumulator(path=path, settings=profile)
+        assert accumulator.rate(model="A", device_index=0).jobs == 0
+        accumulator.observe(BUCKET_START, {0: CardTick()})
+        accumulator.observe(BUCKET_START + 30.0, {0: CardTick(in_flight_models=("A",))})
+        accumulator.credit_finished_job(device_index=0, model="A", kudos=12.0)
+        accumulator.save()
+        assert _accumulator(path=path, settings=profile).rate(model="A", device_index=0).jobs == 1
+
     def test_a_file_loads_empty_under_another_fingerprint(self, tmp_path: Path, info_messages: list[str]) -> None:
         """A file written under other settings is discarded, and the restart is logged."""
         path = tmp_path / "card_earning.json"

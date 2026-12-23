@@ -44,12 +44,14 @@ def _two_cards(*, card0_max_concurrent: int, card1_max_concurrent: int) -> dict[
     """
     rt0 = make_test_card_runtimes(
         device_indices=(0,),
+        config=make_mock_bridge_data(max_threads=card0_max_concurrent),
         max_concurrent_inference=card0_max_concurrent,
         target_process_count=card0_max_concurrent + 1,
         total_vram_mb=24576.0,
     )
     rt1 = make_test_card_runtimes(
         device_indices=(1,),
+        config=make_mock_bridge_data(max_threads=card1_max_concurrent),
         max_concurrent_inference=card1_max_concurrent,
         target_process_count=card1_max_concurrent + 1,
         total_vram_mb=8192.0,
@@ -121,6 +123,15 @@ class TestPerCardConcurrencyCap:
         # The big card admits two concurrent jobs; the small card only one, even though they share a worker.
         assert scheduler._max_jobs_in_progress_allowed(card=cards[0]) == 2
         assert scheduler._max_jobs_in_progress_allowed(card=cards[1]) == 1
+
+    def test_live_reduction_limits_dispatch_without_reprovisioning(self) -> None:
+        """The live delta lowers the larger card and leaves the smaller card at its floor."""
+        cards = _two_cards(card0_max_concurrent=2, card1_max_concurrent=1)
+        scheduler = _make_scheduler(card_runtimes=cards)
+        scheduler._runtime_config.set_effective_max_threads(1)
+        assert [scheduler._max_jobs_in_progress_allowed(card=card) for card in cards.values()] == [1, 1]
+        assert scheduler.worker_wide_concurrency_ceiling() == 2
+        assert cards[0].max_concurrent_inference == 2
 
     def test_global_path_matches_worker_wide_ceiling(self) -> None:
         """Passing no card keeps the worker-wide ceiling: the byte-identical single-GPU path."""
