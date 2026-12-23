@@ -163,16 +163,21 @@ class PopThrottler:
             return True
 
         elapsed = self._clock() - self._job_tracker._triggered_max_pending_megapixelsteps_time
-        if elapsed <= seconds_to_wait:
-            return True
+        return elapsed < seconds_to_wait
 
-        self._job_tracker.reset_megapixelstep_trigger()
-        logger.debug(
-            f"The megapixelstep pause of {round(seconds_to_wait, 2)} seconds elapsed, resuming job pops "
-            f"(pending megapixelsteps: {self._job_tracker.get_pending_megapixelsteps()}, "
-            f"max: {self._job_tracker._max_pending_megapixelsteps})",
-        )
-        return False
+    def finish_worker_pause(self) -> None:
+        """Consume the worker-wide turn only on transmission, or discard it after a scope change."""
+        if self._job_tracker._triggered_max_pending_megapixelsteps:
+            self._job_tracker.reset_megapixelstep_trigger()
+            logger.debug("The megapixelstep pause ended, resuming job pops.")
+
+    def set_intake_scope(self, *, per_card: bool) -> None:
+        """Discard timers belonging to a previous configuration's inactive scope."""
+        if per_card:
+            self.finish_worker_pause()
+        else:
+            for card in tuple(self._card_pause_started):
+                self.finish_card_pause(card)
 
     def megapixelstep_wait_remaining(self, bridge_data: reGenBridgeData, *, now: float) -> float | None:
         """Seconds the megapixelstep pause is still holding pops, or None when it is not engaged.
@@ -202,7 +207,7 @@ class PopThrottler:
         The rules are the same, read from the card's figures. The card is not paused while its queue size is
         above zero and it does not hold a standby job. Over its budget, a pause starts and runs for a time
         computed from the card's pending megapixelsteps and the card's effective config. When the pause
-        elapses, one call returns False and clears the timer, so one cycle may pop with the card open.
+        elapses, the card remains open until a request is sent for it.
 
         Args:
             card: The card's device index.
@@ -217,7 +222,7 @@ class PopThrottler:
             standby_jobs=standby_jobs,
             config=config,
         ):
-            self._card_pause_started.pop(card, None)
+            self.finish_card_pause(card)
             return False
         seconds_to_wait = self._megapixelstep_wait_seconds(pending, config)
         started = self._card_pause_started.get(card)
@@ -230,13 +235,16 @@ class PopThrottler:
                     f"budget {budget}).",
                 )
             return True
+        return self._clock() - started < seconds_to_wait
+
+    def finish_card_pause(self, card: int) -> None:
+        """Close a pause when the backlog drains or the card uses its turn."""
+        started = self._card_pause_started.pop(card, None)
+        if started is None:
+            return
         elapsed = self._clock() - started
-        if elapsed <= seconds_to_wait:
-            return True
-        self._card_pause_started.pop(card, None)
         if elapsed > _CARD_PAUSE_LOG_FLOOR_SECONDS:
             logger.info(f"Job pops for card {card} resume after a {round(elapsed, 2)} second megapixelstep pause.")
-        return False
 
     @staticmethod
     def card_megapixelstep_pause_applies(

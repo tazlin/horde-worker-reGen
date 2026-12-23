@@ -28,7 +28,7 @@ from horde_worker_regen.capabilities import enabled_workloads
 from horde_worker_regen.process_management.config.runtime_config import RuntimeConfig
 from horde_worker_regen.process_management.config.worker_state import PopGate, WorkerState
 from horde_worker_regen.process_management.gpu.card_runtime import safety_permitted_card_indices
-from horde_worker_regen.process_management.gpu.gpu_eligibility import eligible_card_indices_for
+from horde_worker_regen.process_management.gpu.gpu_eligibility import held_job_eligibility
 from horde_worker_regen.process_management.gpu.gpu_pop_shaping import (
     AdvertisedCapabilities,
     CardIntakeLoad,
@@ -88,7 +88,6 @@ from horde_worker_regen.process_management.resources.model_serviceability import
 )
 from horde_worker_regen.process_management.resources.resource_budget import (
     is_model_locally_unservable_for,
-    predict_job_weight_mb,
 )
 from horde_worker_regen.process_management.scheduling.governance.whole_card import (
     WholeCardPopClaim,
@@ -300,13 +299,12 @@ def _select_models_for_pop(
             free_models = {
                 process.loaded_horde_model_name
                 for process in process_map.values()
-                if not process.is_process_busy() and process.loaded_horde_model_name is not None
+                if not process.is_process_busy()
+                and process.loaded_horde_model_name is not None
+                and (not card_runtimes or process.device_index in card_runtimes)
             }
-            if len(loaded_models) >= 1:
-                # free_models may be empty when all inference processes are
-                # busy; in that case no pop occurs (intentional: there is
-                # no process available to accept a new job).
-                models = free_models
+            # A standby request may have no idle resident. Keep the eligible offer in that case.
+            models = (models & free_models) or models
             logger.debug(f"Sticky models: popping only {models}")
             if len(configured) > 10:
                 logger.warning(
@@ -464,6 +462,20 @@ _POP_ROUND_TRIP_SMOOTHING = 0.2
 
 
 @dataclasses.dataclass(frozen=True)
+class _CardIntake:
+    """One view of capacity shared by the admission gates and their read-only projections."""
+
+    loads: dict[int, CardIntakeLoad]
+    eligible: list[set[int]]
+    due: frozenset[int]
+    occupied: frozenset[int]
+
+    @property
+    def allowance(self) -> int:
+        return len(self.due | self.occupied)
+
+
+@dataclasses.dataclass(frozen=True)
 class CardIntakeStatus:
     """Represents one card's intake state on a worker that counts intake per card."""
 
@@ -474,7 +486,8 @@ class CardIntakeStatus:
     job_budget: int
     megapixelsteps: int
     megapixelstep_budget: int
-    pause_remaining_seconds: float | None
+    standby_due: bool = False
+    pause_remaining_seconds: float | None = None
     """Seconds left of the card's megapixelstep pause, or None while the card is not paused."""
 
 
@@ -767,6 +780,8 @@ class JobPopper:
         self._lane_free_estimate = lane_free_estimate
         self._pop_round_trip_seconds: float | None = None
         self._standby_pop_logged = False
+        self._standby_requests: dict[int, str] = {}
+        self._standby_prioritized: set[int] = set()
         self._per_card_intake_logged = False
 
         self._max_inference_processes = max_inference_processes
@@ -858,7 +873,9 @@ class JobPopper:
             return 0.5
         return max(0.0, min(1.0, float(raw)))
 
-    def _targeted_under_fed_card(self, bridge_data: reGenBridgeData) -> int | None:
+    def _targeted_under_fed_card(
+        self, bridge_data: reGenBridgeData, eligible: list[set[int]] | None = None
+    ) -> int | None:
         """The under-fed card this pop should be scoped to, or None for the topology's normal strategy.
 
         Computes, for every held job (queued, including those already in flight), which cards could serve it,
@@ -872,7 +889,7 @@ class JobPopper:
         if not held_jobs:
             return None
         return under_fed_card(
-            self._eligible_cards_of_held_jobs(),
+            self._eligible_cards_of_held_jobs() if eligible is None else eligible,
             self._card_runtimes.keys(),
             balance_threshold=self._gpu_pop_balance_threshold(bridge_data),
         )
@@ -885,21 +902,12 @@ class JobPopper:
         if self._model_metadata is None:
             return []
         reserved_by_card = self._fixed_reserved_vram_mb_by_card()
-        eligible_sets: list[set[int]] = []
-        for job in self._job_tracker.jobs_pending_inference:
-            baseline = self._model_metadata.get_baseline(job.model) if job.model is not None else None
-            baseline_value = baseline.value if isinstance(baseline, KNOWN_IMAGE_GENERATION_BASELINE) else baseline
-            weight_mb = predict_job_weight_mb(job, baseline)
-            eligible_sets.append(
-                eligible_card_indices_for(
-                    job,
-                    self._card_runtimes,
-                    baseline=baseline_value,
-                    weight_mb=weight_mb,
-                    fixed_reserved_vram_mb_by_card=reserved_by_card,
-                ),
-            )
-        return eligible_sets
+        return [
+            held_job_eligibility(
+                job, self._card_runtimes, self._model_metadata, reserved_by_card
+            ).eligible_card_indices
+            for job in self._job_tracker.jobs_pending_inference
+        ]
 
     @property
     def _per_card_intake(self) -> bool:
@@ -918,7 +926,7 @@ class JobPopper:
             and requires_card_scoped_pops(self._card_runtimes)
         )
 
-    def _card_intake_loads(self) -> dict[int, CardIntakeLoad]:
+    def _card_intake_loads(self, eligible_sets: list[set[int]] | None = None) -> dict[int, CardIntakeLoad]:
         """Return the held work charged to each card (see ``gpu_pop_shaping.card_intake_loads``)."""
         tracker = self._job_tracker
         in_progress = tracker.jobs_in_progress
@@ -926,6 +934,8 @@ class JobPopper:
         for process in self._process_map.get_inference_processes():
             if process.loaded_horde_model_name is not None:
                 cards_holding.setdefault(process.loaded_horde_model_name, set()).add(process.device_index)
+        if eligible_sets is None:
+            eligible_sets = self._eligible_cards_of_held_jobs()
         held = [
             HeldJobIntake(
                 # Dispatch prefers a lane that holds the job's model, so a job that several cards can run is
@@ -936,7 +946,7 @@ class JobPopper:
                 megapixelsteps=get_single_job_magnitude(job),
                 dispatchable=job not in in_progress and not tracker.job_requires_aux_preparation(job),
             )
-            for job, eligible in zip(tracker.jobs_pending_inference, self._eligible_cards_of_held_jobs(), strict=True)
+            for job, eligible in zip(tracker.jobs_pending_inference, eligible_sets, strict=True)
         ]
         first_card = min(self._card_runtimes)
         submit_charge: dict[int, int] = {}
@@ -1004,6 +1014,21 @@ class JobPopper:
         return frozenset(
             card for card, load in loads.items() if self._standby_job_due(card, waiting_jobs=load.waiting_jobs)
         )
+
+    def _card_intake(self) -> _CardIntake:
+        eligible = self._eligible_cards_of_held_jobs()
+        loads = self._card_intake_loads(eligible)
+        due = self._cards_due_a_standby_job(loads)
+        tracker = self._job_tracker
+        waiting = {str(job.id_) for job in tracker.jobs_pending_inference if job not in tracker.jobs_in_progress}
+        # Only an accepted standby that still waits above its card's ordinary depth gets credit.
+        # A shared model may have been charged elsewhere. Never turn that into a second allowance.
+        occupied = frozenset(
+            card
+            for card, job_id in self._standby_requests.items()
+            if card in loads and job_id in waiting and loads[card].jobs > self._card_job_budget(card)
+        )
+        return _CardIntake(loads, eligible, due, occupied)
 
     def _card_job_budget(self, card: int) -> int:
         """Return one card's intake budget in jobs, its running jobs included."""
@@ -1724,27 +1749,17 @@ class JobPopper:
     def megapixelstep_wait_remaining(self, bridge_data: reGenBridgeData, *, now: float) -> float | None:
         """Seconds the megapixelstep wait is still holding pops, or None when it is not engaged.
 
-        With per-card intake the wait holds pops only while every card is paused, and it then lasts until the
-        first card's pause ends. While one card is not paused, the wait is not engaged, even when another gate
-        holds that card.
+        Only cards with room and an available lane participate in the pause decision.
         """
         if not self._per_card_intake:
             return self._pop_throttler.megapixelstep_wait_remaining(bridge_data, now=now)
-        loads = self._card_intake_loads()
-        remaining = [
-            seconds
-            for card, runtime in self._card_runtimes.items()
-            if (
-                seconds := self._pop_throttler.card_megapixelstep_wait_remaining(
-                    card,
-                    pending=loads[card].megapixelsteps,
-                    config=runtime.config,
-                    now=now,
-                )
-            )
-            is not None
-        ]
-        return min(remaining) if len(remaining) == len(self._card_runtimes) else None
+        status = self.card_intake_status(now=now)
+        if any(card.gate is None for card in status.values()):
+            return None
+        return min(
+            (card.pause_remaining_seconds for card in status.values() if card.pause_remaining_seconds is not None),
+            default=None,
+        )
 
     def card_intake_status(self, *, now: float) -> dict[int, CardIntakeStatus]:
         """Return each card's intake state for the dashboard, or an empty dict without per-card intake.
@@ -1755,14 +1770,18 @@ class JobPopper:
         """
         if not self._per_card_intake:
             return {}
-        loads = self._card_intake_loads()
-        gates = self._card_intake_gates(extra_allowance=0, megapixelstep_wait=False, loads=loads)
+        intake = self._card_intake()
+        loads = intake.loads
+        idle_fill = self._state.wants_idle_fill_candidate
+        gates = self._card_intake_gates(
+            extra_allowance=int(idle_fill), megapixelstep_wait=False, loads=loads, standby_cards=intake.due
+        )
         budgets = self._job_tracker.card_megapixelstep_budgets
         status: dict[int, CardIntakeStatus] = {}
         for card, runtime in self._card_runtimes.items():
             gate = gates[card]
             remaining: float | None = None
-            if gate is None:
+            if gate is None and card not in intake.due and not idle_fill:
                 remaining = self._pop_throttler.card_megapixelstep_wait_remaining(
                     card,
                     pending=loads[card].megapixelsteps,
@@ -1779,6 +1798,7 @@ class JobPopper:
                 if remaining is not None:
                     gate = PopGate.MEGAPIXELSTEP_WAIT
             status[card] = CardIntakeStatus(
+                standby_due=card in intake.due,
                 gate=str(gate) if gate is not None else None,
                 jobs=loads[card].jobs,
                 job_budget=self._card_job_budget(card),
@@ -2506,6 +2526,8 @@ class JobPopper:
         card_loads: dict[int, CardIntakeLoad] = {}
         standby_cards: frozenset[int] = frozenset()
         standby_due = False
+        eligible_sets = None
+        self._pop_throttler.set_intake_scope(per_card=per_card_intake)
         if per_card_intake:
             if not self._per_card_intake_logged:
                 self._per_card_intake_logged = True
@@ -2513,15 +2535,19 @@ class JobPopper:
                     "Intake is counted per card. Each card's queue_size and megapixelstep budget count only the "
                     "jobs charged to that card, so one card's queue does not hold the pops for another card.",
                 )
-            card_loads = self._card_intake_loads()
-            standby_cards = self._cards_due_a_standby_job(card_loads)
+            intake = self._card_intake()
+            eligible_sets = intake.eligible
+            card_loads = intake.loads
+            standby_cards = intake.due
+            standby_allowance = intake.allowance
+            self._standby_prioritized.intersection_update(standby_cards)
         else:
             tracker = self._job_tracker
             standby_due = self._standby_job_due(
                 None,
                 waiting_jobs=len(tracker.jobs_pending_inference) - len(tracker.jobs_in_progress),
             )
-        standby_allowance = len(standby_cards) + (1 if standby_due else 0)
+            standby_allowance = int(standby_due)
 
         # Admit one extra job past the configured depth when an idle-fill is wanted: that job is expected to
         # leave the queue immediately for the idle sibling, so bounding the relaxation to a single slot keeps
@@ -2651,14 +2677,18 @@ class JobPopper:
         # only by other cards), scope THIS pop to the under-fed card's capabilities. When no card is under-fed,
         # heterogeneous plans still rotate card-scoped offers; only equivalent profiles are safe to union.
         if advertised is not None:
-            target_card = self._targeted_under_fed_card(bridge_data)
+            target_card = self._targeted_under_fed_card(bridge_data, eligible_sets)
             target_reason = "queue imbalance"
             if target_card is not None and open_cards is not None and target_card not in open_cards:
                 # The under-fed card's intake is held, so the pop does not target it.
                 target_card = None
-            if target_card is None and standby_cards:
-                # The standby job is timed against a running job's end, so a due card goes ahead of the rotation.
-                target_card = min(standby_cards)
+            # Prioritize a deadline once. Repeated empty or withheld offers must leave turns
+            # for idle siblings even if a sampler stops advancing near its final step.
+            if target_card in self._standby_prioritized:
+                target_card = None
+            fresh = standby_cards - self._standby_prioritized
+            if target_card is None and fresh:
+                target_card = self._next_card_scoped_pop(set(fresh))
                 target_reason = "a standby job"
             if target_card is None and requires_card_scoped_pops(self._card_runtimes):
                 target_card = self._next_card_scoped_pop(open_cards)
@@ -2677,9 +2707,7 @@ class JobPopper:
                     "only combinations supported by that card.",
                 )
                 if target_card in standby_cards:
-                    self._log_standby_pop(target_card)
-        if standby_due:
-            self._log_standby_pop(None)
+                    self._standby_prioritized.add(target_card)
 
         models = _select_models_for_pop(
             bridge_data,
@@ -2936,6 +2964,12 @@ class JobPopper:
             # bring back a job. The pop frequency gate reads the same stamp, so it measures from the last sent
             # request.
             self._state.last_job_pop_time = self._clock()
+            if target_card is not None and per_card_intake:
+                self._pop_throttler.finish_card_pause(target_card)
+            elif not per_card_intake:
+                self._pop_throttler.finish_worker_pause()
+            if standby_due or target_card in standby_cards:
+                self._log_standby_pop(target_card if per_card_intake else None)
 
             if self._dry_run_skip_api:
                 if self._canned_job_source is None:
@@ -3026,6 +3060,8 @@ class JobPopper:
             self._report_pool_pop_outcome(pool_lane, popped_model=None)
             return
 
+        if target_card is not None and target_card in standby_cards:
+            self._standby_requests[target_card] = str(job_pop_response.id_)
         self._note_whole_card_pop_outcome(pop_claim, served=True)
         self._note_paced_pop_outcome(popped_model=job_pop_response.model)
         if self._state.last_pop_maintenance_mode:

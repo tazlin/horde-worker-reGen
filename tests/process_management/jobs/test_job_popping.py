@@ -4130,7 +4130,63 @@ class TestPerCardIntake:
         scoped = [message for message in messages if message.startswith("Card-scoped pop: selecting card")]
         assert session.submit_request.await_count == 2
         assert len(scoped) == 2
-        assert all("selecting card 0 due to a standby job" in message for message in scoped)
+        assert "selecting card 0 due to a standby job" in scoped[0]
+        assert "selecting card 1" in scoped[1], "an unsuccessful priority attempt yields to the idle sibling"
+
+    @pytest.mark.parametrize("sibling_finishes", [False, True])
+    async def test_two_busy_cards_each_receive_one_standby(self, *, sibling_finishes: bool) -> None:
+        """One accepted standby does not consume its sibling's allowance or open a third slot."""
+        tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=0, job_tracker=tracker, session=session, card_budgets={0: 15, 1: 15}
+        )
+        popper._card_runtimes[1].config.queue_size = 0
+        jobs = [make_job_pop_response(model=name) for name in ("large-model", "small-model")]
+        await self._hold_jobs_past_the_warm_up(tracker, jobs)
+        for card, job in enumerate(jobs):
+            await tracker.mark_inference_started(job, device_index=card)
+            lane = popper._process_map[card]
+            lane.last_process_state = HordeProcessState.INFERENCE_STARTING
+            lane.loaded_horde_model_name = job.model
+        popper._lane_free_estimate = lambda _card: 1.0
+        session.submit_request.side_effect = [
+            make_job_pop_response(model="small-model"),
+            make_job_pop_response(model="large-model"),
+        ]
+        for cycle, due in enumerate(({0, 1}, set() if sibling_finishes else {0}, set())):
+            if cycle == 1 and sibling_finishes:
+                # A regular request on a newly idle sibling must still have room.
+                await tracker.queue_for_safety(Mock(sdk_api_job_info=jobs[0]))
+                popper._process_map[0].last_process_state = HordeProcessState.WAITING_FOR_JOB
+            status = popper.card_intake_status(now=popper._clock())
+            assert {i for i, row in status.items() if row.standby_due} == due
+            available = {0} if cycle == 1 and sibling_finishes else due
+            assert {i for i, row in status.items() if row.gate is None} == available
+            await popper.api_job_pop(urgent=True)
+        assert session.submit_request.await_count == 2
+        assert len(tracker.jobs_pending_inference) == (3 if sibling_finishes else 4)
+        assert popper._state.last_pop_gate == "queue_full"
+        assert popper._card_intake().occupied == ({1} if sibling_finishes else {0, 1})
+        for job in tracker.jobs_pending_inference:
+            if job not in tracker.jobs_in_progress:
+                assert await tracker.drop_pending_inference(job)
+        assert not popper._card_intake().occupied
+
+    async def test_mixed_busy_and_paused_reports_the_active_countdown(self) -> None:
+        """A busy sibling cannot hide the pause on the only available lane."""
+        tracker = JobTracker()
+        popper = self._two_card_popper(
+            large_card_queue_size=2, job_tracker=tracker, session=self._session(), card_budgets={0: 15, 1: 15}
+        )
+        popper._process_map[1].last_process_state = HordeProcessState.INFERENCE_STARTING
+        jobs = [make_job_pop_response(model="large-model", width=1024, height=1024, ddim_steps=25) for _ in range(2)]
+        await self._hold_jobs_past_the_warm_up(tracker, jobs)
+        await popper.api_job_pop(urgent=True)
+        assert popper._state.last_pop_gate == "megapixelstep_wait"
+        now = popper._clock()
+        remaining = popper.megapixelstep_wait_remaining(popper._runtime_config.bridge_data, now=now)
+        assert remaining is not None and remaining == popper.card_intake_status(now=now)[0].pause_remaining_seconds
 
     async def test_the_worker_wide_wait_is_not_engaged_while_one_card_is_open(self) -> None:
         """With one card paused and the other open, pops still go out, so the worker-wide reading is None."""
@@ -4194,6 +4250,38 @@ class TestPerCardIntake:
         await popper.api_job_pop(urgent=True)
 
         assert session.submit_request.call_count == 0
+        assert popper._state.last_pop_gate == "megapixelstep_wait"
+
+    async def test_expired_pauses_survive_frequency_hold_and_another_cards_turn(self) -> None:
+        """Both cards get one transmission after simultaneous pauses, even after a rate hold."""
+        tracker = JobTracker()
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=2, job_tracker=tracker, session=session, card_budgets={0: 15, 1: 15}
+        )
+        now = [90000.0]
+        popper._clock = popper._pop_throttler._clock = lambda: now[0]
+        jobs = [
+            make_job_pop_response(model=name, width=1024, height=1024, ddim_steps=30)
+            for name in ("large-model", "large-model", "small-model", "small-model")
+        ]
+        await self._hold_jobs_past_the_warm_up(tracker, jobs)
+        await popper.api_job_pop(urgent=True)
+        assert popper._state.last_pop_gate == "megapixelstep_wait"
+        now[0] += 1000
+        popper._state.last_job_pop_time = now[0]
+        await popper.api_job_pop(urgent=False)
+        assert popper._state.last_pop_gate == "pop_frequency_gate"
+        assert not session.submit_request.await_count
+        await popper.api_job_pop(urgent=True)
+        assert popper._state.last_pop_gate == "no_eligible_models", "two jobs reach the cold model cap"
+        # Resident copies lift the per-model cap to three without changing the charged jobs.
+        popper._process_map[0].loaded_horde_model_name = "large-model"
+        popper._process_map[1].loaded_horde_model_name = "small-model"
+        for _ in range(2):
+            await popper.api_job_pop(urgent=True)
+        assert session.submit_request.await_count == 2
+        await popper.api_job_pop(urgent=True)
         assert popper._state.last_pop_gate == "megapixelstep_wait"
 
     def test_one_card_keeps_the_worker_wide_gates(self) -> None:

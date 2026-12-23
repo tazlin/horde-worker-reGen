@@ -23,7 +23,7 @@ from horde_worker_regen.process_management.config.worker_state import WorkerStat
 from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime, safety_permitted_card_indices
 from horde_worker_regen.process_management.gpu.gpu_eligibility import (
     CardEligibilityVerdict,
-    card_eligibility_for,
+    held_job_eligibility,
 )
 from horde_worker_regen.process_management.ipc.action_ledger import LedgerEventType
 from horde_worker_regen.process_management.ipc.messages import (
@@ -11912,15 +11912,8 @@ class InferenceScheduler:
 
     def _card_eligibility(self, job: ImageGenerateJobPopResponse) -> CardEligibilityVerdict:
         """Return exact per-card reasons behind the routing verdict for ``job``."""
-        baseline = self._model_metadata.get_baseline(job.model) if job.model is not None else None
-        baseline_value = baseline.value if isinstance(baseline, KNOWN_IMAGE_GENERATION_BASELINE) else baseline
-        weight_mb = predict_job_weight_mb(job, baseline)
-        return card_eligibility_for(
-            job,
-            self._card_runtimes,
-            baseline=baseline_value,
-            weight_mb=weight_mb,
-            fixed_reserved_vram_mb_by_card=self.fixed_reserved_vram_mb_by_card(),
+        return held_job_eligibility(
+            job, self._card_runtimes, self._model_metadata, self.fixed_reserved_vram_mb_by_card()
         )
 
     def fixed_reserved_vram_mb_by_card(self) -> dict[int, float]:

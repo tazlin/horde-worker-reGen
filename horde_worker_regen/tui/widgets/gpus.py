@@ -138,6 +138,8 @@ def card_intake_text(card: CardSnapshot) -> Text:
     if not card.intake_counted_per_card:
         return Text("-", style="grey50")
     held = f"{card.intake_jobs}/{card.intake_job_budget} jobs"
+    if card.intake_standby_due:
+        return Text(f"standby due, {held}", style="green")
     if card.intake_gate == "megapixelstep_wait":
         remaining = card.intake_pause_remaining_seconds
         seconds = f" {remaining:.0f}s" if remaining is not None else ""
@@ -148,7 +150,7 @@ def card_intake_text(card: CardSnapshot) -> Text:
     if card.intake_gate == "queue_full":
         return Text(f"full, {held}", style="yellow")
     if card.intake_gate == "no_inference_process":
-        return Text(f"all processes busy, {held}", style="grey70")
+        return Text(f"no available lane, {held}", style="grey70")
     return Text(f"open, {held}", style="green")
 
 

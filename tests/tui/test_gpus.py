@@ -237,6 +237,15 @@ def test_per_card_health_summarizes_a_healthy_fleet() -> None:
     assert "2 cards healthy" in summary[0].detail
 
 
+def test_due_standby_is_visible_at_normal_capacity() -> None:
+    """At the normal cap, standby admission should still be visible."""
+    card = _card(0).model_copy(
+        update={"intake_counted_per_card": True, "intake_jobs": 1, "intake_job_budget": 1, "intake_standby_due": True}
+    )
+    table = GpusView()._render_table(_snapshot([card]), detailed=False, available_width=240)
+    assert "standby due, 1/1 jobs" in _render(table, width=240)
+
+
 def test_intake_column_shows_each_cards_gate_and_figures() -> None:
     """On a worker that counts intake per card, the Intake column gives each card's state and the figures behind it."""
     feeding = _card(0).model_copy(
@@ -279,7 +288,7 @@ def test_intake_column_shows_each_cards_gate_and_figures() -> None:
     assert "open, 1/3 jobs" in out
     assert "paused 12s, 52/15 megapixelsteps" in out
     assert "full, 1/1 jobs" in out
-    assert "all processes busy, 1/2 jobs" in out
+    assert "no available lane, 1/2 jobs" in out
 
 
 def test_the_intake_column_is_left_out_where_no_card_reports_an_intake_state() -> None:

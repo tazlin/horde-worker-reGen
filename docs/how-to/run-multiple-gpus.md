@@ -150,7 +150,7 @@ their sum:
   [the standby job](../explanation/performance_and_backpressure.md#the-standby-job)).
 - Where the cards differ, the GPUs tab's **Intake** column shows each card's state at every level,
   when the tab is wide enough: `open` or `full` with the jobs held against the card's job
-  budget, `all processes busy`, or `paused` with the seconds left and the card's megapixelsteps against
+  budget, `standby due` when the next job can be requested early, `no available lane`, or `paused` with the seconds left and the card's megapixelsteps against
   its megapixelstep budget. `open` means that no per-card gate holds the card. A worker-wide gate can
   still hold every pop. The log has a line each time a card's pause of more than two seconds starts and ends. To
   let a paused card hold more work, raise that card's performance mode in `gpu_overrides`. To let a full

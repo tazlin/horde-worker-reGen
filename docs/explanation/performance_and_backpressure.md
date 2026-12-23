@@ -112,6 +112,10 @@ after the process frees.
 
 On cards with different profiles the rule applies per card, and the pop is
 scoped to a due card unless the queue imbalance already targets another card.
+Each due card gets one priority selection. Repeated attempts join the rotation so an empty
+offer leaves turns for idle siblings. A standby job waiting above the normal depth keeps
+its slot in the summed limit until dispatch or removal. A stickiness roll can only narrow
+the eligible offer to idle copies in scope. With none available the eligible offer stands.
 On one card, or on cards with equal profiles,
 it applies to the whole worker. The first standby request of a session logs
 `Requesting a standby job` at INFO and later ones log at DEBUG. The dashboard's
@@ -126,8 +130,8 @@ pending jobs; when that sum exceeds a threshold,
 [`PopThrottler`][horde_worker_regen.process_management.scheduling.pop_throttler.PopThrottler] pauses popping
 for a set time. The pause is a timer and does not wait for the backlog to drain. On every pop check the
 pause length is recomputed from the current sum, and popping resumes once the time since the pause began
-exceeds it, whatever the sum is then. If the sum is still over the threshold, the next check starts a new
-pause. The threshold is **not** a config field; each driven
+reaches it. A frequency hold or a request for a different card leaves that turn available.
+After a request goes out, a fresh pause can start if the backlog is still over budget. The threshold is **not** a config field; each driven
 card contributes its effective performance mode's figure, `15` (normal), `60`
 (`moderate_performance_mode`), or `80` (`high_performance_mode`), and the
 worker-wide threshold is the sum. A single card with no overrides keeps the flat figure.
@@ -140,7 +144,7 @@ the card running it. A waiting job is charged to the least-filled eligible card 
 a lane, since dispatch prefers a lane that holds the model, and otherwise to the least-filled
 eligible card. Each card has a separate pause timer, standby rule (read from the card's `queue_size`)
 and pause length (read from the card's `max_threads` and performance mode). The summed job budget
-stays the cap on the whole queue. Below it, a pop cycle ends at one of these gates only when every
+caps the whole queue with the standby and idle-fill allowances described above. Below it, a pop cycle ends at one of these gates only when every
 card is held, and otherwise the pop is scoped to an open card, so the work charged to one card does
 not pause the pops for another. One card, and cards with equal profiles, use the worker-wide form.
 Cards with equal profiles share one union offer, which cannot be scoped to the card that has room.

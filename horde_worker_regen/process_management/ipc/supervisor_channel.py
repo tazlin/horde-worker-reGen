@@ -935,6 +935,7 @@ class CardIntakeSample(BaseModel):
     ``megapixelstep_wait``), or None when a per-card gate does not hold it."""
     jobs: int = 0
     """The held jobs charged to the card, running jobs included."""
+    standby_due: bool = False
     job_budget: int = 0
     megapixelsteps: int = 0
     megapixelstep_budget: int = 0
@@ -1616,6 +1617,7 @@ class CardSnapshot(BaseModel):
     intake_counted_per_card: bool = False
     """Whether the worker counts intake per card, which it does on cards with different profiles when model
     metadata and per-card megapixelstep budgets are set. The intake fields below are set only then."""
+    intake_standby_due: bool = False
     intake_gate: str | None = None
     """The per-card pop gate that holds this card's intake (``queue_full``, ``no_inference_process`` or
     ``megapixelstep_wait``), or None when a per-card gate does not hold it. A worker-wide gate can still hold

@@ -271,6 +271,25 @@ class TestStickyModels:
         for model in result:
             assert model in {"model_a"}
 
+    def test_stickiness_cannot_restore_an_excluded_model_or_block_standby(self) -> None:
+        """Even forced stickiness leaves a valid offer without an eligible free copy."""
+        from horde_worker_regen.process_management.ipc.messages import HordeProcessState
+
+        config = make_mock_bridge_data(image_models_to_load=["a", "b", "excluded"], horde_model_stickiness=1.0)
+        for model, state in [
+            ("excluded", HordeProcessState.WAITING_FOR_JOB),
+            ("a", HordeProcessState.INFERENCE_STARTING),
+        ]:
+            process = make_mock_process_info(0, model_name=model, state=state)
+            assert _select_models_for_pop(
+                config,
+                ProcessMap({0: process}),
+                JobTracker(),
+                max_inference_processes=1,
+                configured_models={"a", "b"},
+                last_pop_had_no_jobs=False,
+            ) == {"a", "b"}
+
     def test_stickiness_superseded_by_enabled_pool(self) -> None:
         """With the fixed pool enabled, even stickiness=1.0 never narrows: the pool lanes own narrowing."""
         from horde_worker_regen.bridge_data.data_model import ModelPoolConfig

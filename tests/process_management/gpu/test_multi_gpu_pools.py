@@ -185,7 +185,9 @@ class TestCardIntakeSnapshot:
             megapixelstep_budget=15,
             pause_remaining_seconds=12.5,
         )
-        feeding = dataclasses.replace(paused, gate=None, jobs=0, megapixelsteps=0, pause_remaining_seconds=None)
+        feeding = dataclasses.replace(
+            paused, gate=None, standby_due=True, jobs=1, megapixelsteps=10, pause_remaining_seconds=None
+        )
 
         sample = StatsSample(card_intake=_card_intake_samples({1: paused, 0: feeding}))
 
@@ -193,14 +195,16 @@ class TestCardIntakeSnapshot:
             {
                 "device_index": 0,
                 "gate": None,
-                "jobs": 0,
+                "standby_due": True,
+                "jobs": 1,
                 "job_budget": 3,
-                "megapixelsteps": 0,
+                "megapixelsteps": 10,
                 "megapixelstep_budget": 15,
             },
             {
                 "device_index": 1,
                 "gate": "megapixelstep_wait",
+                "standby_due": False,
                 "jobs": 2,
                 "job_budget": 3,
                 "megapixelsteps": 52,

@@ -663,6 +663,7 @@ def _card_intake_snapshot_fields(status: CardIntakeStatus | None) -> dict[str, b
     return {
         "intake_counted_per_card": True,
         "intake_gate": status.gate,
+        "intake_standby_due": status.standby_due,
         "intake_jobs": status.jobs,
         "intake_job_budget": status.job_budget,
         "intake_megapixelsteps": status.megapixelsteps,
@@ -677,6 +678,7 @@ def _card_intake_samples(status: dict[int, CardIntakeStatus]) -> list[CardIntake
         CardIntakeSample(
             device_index=device_index,
             gate=card.gate,
+            standby_due=card.standby_due,
             jobs=card.jobs,
             job_budget=card.job_budget,
             megapixelsteps=card.megapixelsteps,

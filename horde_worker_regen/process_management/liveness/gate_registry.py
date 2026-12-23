@@ -641,7 +641,7 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
             "own megapixelstep figure"
         ),
         released_by=(
-            "the timed pause elapsing, which lets one pop out whatever the total is then, or in-flight work "
+            "the pause elapsing, which leaves a turn open until transmission in that scope, or in-flight work "
             "draining below the threshold as jobs complete"
         ),
         bound_seconds=None,

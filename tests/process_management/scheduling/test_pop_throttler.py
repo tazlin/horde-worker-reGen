@@ -381,7 +381,12 @@ class TestShouldWaitForMegapixelsteps:
         job_tracker._triggered_max_pending_megapixelsteps_time = time.time() - 1000
 
         assert throttler.should_wait_for_megapixelsteps(bd) is False
+        assert not throttler.should_wait_for_megapixelsteps(bd), "a withheld offer keeps the turn"
+        throttler.finish_worker_pause()
         assert job_tracker._triggered_max_pending_megapixelsteps is False
+        assert throttler.should_wait_for_megapixelsteps(bd)
+        throttler.set_intake_scope(per_card=True)
+        assert not job_tracker._triggered_max_pending_megapixelsteps
 
     async def test_the_pause_runs_on_the_injected_clock(self) -> None:
         """The megapixelstep pause holds pops until the injected clock passes the end of the pause."""
@@ -580,10 +585,15 @@ class TestCardWaitsForMegapixelsteps:
 
         assert paused(0) is False, "card 0's pause of 35 seconds elapsed, so one pop goes out for it"
         assert paused(1) is True, "card 1's pause started 16 seconds ago"
+        assert not paused(0), "checking the gate does not consume the turn"
+        throttler.finish_card_pause(0)
         assert paused(0) is True, "card 0 is still over its budget, so the next check starts a new pause"
         assert throttler.card_megapixelstep_wait_remaining(1, pending=50, config=config, now=now[0]) == pytest.approx(
             19.0,
         )
+
+        throttler.set_intake_scope(per_card=False)
+        assert throttler.card_megapixelstep_wait_remaining(1, pending=50, config=config, now=now[0]) is None
 
     def test_a_card_pause_logs_its_start_and_its_end(self) -> None:
         """A pause over two seconds logs one line when it starts and one when it elapses."""
@@ -608,6 +618,7 @@ class TestCardWaitsForMegapixelsteps:
                 standby_jobs=1,
                 config=config,
             )
+            throttler.finish_card_pause(1)
         finally:
             logger.remove(sink_id)
 

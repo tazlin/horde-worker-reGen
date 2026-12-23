@@ -47,12 +47,14 @@ from strenum import StrEnum
 
 from horde_worker_regen.process_management.models.model_sizing import is_extra_large_model
 from horde_worker_regen.process_management.resources.model_serviceability import check_card_weight_budget
+from horde_worker_regen.process_management.resources.resource_budget import predict_job_weight_mb
 
 if TYPE_CHECKING:
     from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse
 
     from horde_worker_regen.bridge_data.data_model import reGenBridgeData
     from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
+    from horde_worker_regen.process_management.models.model_metadata import ModelMetadata
 
 
 class CARD_NOT_CAPABLE_REASON(StrEnum):
@@ -284,6 +286,23 @@ def card_can_serve(card: CardProfile, requirements: JobRequirements) -> bool:
 def eligible_cards(cards: Iterable[CardProfile], requirements: JobRequirements) -> set[int]:
     """Return the device indices of every card that can serve the job."""
     return {card.device_index for card in cards if card_can_serve(card, requirements)}
+
+
+def held_job_eligibility(
+    job: ImageGenerateJobPopResponse,
+    card_runtimes: Mapping[int, CardRuntime],
+    metadata: ModelMetadata,
+    reserved_mb: Mapping[int, float] | None,
+) -> CardEligibilityVerdict:
+    """Apply the same model weight, baseline and fixed reservation at intake and dispatch."""
+    baseline = metadata.get_baseline(job.model) if job.model is not None else None
+    return card_eligibility_for(
+        job,
+        card_runtimes,
+        baseline=baseline.value if isinstance(baseline, KNOWN_IMAGE_GENERATION_BASELINE) else baseline,
+        weight_mb=predict_job_weight_mb(job, baseline),
+        fixed_reserved_vram_mb_by_card=reserved_mb,
+    )
 
 
 def eligible_card_indices_for(

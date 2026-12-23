@@ -117,6 +117,7 @@ empty list, because their intake gates are worker-wide. Each entry is a
 | ----- | ------- |
 | `device_index` | The card. |
 | `gate` | The per-card pop gate that holds the card's intake: `queue_full`, `no_inference_process` or `megapixelstep_wait`. `null` when a per-card gate does not hold it. A worker-wide gate can still hold every pop. |
+| `standby_due` | True when the card can request a timed standby job, even at normal capacity. Older samples omit this field. |
 | `jobs`, `job_budget` | The held jobs charged to the card, running jobs included, against its `queue_size` plus its `max_threads`. |
 | `megapixelsteps`, `megapixelstep_budget` | The megapixelsteps of the held work charged to the card against the budget from its performance mode. |
 
