@@ -561,6 +561,14 @@ capped so a genuinely hung process is still caught. A fixed baseline there disca
 real progress on a check that was always going to finish, and the requeue then pays
 for the whole check again.
 
+A GPU-pinned process can also receive an individual CPU check when the GPU has
+too little room. That attempt gets the same CPU grace. Until the first CPU
+timing arrives it gets the 300-second maximum, because the first check may have
+to build caches. A subsequent GPU attempt returns to the 45-second baseline.
+A known lost verdict still triggers immediate recovery. The first warm probe
+or actual CPU evaluation taking at least 10 seconds emits a warning even when
+the process started on a GPU.
+
 A requeue that finds the safety pool unready normally forces a pool replacement. It
 does not do so while an **intentional placement rebuild** is in flight: that pool is
 already being replaced, deliberately, and forcing another replacement restarts the

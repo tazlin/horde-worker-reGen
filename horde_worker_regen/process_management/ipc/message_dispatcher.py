@@ -435,6 +435,7 @@ class MessageDispatcher:
         self._reserve_ledger = reserve_ledger
         self._on_unload_vram = on_unload_vram
         self._state = state
+        self._slow_cpu_safety_disclosed = False
         self._aux_hold_provider = aux_hold_provider if aux_hold_provider is not None else _no_aux_holds
         self._disagg_hold_provider = _no_disagg_holds
         self._utilities_lane_hold_provider = _no_utilities_lane_holds
@@ -2374,10 +2375,7 @@ class MessageDispatcher:
         )
 
     SLOW_CPU_SAFETY_CHECK_WARN_SECONDS = 10.0
-    """A CPU safety check timed at start that takes at least this long (seconds) logs a warning.
-
-    Every job checked on the CPU waits that long before it is submitted. The worker keeps serving, because
-    whether jobs that slow are worth taking is the operator's decision."""
+    """Warn once when a warm probe or an actual CPU check takes this many seconds."""
 
     def _handle_safety_cpu_check_timed(self, message: HordeSafetyCpuCheckTimedMessage) -> None:
         """Seed the CPU check average with the warm figure from a starting safety process, and store both figures."""
@@ -2389,13 +2387,17 @@ class MessageDispatcher:
             f"of a safety process takes {message.cold_seconds:.2f} seconds, because the process also builds the "
             "text-feature caches during it.",
         )
-        if message.warm_seconds >= self.SLOW_CPU_SAFETY_CHECK_WARN_SECONDS:
-            logger.warning(
-                f"Safety checks on the CPU are slow on this host. Each job checked on the CPU waits about "
-                f"{message.warm_seconds:.0f} seconds before it is submitted, and the horde can drop a job that "
-                "takes too long. The worker keeps taking jobs. Set `safety_on_gpu: true` to run safety on the "
-                "GPU if the card has room for it.",
-            )
+        self._warn_slow_cpu_safety(message.warm_seconds)
+
+    def _warn_slow_cpu_safety(self, seconds: float) -> None:
+        if self._slow_cpu_safety_disclosed or seconds < self.SLOW_CPU_SAFETY_CHECK_WARN_SECONDS:
+            return
+        self._slow_cpu_safety_disclosed = True
+        logger.warning(
+            f"Safety checks on the CPU are slow on this host. One check took {seconds:.1f} seconds. "
+            "The worker keeps taking jobs, but the horde can drop late submissions. Check `safety_on_gpu` "
+            "and available VRAM. Even GPU safety can route a check to the CPU when VRAM is tight.",
+        )
 
     async def _handle_safety_result(self, message: HordeSafetyResultMessage) -> None:
         """Handle a safety check result message."""
@@ -2410,6 +2412,7 @@ class MessageDispatcher:
             self._state.record_safety_duration(safety_elapsed)
             if message.evaluated_on_cpu:
                 self._state.record_safety_cpu_duration(safety_elapsed)
+                self._warn_slow_cpu_safety(safety_elapsed)
         # The check has run, so the room booked for it on the card is no longer owed.
         self._reserve_ledger.release(SAFETY_CHECK_FLOW, str(message.job_id))
 

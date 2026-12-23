@@ -350,6 +350,8 @@ class TestSafetyCheckWindowAtDispatch:
         await process_manager.start_evaluate_safety()  # type: ignore[attr-defined]
 
         assert _sent_safety_message(safety_proc).evaluate_on_cpu is False  # type: ignore[attr-defined]
+        tracker = process_manager._job_tracker  # type: ignore[attr-defined]
+        assert tracker.safety_cpu_requested(job_info.sdk_api_job_info.id_) is False
         assert job_info in process_manager._job_tracker.jobs_being_safety_checked  # type: ignore[attr-defined]
 
     async def test_a_check_that_waited_too_long_is_sent_to_the_cpu(self) -> None:
@@ -361,6 +363,8 @@ class TestSafetyCheckWindowAtDispatch:
         await process_manager.start_evaluate_safety()  # type: ignore[attr-defined]
 
         assert _sent_safety_message(safety_proc).evaluate_on_cpu is True  # type: ignore[attr-defined]
+        tracker = process_manager._job_tracker  # type: ignore[attr-defined]
+        assert tracker.safety_cpu_requested(job_info.sdk_api_job_info.id_) is True
         assert job_info in process_manager._job_tracker.jobs_being_safety_checked  # type: ignore[attr-defined]
 
 

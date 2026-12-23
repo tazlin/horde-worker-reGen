@@ -29,6 +29,7 @@ from __future__ import annotations
 import time
 from unittest.mock import Mock
 
+import pytest
 from horde_sdk.ai_horde_api import GENERATION_STATE
 
 from horde_worker_regen.process_management.ipc.messages import (
@@ -660,6 +661,32 @@ class TestOffGpuSafetyGraceAndPlacementRebuilds:
         coordinator.orphan_safety_since[job_id] = time.time() - (expected - 10.0)
         await coordinator.reconcile_orphaned_safety_jobs()
         assert pm._job_tracker.get_stage(job_id) == JobStage.SAFETY_CHECKING
+
+    @pytest.mark.parametrize(("cpu_average", "grace"), [(0.0, 300.0), (20.0, 80.0)])
+    async def test_cpu_route_on_gpu_process_gets_bounded_attempt_grace(self, cpu_average: float, grace: float) -> None:
+        """A CPU request survives a minute but eventually requeues and leaves a GPU retry at baseline."""
+        pm = make_testable_process_manager()
+        _add_idle_safety_process(pm)
+        coordinator = pm._recovery_coordinator
+        pm._process_lifecycle._safety_pinned_card = 0
+        pm._state.avg_safety_seconds = 0.2
+        pm._state.avg_safety_cpu_seconds = cpu_average
+        info = _safety_job_info()
+        job_id = info.sdk_api_job_info.id_
+        assert job_id is not None
+        tracker = pm._job_tracker
+        await queue_job_for_safety_async(tracker, info)
+        await tracker.begin_safety_check(info, evaluate_on_cpu=True)
+        assert coordinator._orphan_safety_grace_seconds(job_id) == grace
+        coordinator.orphan_safety_since[job_id] = time.time() - 60
+        await coordinator.reconcile_orphaned_safety_jobs()
+        assert tracker.get_stage(job_id) == JobStage.SAFETY_CHECKING
+        coordinator.orphan_safety_since[job_id] = time.time() - grace - 1
+        await coordinator.reconcile_orphaned_safety_jobs()
+        assert tracker.get_stage(job_id) == JobStage.PENDING_SAFETY_CHECK
+        assert not tracker.safety_cpu_requested(job_id)
+        await tracker.begin_safety_check(info)
+        assert coordinator._orphan_safety_grace_seconds(job_id) == coordinator.ORPHAN_SAFETY_GRACE_SECONDS
 
     async def test_on_gpu_safety_keeps_the_baseline_grace(self) -> None:
         """A resident safety process is held to the on-GPU baseline however long its checks average."""

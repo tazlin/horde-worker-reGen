@@ -469,6 +469,8 @@ class TrackedJob:
     """The safety process id that owns the current safety-check attempt, if any."""
     safety_launch_identifier: int | None = None
     """The process-launch identifier that owns the current safety-check attempt, if any."""
+    safety_cpu_requested: bool = False
+    """Whether this attempt explicitly requested a CPU check on the safety process."""
     disaggregation_declined: bool = False
     """Set when this job was pulled back out of the disaggregated pipeline to run monolithically instead.
 
@@ -952,6 +954,8 @@ class JobTracker:
             )
             return False
         old_stage = tracked.stage
+        if old_stage == JobStage.SAFETY_CHECKING:
+            tracked.safety_cpu_requested = False
         tracked.stage = new_stage
         tracked.stage_sequence = self._next_sequence()
         now = time.time()
@@ -2003,6 +2007,7 @@ class JobTracker:
         self,
         job_info: HordeJobInfo,
         *,
+        evaluate_on_cpu: bool = False,
         process_id: int | None = None,
         process_launch_identifier: int | None = None,
     ) -> None:
@@ -2016,6 +2021,12 @@ class JobTracker:
         if self._set_stage(tracked, JobStage.SAFETY_CHECKING):
             tracked.safety_process_id = process_id
             tracked.safety_launch_identifier = process_launch_identifier
+            tracked.safety_cpu_requested = evaluate_on_cpu
+
+    def safety_cpu_requested(self, job_id: GenerationID) -> bool:
+        """Return whether the current safety attempt explicitly requested CPU evaluation."""
+        tracked = self._tracked_by_id(job_id)
+        return tracked is not None and tracked.stage == JobStage.SAFETY_CHECKING and tracked.safety_cpu_requested
 
     def is_current_safety_attempt(
         self,

@@ -1925,6 +1925,22 @@ class TestSafetyCpuCheckTimedAtStart:
         assert "12.50 seconds" in timing_lines[0]
         assert "41.00 seconds" in timing_lines[0]
 
+    async def test_a_real_slow_cpu_check_warns_once_even_without_a_probe(self) -> None:
+        """GPU results and quick CPU checks cannot trigger the CPU warning."""
+        dispatcher = _make_dispatcher()
+        messages: list[str] = []
+        sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="WARNING")
+        try:
+            for cpu, seconds in [(False, 60.0), (True, 2.0), (True, 61.0), (True, 62.0)]:
+                await dispatcher._handle_safety_result(
+                    Mock(job_id="expired", time_elapsed=seconds, evaluated_on_cpu=cpu),
+                )
+        finally:
+            logger.remove(sink_id)
+        warnings = [message for message in messages if "Safety checks on the CPU are slow" in message]
+        assert len(warnings) == 1
+        assert "61.0 seconds" in warnings[0]
+
     def test_a_slow_warm_check_is_disclosed_as_a_warning(self) -> None:
         """A slow CPU check logs a warning with each job's wait, and a fast check does not."""
 

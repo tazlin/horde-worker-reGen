@@ -589,14 +589,15 @@ class WorkerRecoveryCoordinator:
             "recovers, so the worker does not keep taking on work it cannot safety-check.",
         )
 
-    def _orphan_safety_grace_seconds(self) -> float:
+    def _orphan_safety_grace_seconds(self, job_id: GenerationID | None = None) -> float:
         """Return how long a job may await a safety verdict before it is treated as orphaned.
 
         The baseline is sized for an on-GPU check. Safety holding no card means the same check runs on the
         CPU, where it takes seconds per image and the lane is single-serial, so a job's verdict latency is
         its own check plus every check queued ahead of it. That is true whether safety is off its card
         because the residency pause took it or because the operator configured it off the GPU, so the test
-        is which card safety occupies rather than whether it was paused off one.
+        includes both process placement and an individual check routed to the CPU. Until a CPU
+        fallback has timing evidence it gets the bounded maximum to cover cold cache construction.
 
         With a live pool in that state the grace scales with the measured check time on this host, plus one
         check per job in the safety backlog, bounded by :attr:`SAFETY_GRACE_MAX_SECONDS`. The check
@@ -609,8 +610,11 @@ class WorkerRecoveryCoordinator:
         """
         baseline_seconds = self.ORPHAN_SAFETY_GRACE_SECONDS
         safety_runs_on_gpu = self._process_lifecycle.safety_gpu_card_index() is not None
-        if safety_runs_on_gpu or not self._any_safety_process_alive():
+        cpu_requested = job_id is not None and self._job_tracker.safety_cpu_requested(job_id)
+        if (safety_runs_on_gpu and not cpu_requested) or not self._any_safety_process_alive():
             return baseline_seconds
+        if cpu_requested and self._state.avg_safety_cpu_seconds <= 0:
+            return self.SAFETY_GRACE_MAX_SECONDS
         check_seconds = max(self._state.avg_safety_seconds, self._state.avg_safety_cpu_seconds)
         first_check_seconds = self._state.safety_cpu_check_cold_seconds
         if check_seconds <= 0 and first_check_seconds <= 0:
@@ -626,7 +630,6 @@ class WorkerRecoveryCoordinator:
     async def reconcile_orphaned_safety_jobs(self) -> None:
         """Recover jobs stranded in safety checking whose verdict will never return."""
         now = self._clock()
-        grace_seconds = self._orphan_safety_grace_seconds()
         checking = self._job_tracker.jobs_being_safety_checked
         current_ids = {info.sdk_api_job_info.id_ for info in checking if info.sdk_api_job_info.id_ is not None}
 
@@ -636,7 +639,7 @@ class WorkerRecoveryCoordinator:
         # failing rather than looping forever.
         for job_id in self._message_dispatcher.take_safety_verdicts_known_lost():
             if job_id in current_ids:
-                self.orphan_safety_since[job_id] = now - grace_seconds
+                self.orphan_safety_since[job_id] = now - self.SAFETY_GRACE_MAX_SECONDS
 
         for job_id in list(self.orphan_safety_since):
             if job_id not in current_ids:
@@ -653,7 +656,7 @@ class WorkerRecoveryCoordinator:
             if job_id is None:
                 continue
             first_seen = self.orphan_safety_since.setdefault(job_id, now)
-            if (now - first_seen) < grace_seconds:
+            if (now - first_seen) < self._orphan_safety_grace_seconds(job_id):
                 continue
 
             requeues = self.safety_requeue_count.get(job_id, 0)

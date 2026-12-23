@@ -191,4 +191,5 @@ class SafetyOrchestrator:
                 completed_job_info,
                 process_id=dispatched_to.process_id,
                 process_launch_identifier=dispatched_to.process_launch_identifier,
+                evaluate_on_cpu=window is SafetyCheckWindow.CPU,
             )
