@@ -1515,6 +1515,8 @@ class TestPostInferenceBackpressure:
         assert not popper._safety_backpressure_engaged and not popper._submit_backpressure_engaged
         await popper.api_job_pop(urgent=True)
         assert state.last_pop_gate == ("submit_backlog" if submit_first else "safety_backlog")
+        registry = manager._pop_governor_registry
+        registry.update(manager._collect_pop_governor_readings(100), now=100)
         if submit_first:
             await _queue_n_jobs_for_safety(tracker, popper._max_safe_safety_backlog())
         else:
@@ -1522,12 +1524,21 @@ class TestPostInferenceBackpressure:
         await popper.api_job_pop(urgent=True)
         assert state.last_pop_gate == "safety_backlog"
         assert reason().startswith("safety and submit")
+        registry.update(manager._collect_pop_governor_readings(110), now=110)
         for info in tracker.jobs_pending_safety_check:
             await tracker.abandon_pending_safety(info)
         await popper.api_job_pop(urgent=True)
         assert state.last_pop_gate == "submit_backlog"
         assert "safety_backlog" not in state.last_pop_skipped_reasons
         assert reason().startswith("submit")
+        registry.update(manager._collect_pop_governor_readings(120), now=120)
+        spell = next(
+            view
+            for view in registry.views(now=125, session_elapsed_seconds=125)
+            if view.name == "post_inference_backpressure"
+        )
+        assert spell.reason == reason()
+        assert spell.triggers == 1 and spell.current_spell_seconds == 25
         session.submit_request.assert_not_awaited()
         for info in tracker.jobs_pending_submit:
             await tracker.finalize_submitted(info)
@@ -2371,6 +2382,30 @@ class TestApiJobPopFullFlow:
         await popper.api_job_pop()
 
         assert popper._pop_throttler.current_pop_frequency == popper._pop_throttler._default_pop_frequency
+
+    @_full_flow_patches
+    async def test_no_work_timer_does_not_bridge_failures_or_stale_answers(self, _mock_req_cls: Mock) -> None:
+        """Account only for time bounded by fresh successful empty answers."""
+        popper = self._make_ready_popper(api_response=_no_job_answer())
+        session = popper._api_sessions.require_horde_client_session()
+        submit = session.submit_request
+        assert isinstance(submit, AsyncMock)
+        submit.side_effect = [
+            _no_job_answer(),
+            _no_job_answer(),
+            TimeoutError(),
+            TimeoutError(),
+            _no_job_answer(),
+            _no_job_answer(),
+            _no_job_answer(),
+        ]
+        now = 1000.0
+        popper._clock = lambda: now
+        for delta, expected in [(0, 0), (2, 2), (1, 2), (70, 2), (5, 2), (65, 2), (3, 5)]:
+            now += delta
+            await popper.api_job_pop(urgent=True)
+            assert popper._state.last_pop_attempt_completed_at == now
+            assert popper.time_spent_no_jobs_available == expected
 
     @_full_flow_patches
     async def test_no_job_available_sets_flag(self, _mock_req_cls: Mock) -> None:
