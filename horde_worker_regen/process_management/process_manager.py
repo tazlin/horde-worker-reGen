@@ -8140,7 +8140,18 @@ class HordeWorkerProcessManager:
 
         # Safety backlog backpressure (pops withheld to let the safety stage catch up)
         safety_backlog = self._job_tracker.safety_backlog_depth
-        if safety_backlog > 0 and getattr(self._job_popper, "_is_post_inference_backlogged", lambda: False)():
+        gates = self._job_popper.post_inference_gates()
+        if PopGate.SUBMIT_BACKLOG in gates:
+            stages = "Safety and submission" if PopGate.SAFETY_BACKLOG in gates else "Submission"
+            return OrchestrationIntentSnapshot(
+                summary=(
+                    f"{stages} backlogged: withholding pops "
+                    f"({len(self._job_tracker.jobs_pending_submit)} awaiting submit)."
+                ),
+                next_action="Pops resume when downstream queues drain.",
+                why="Finished jobs are waiting to submit. Check upload and API connectivity.",
+            )
+        if PopGate.SAFETY_BACKLOG in gates:
             return OrchestrationIntentSnapshot(
                 summary=f"Safety backlogged: withholding pops ({safety_backlog} waiting).",
                 next_action="Pops resume when the safety stage catches up.",
@@ -8430,6 +8441,7 @@ class HordeWorkerProcessManager:
         """
         now = time.time()
         try:
+            self._job_popper.update_post_inference_backpressure()
             self._pop_governor_registry.update(self._collect_pop_governor_readings(now), now=now)
         except Exception as e:  # never let observability bookkeeping break the control loop
             logger.debug(f"Pop-governor update skipped this tick: {type(e).__name__} {e}")
@@ -8500,15 +8512,14 @@ class HordeWorkerProcessManager:
         )
         readings.append(self._low_earning_return_reading(now))
 
-        backlogged = self._job_popper.is_post_inference_backlogged()
+        gates = self._job_popper.post_inference_gates()
+        stages = " and ".join("safety" if gate is PopGate.SAFETY_BACKLOG else "submit" for gate in gates)
         readings.append(
             PopGovernorReading(
                 name="post_inference_backpressure",
                 label="Post-inference backpressure",
-                active=backlogged,
-                reason="safety stage backlogged; holding pops so jobs do not age past their deadline"
-                if backlogged
-                else None,
+                active=bool(gates),
+                reason=f"{stages} backlogged, holding pops so jobs do not age past their deadline" if gates else None,
             ),
         )
 
@@ -9202,7 +9213,7 @@ class HordeWorkerProcessManager:
                 last_pop_maintenance_mode=self._state.last_pop_maintenance_mode,
                 worker_details_maintenance=self._worker_details_maintenance,
                 in_error_backoff=self._job_popper._pop_throttler.is_in_error_backoff,
-                last_pop_no_jobs_available=self._state.last_pop_no_jobs_available,
+                last_pop_no_jobs_available=self._state.pop_no_jobs_evidence_fresh(now),
                 last_pop_skipped_reasons=dict(self._state.last_pop_skipped_reasons),
                 last_reduced_pop_skipped_reasons=dict(self._state.last_reduced_pop_skipped_reasons),
                 last_reduced_pop_max_power=self._state.last_reduced_pop_max_power,
@@ -9299,7 +9310,7 @@ class HordeWorkerProcessManager:
             pop_gate=self._state.last_pop_gate,
             pop_gate_since=self._state.pop_gate_held_since(),
             pop_liveness=self._pop_liveness_verdict(now),
-            last_pop_no_jobs_available=self._state.last_pop_no_jobs_available,
+            last_pop_no_jobs_available=self._state.pop_no_jobs_evidence_fresh(now),
             last_pop_skipped_reasons=dict(self._state.last_pop_skipped_reasons),
             last_reduced_pop_skipped_reasons=dict(self._state.last_reduced_pop_skipped_reasons),
             last_reduced_pop_max_power=self._state.last_reduced_pop_max_power,

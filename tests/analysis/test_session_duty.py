@@ -666,3 +666,12 @@ class TestSamplingConcurrency:
 
         assert report.sampling_concurrency is None
         assert report.to_dict()["sampling_concurrency"] is None
+
+
+def test_explicit_no_match_verdict_takes_priority_over_old_skips_and_counters() -> None:
+    """Keep legacy hints only for samples without a verdict."""
+    from horde_worker_regen.analysis.session_duty import _no_jobs_delta_hint
+
+    sample = {"last_pop_skipped_reasons": {"submit_backlog": 1}, "time_spent_no_jobs_available": 50}
+    assert _no_jobs_delta_hint(sample, None)
+    assert not _no_jobs_delta_hint(dict(sample, last_pop_no_jobs_available=False), None)

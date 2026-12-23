@@ -645,6 +645,38 @@ class TestHeldPopGateBackstop:
         assert pm._job_tracker.total_num_successful_submits == 1
         assert pm._recovery_coordinator.pop_gate_wedge_active() is False
 
+    @pytest.mark.parametrize("pause", ["supervisor_paused", "self_throttle_paused"])
+    async def test_intentional_pause_is_not_a_pop_wedge(self, pause: str) -> None:
+        """An operator can leave a paused worker idle beyond the recovery deadline."""
+        pm = make_testable_process_manager()
+        clock = _FakeClock()
+        pm._recovery_coordinator._clock = clock
+        setattr(pm._state, pause, True)
+        await pm._job_popper.api_job_pop(urgent=True)
+        assert pm._state.last_pop_gate == "intake_paused"
+        clock.now = pm._state.last_pop_gate_since + _GATE_HELD_SECONDS
+        assert not pm._recovery_coordinator.assess_wedge()
+
+    async def test_progress_must_continue_during_a_sustained_hold(self) -> None:
+        """A successful submit only excuses one window. Other wedge checks miss an idle intake."""
+        pm = make_testable_process_manager()
+        clock = _FakeClock()
+        coordinator = pm._recovery_coordinator
+        coordinator._clock = clock
+        window = coordinator.POP_GATE_HELD_WEDGE_SECONDS
+        _hold_pop_gate(pm, clock, "no_inference_process", 0)
+        assert not coordinator.assess_wedge()
+        for _ in range(3):
+            clock.advance(window - 1)
+            job = await _park_a_result_behind_safety(pm)
+            await _submit_after_safety(pm, job)
+            assert not coordinator.assess_wedge()
+        clock.advance(window - 1)
+        assert not coordinator.assess_wedge()
+        clock.advance(1)
+        assert coordinator.assess_wedge()
+        assert coordinator.pop_gate_wedge_active()
+
 
 class TestEpisodeProgressNeedsASubmit:
     """A recovery episode's aggregate progress proof is a job reaching submit, the proof the held gate uses."""

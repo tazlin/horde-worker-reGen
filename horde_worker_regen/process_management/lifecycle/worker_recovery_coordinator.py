@@ -358,10 +358,8 @@ class WorkerRecoveryCoordinator:
         # give-up deferral so a stuck load still escalates. Cleared when materialisation stops or the episode
         # closes.
         self.head_recovery_in_flight_since: float | None = None
-        # The pop-gate hold currently being judged: the ``last_pop_gate_since`` stamp it is keyed on, and the
-        # successful-submit count when that hold was first observed. None while no gate holds pops. Keying on
-        # the stamp means a new hold gets its own baseline without any explicit reset.
-        self.pop_gate_hold_baseline: tuple[float, int] | None = None
+        # Hold identity, last successful submit count and start of the current silent interval.
+        self.pop_gate_hold_baseline: tuple[float, int, float] | None = None
         # Edge latch so one held-gate wedge is disclosed once per hold rather than on every assessment tick.
         self.pop_gate_wedge_disclosed_since: float | None = None
         # The same latch for the provisioning stand-down, so a long first-run download says so once.
@@ -896,7 +894,7 @@ class WorkerRecoveryCoordinator:
 
         Three facts must hold together: the same gate has held pops for longer than
         ``POP_GATE_HELD_WEDGE_SECONDS``, no pop attempt has reached the horde in that span, and no job has
-        been submitted since the hold was first observed. The last two are what keep ordinary backpressure
+        been successfully submitted during that window. The last two are what keep ordinary backpressure
         out: a worker whose queue is full holds a gate continuously and attempts no pops while doing so, and
         its submits are the proof that the hold is capacity management rather than a wedge.
 
@@ -912,7 +910,11 @@ class WorkerRecoveryCoordinator:
         # A worker that serves no image generation holds this gate for its whole life by design. Every
         # signal judged below belongs to the image intake (its pop attempts, its completed jobs), so none
         # of them can move there, and the other flows account for their own liveness.
-        if gate is None or gate == str(PopGate.IMAGE_GENERATION_NOT_SERVED):
+        if self._state.workload_intake_paused or gate in (
+            None,
+            PopGate.INTAKE_PAUSED,
+            PopGate.IMAGE_GENERATION_NOT_SERVED,
+        ):
             self.pop_gate_hold_baseline = None
             self.pop_gate_wedge_disclosed_since = None
             self.pop_gate_provisioning_disclosed_since = None
@@ -923,15 +925,18 @@ class WorkerRecoveryCoordinator:
             # A gate with no engagement stamp has no measurable age, so it cannot be shown to have outlasted
             # the wedge window.
             return False
-        if self.pop_gate_hold_baseline is None or self.pop_gate_hold_baseline[0] != held_since:
-            self.pop_gate_hold_baseline = (held_since, self._job_tracker.total_num_successful_submits)
-
         now = self._clock()
-        if (now - held_since) < self.POP_GATE_HELD_WEDGE_SECONDS:
-            return False
-        if self._job_tracker.total_num_successful_submits > self.pop_gate_hold_baseline[1]:
-            return False
-        if (now - self._state.last_pop_attempt_completed_at) < self.POP_GATE_HELD_WEDGE_SECONDS:
+        submits = self._job_tracker.total_num_successful_submits
+        baseline = self.pop_gate_hold_baseline
+        if baseline is None or baseline[0] != held_since:
+            baseline = (held_since, submits, held_since)
+        elif submits > baseline[1]:
+            # Date progress at observation so a delayed control tick never cuts the grace short.
+            baseline = (held_since, submits, now)
+            self.pop_gate_wedge_disclosed_since = None
+        self.pop_gate_hold_baseline = baseline
+        silent_since = max(baseline[2], self._state.last_pop_attempt_completed_at)
+        if now - silent_since < self.POP_GATE_HELD_WEDGE_SECONDS:
             return False
         if self._job_tracker.total_num_completed_jobs == 0 and self._provisioning_download_advancing():
             if self.pop_gate_provisioning_disclosed_since != held_since:
@@ -946,8 +951,8 @@ class WorkerRecoveryCoordinator:
         if self.pop_gate_wedge_disclosed_since != held_since:
             self.pop_gate_wedge_disclosed_since = held_since
             logger.critical(
-                f"Job pops have been held at gate '{gate}' for {now - held_since:.0f}s with no job submitted "
-                "and no pop attempt reaching the horde in that time; the worker is serving nothing, so "
+                f"Job pops have been held at gate '{gate}' for {now - held_since:.0f}s. No successful submit "
+                f"or completed pop attempt in {now - silent_since:.0f}s. The worker is serving nothing, so "
                 "recovery is escalating over the hold regardless of what is holding it.",
             )
         return True

@@ -390,7 +390,9 @@ def _derive_phase(
             WorkerPhase.IDLE,
             HealthStatus.INFO,
             "Idle, waiting for work",
-            "No jobs have been available recently (low demand). Offering more models or raising max_power can help.",
+            "Recent offers found no matching jobs. Offering more models or raising max_power can help."
+            if snapshot.last_pop_no_jobs_available
+            else "No recent evidence of matching demand. Check intake gates and API connectivity.",
             checks,
             False,
         )

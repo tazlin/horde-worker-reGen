@@ -757,8 +757,8 @@ def _orchestration_text(sample: dict[str, Any]) -> str:
 
 
 def _no_jobs_delta_hint(sample: dict[str, Any], previous_sample: dict[str, Any] | None) -> bool:
-    if bool(sample.get("last_pop_no_jobs_available")):
-        return True
+    if "last_pop_no_jobs_available" in sample:
+        return bool(sample["last_pop_no_jobs_available"])
     skipped = sample.get("last_pop_skipped_reasons")
     if isinstance(skipped, dict) and skipped:
         return True

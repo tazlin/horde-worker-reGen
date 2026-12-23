@@ -890,9 +890,9 @@ _SIGNATURE_LIST: list[LogSignature] = [
     ),
     _signature(
         "safety_backpressure",
-        r"Withholding job pops: post-inference safety backlog (\d+) >= cap (\d+)",
+        r"Withholding job pops: post-inference safety backlog (\d+) (?:>=|with engage) cap (\d+)",
         emitter="process_management.jobs.job_popper:api_job_pop",
-        sample="Withholding job pops: post-inference safety backlog 12 >= cap 10.",
+        sample="Withholding job pops: post-inference safety backlog 12 with engage cap 10.",
         dry_run_reason=_NO_FAULT,
     ),
     _signature(

@@ -186,9 +186,14 @@ One of these conditions is conditional on the horde having work. A slot silent i
 so that condition alone is suppressed while the last completed pop reported no
 jobs available, and a genuine lull cannot churn healthy idle processes. The
 suppression requires that evidence to be **fresh**
-(`WorkerState.pop_no_jobs_evidence_fresh`, a 60s window): the no-jobs flag
-describes the last pop attempt that reached the horde, so a worker whose pop loop
-has stopped attempting freezes it at its last value. Without the freshness
+(`WorkerState.pop_no_jobs_evidence_fresh`, a 60s window). A successful empty
+union offer qualifies immediately. For rotating offers each card needs its own
+recent empty answer. The oldest required answer controls expiry. A job, API
+rejection or exception clears coverage even though it advances the attempt
+clock. Maintenance and error backoff still slow retries.
+The no-work timer only counts between fresh matching observations with an empty
+inference queue and no alchemy forms. A failed attempt or expired observation
+breaks the interval. Without the freshness
 requirement a pool whose every slot wedges in `PROCESS_STARTING` would silence the
 popper (it never reaches the API), which would in turn disable the only watchdog
 that could free a slot. The startup, preload, and post-processing conditions are

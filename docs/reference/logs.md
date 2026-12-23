@@ -254,6 +254,10 @@ Restoring a retired INFERENCE slot on device 0 as process 1: the card has held r
 
 Both lines have a matching action-ledger event, `inference_start_retired` and `inference_slot_restored`.
 
+The post-inference governor names safety, submission or both. The single pop gate names safety first
+when both hold. A safety hold can persist below the engage cap until the queue reaches its release
+threshold. Older warnings printed `>= cap` even during that interval.
+
 The `Withholding job pops: post-inference safety backlog` warning's closing advice depends on where safety is
 running: it suggests enabling `safety_on_gpu` only while that is off, and names resource governance when the
 setting is on but the placement policy has moved safety to the CPU.

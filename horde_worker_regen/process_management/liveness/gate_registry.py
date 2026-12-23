@@ -121,7 +121,7 @@ def entry_for(surface: GateSurface, key: str) -> GateEntry | None:
 
 _POP_GATE_WEDGE_BACKSTOP = (
     "WorkerRecoveryCoordinator.pop_gate_wedge_active (POP_GATE_HELD_WEDGE_SECONDS, with no job submitted "
-    "since the hold began), with HordeWorkerProcessManager._check_pop_liveness disclosing the hold first"
+    "during that window), with HordeWorkerProcessManager._check_pop_liveness disclosing the hold first"
 )
 """The escalation that covers a pop gate which stands with no pop attempt reaching the horde."""
 

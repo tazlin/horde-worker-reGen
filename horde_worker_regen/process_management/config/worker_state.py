@@ -129,6 +129,9 @@ class WorkerState:
     An attempt that ends at a pop gate does not move it. The deadlock detector clears its latches while it is
     recent, and an attempt held at a gate did not reach the horde and did not bring back a job."""
     last_pop_no_jobs_available: bool = False
+    """Cadence and stickiness latch. API rejections also set this, so use pop_no_jobs_evidence_fresh for demand."""
+    _empty_offer_times: dict[int, float] = dataclasses.field(default_factory=dict)
+    _empty_coverage_since: float | None = None
     last_pop_maintenance_mode: bool = False
 
     last_pop_gate: str | None = None
@@ -564,22 +567,40 @@ class WorkerState:
             self.shutting_down = True
             self.shutting_down_time = time.time()
 
+    def conclude_image_pop(
+        self, now: float, *, empty: bool = False, card: int | None = None, cards: set[int] | None = None
+    ) -> None:
+        """Record intake progress. Only empty answers covering the fleet can excuse idle slots.
+
+        A job or failure ends the sequence. For rotating requests use the oldest answer needed
+        to cover every card, so one frequently queried device cannot refresh another's result.
+        """
+        self.last_pop_attempt_completed_at = now
+        if not empty:
+            self._empty_offer_times.clear()
+            self._empty_coverage_since = None
+            return
+        self.last_pop_no_jobs_available = True
+        if card is None:
+            self._empty_offer_times.clear()
+            self._empty_coverage_since = now
+            return
+        self._empty_offer_times[card] = now
+        self._empty_coverage_since = (
+            min(self._empty_offer_times[c] for c in cards)
+            if cards and cards <= self._empty_offer_times.keys()
+            else None
+        )
+
     def pop_no_jobs_evidence_fresh(
         self,
         now: float,
         *,
         window_seconds: float = POP_NO_JOBS_EVIDENCE_WINDOW_SECONDS,
     ) -> bool:
-        """Return whether the "the horde had no jobs" verdict still describes the present.
-
-        :attr:`last_pop_no_jobs_available` records what the *last completed* pop attempt was told. It is not
-        a live reading: once the pop loop stops producing attempts (held at a gate, or wedged mid-request)
-        the flag freezes at whatever it last said. Consumers that suppress work on the strength of it must
-        pair it with the attempt time, or a worker whose intake has stopped keeps excusing itself forever.
-        """
-        if not self.last_pop_no_jobs_available:
-            return False
-        return (now - self.last_pop_attempt_completed_at) <= window_seconds
+        """Whether recent successful empty offers cover the worker and no local gate invalidated them."""
+        stamp = self._empty_coverage_since
+        return self.last_pop_no_jobs_available and stamp is not None and 0 <= now - stamp <= window_seconds
 
     def last_pop_recently(self) -> bool:
         """Return True if a pop request was sent to the horde within the last 10 seconds."""

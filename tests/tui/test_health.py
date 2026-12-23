@@ -258,6 +258,8 @@ def test_ready_and_idle() -> None:
         0.5,
     )
     assert idle.phase is WorkerPhase.IDLE
+    assert "low demand" not in idle.detail
+    assert "intake gates" in idle.detail
 
 
 def test_worker_details_maintenance_is_paused_and_names_the_horde() -> None:

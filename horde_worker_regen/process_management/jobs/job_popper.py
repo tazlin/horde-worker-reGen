@@ -1737,10 +1737,6 @@ class JobPopper:
             return_seconds=self._low_earning_return_seconds(self._runtime_config.bridge_data),
         )
 
-    def is_post_inference_backlogged(self) -> bool:
-        """Public read of the post-inference backpressure gate, for the governor registry."""
-        return self._is_post_inference_backlogged()
-
     @property
     def is_in_error_backoff(self) -> bool:
         """Whether the pop throttler is backing off the API after recent pop errors."""
@@ -2021,45 +2017,39 @@ class JobPopper:
         """Return True if finished generations are piling up unsubmitted past the backlog cap."""
         return len(self._job_tracker.jobs_pending_submit) >= self._submit_backlog_cap()
 
-    def _is_post_inference_backlogged(self) -> bool:
-        """Return True if the post-inference (safety or submit) backlog is too deep to admit more work.
-
-        This is the backpressure the worker previously lacked: inference completions pile into the
-        ungated safety queue, so a safety stage even slightly slower than inference grows that queue until
-        jobs exceed their ttl and the horde aborts them as too slow. Counting the jobs already waiting for
-        (or in) safety against a deadline-derived cap lets the worker stop popping before the backlog ages
-        jobs out, throttling intake to the pipeline's slowest stage instead of spiralling into
-        forced maintenance.
-
-        The submit stage sits at the same tail: when the remote submit endpoint stalls, finished generations
-        pile up unsubmitted just as readily, so a pending-submit backlog past :meth:`_submit_backlog_cap`
-        counts as the same backpressure and withholds intake until it drains.
-
-        Hysteretic (safety term): the gate engages when the backlog reaches the cap and stays engaged until
-        the backlog drains below :data:`_SAFETY_BACKLOG_RELEASE_FRACTION` of that cap, so intake resumes only
-        once the slow stage has made real headway rather than the instant a single job clears. The latch is
-        deterministic in the current backlog, so the several read sites that call this each tick (the pop
-        gate, the hungry check, the orchestration-intent readback) all observe the same verdict.
-        """
-        if self._is_submit_backlogged():
-            if not self._submit_backpressure_engaged:
-                self._submit_backpressure_engaged = True
-                logger.warning(
-                    f"Withholding job pops: {len(self._job_tracker.jobs_pending_submit)} finished generations "
-                    f"are waiting to submit (cap {self._submit_backlog_cap()}) and the submit stage is not "
-                    "draining them. Intake is paused so the backlog does not deepen.",
-                )
-            return True
-        if self._submit_backpressure_engaged:
-            self._submit_backpressure_engaged = False
-            logger.info("Resuming job pops: the pending-submit backlog has drained.")
-
+    def post_inference_gates(self) -> tuple[PopGate, ...]:
+        """Project both downstream holds without moving the safety latch or emitting transitions."""
         backlog = self._job_tracker.safety_backlog_depth
         cap = self._max_safe_safety_backlog()
-        self._safety_backpressure_engaged = backlog > 0 and HysteresisLatch(
-            self._safety_backpressure_engaged,
-        ).update(backlog, engage_at=cap, release_at=cap * _SAFETY_BACKLOG_RELEASE_FRACTION)
-        return self._safety_backpressure_engaged
+        gates: list[PopGate] = []
+        if backlog > 0 and HysteresisLatch(self._safety_backpressure_engaged).update(
+            backlog,
+            engage_at=cap,
+            release_at=cap * _SAFETY_BACKLOG_RELEASE_FRACTION,
+        ):
+            gates.append(PopGate.SAFETY_BACKLOG)
+        if self._is_submit_backlogged():
+            gates.append(PopGate.SUBMIT_BACKLOG)
+        return tuple(gates)
+
+    def update_post_inference_backpressure(self) -> bool:
+        """Advance both latches on intake and control ticks, even while one stage blocks the other."""
+        gates = self.post_inference_gates()
+        self._safety_backpressure_engaged = PopGate.SAFETY_BACKLOG in gates
+        submit = PopGate.SUBMIT_BACKLOG in gates
+        if submit and not self._submit_backpressure_engaged:
+            logger.warning(
+                f"Withholding job pops: {len(self._job_tracker.jobs_pending_submit)} finished generations "
+                f"are waiting to submit (cap {self._submit_backlog_cap()}) and the submit stage is not "
+                "draining them. Intake is paused so the backlog does not deepen.",
+            )
+        elif self._submit_backpressure_engaged and not submit:
+            logger.info("The pending-submit backlog has drained.")
+        self._submit_backpressure_engaged = submit
+        for gate in (PopGate.SAFETY_BACKLOG, PopGate.SUBMIT_BACKLOG):
+            if gate not in gates:
+                self._state.last_pop_skipped_reasons.pop(str(gate), None)
+        return bool(gates)
 
     def _post_processing_commitment_depth(self) -> int:
         """Return accepted jobs that the post-processing lane will serve.
@@ -2245,7 +2235,7 @@ class JobPopper:
             return False
         if self._is_queue_full(bridge_data):
             return False
-        if self._is_post_inference_backlogged():
+        if self.post_inference_gates():
             return False
         if self._per_card_intake:
             gates = self._card_intake_gates(extra_allowance=0, megapixelstep_wait=False)
@@ -2581,7 +2571,7 @@ class JobPopper:
         # would likely age past its ttl waiting for it, stop popping until the backlog drains. Without
         # this the worker keeps accepting work a slow (often CPU) safety stage cannot clear, the backlog
         # grows unbounded, and the horde aborts the aged jobs as too slow and forces maintenance.
-        if self._is_post_inference_backlogged():
+        if self.update_post_inference_backpressure():
             self._state.last_pop_no_jobs_available = False
             # The hold can come from either post-inference stage; attribute the skipped reason (and any
             # prose) to the latch actually engaged, or an alert reader chases the wrong stage.
@@ -2609,14 +2599,11 @@ class JobPopper:
                     safety_ages.get(JobStage.SAFETY_CHECKING, (0, 0.0))[1],
                 )
                 logger.warning(
-                    f"Withholding job pops: post-inference safety backlog {backlog} >= cap "
+                    f"Withholding job pops: post-inference safety backlog {backlog} with engage cap "
                     f"{self._max_safe_safety_backlog()} (oldest waiting safety job {oldest:.0f}s). The safety "
                     f"stage is slower than inference; if this persists, {self._safety_backlog_advice()}.",
                 )
             return
-
-        self._state.last_pop_skipped_reasons.pop("safety_backlog", None)
-        self._state.last_pop_skipped_reasons.pop("submit_backlog", None)
 
         # Warm-up rule: until the first job of the session has completed, don't queue
         # ahead (if we're doomed to fail with 1 job, we're doomed to fail with 2).
@@ -2994,14 +2981,10 @@ class JobPopper:
                     )
                 self._note_pop_round_trip(self._clock() - self._state.last_job_pop_time)
 
-            # The attempt reached the horde and got an answer of some kind, which is the proof the worker's
-            # only intake path is still running end to end. Recorded before the answer is interpreted, since
-            # an error response is as much an answer as a job is.
-            self._state.last_pop_attempt_completed_at = self._clock()
-
             self._process_api_messages(job_pop_response)
 
             if isinstance(job_pop_response, RequestErrorResponse):
+                self._state.conclude_image_pop(self._clock())
                 self._handle_pop_error_response(job_pop_response, pop_claim=pop_claim)
                 return
 
@@ -3010,7 +2993,7 @@ class JobPopper:
             # empty str(), which would otherwise leave the operator with a bare, undiagnosable line.
             # A failed attempt still concluded, so it counts toward pop liveness: the popper is reaching the
             # network and hearing back, however badly. Only an attempt that never returns leaves this unset.
-            self._state.last_pop_attempt_completed_at = self._clock()
+            self._state.conclude_image_pop(self._clock())
             failure = f"Failed to pop job (Unexpected Error): {type(e).__name__}: {e}"
             if self._pop_throttler.current_pop_frequency == self._pop_throttler._error_pop_frequency:
                 logger.error(failure)
@@ -3019,6 +3002,15 @@ class JobPopper:
             self._pop_throttler.on_pop_error()
             return
 
+        completed_at = self._clock()
+        if not self._state.pop_no_jobs_evidence_fresh(completed_at):
+            self._pop_throttler.end_no_jobs_interval()
+        self._state.conclude_image_pop(
+            completed_at,
+            empty=job_pop_response.id_ is None,
+            card=target_card,
+            cards=set(self._card_runtimes or {}),
+        )
         self._pop_throttler.on_pop_success()
 
         info_string = "No job available. "
@@ -3039,7 +3031,6 @@ class JobPopper:
             if self._residency_bias_pop_narrowed:
                 # A narrowed offer the horde had nothing for: the next pop opens the offer again.
                 self._residency_bias_last_narrowed_pop_empty = True
-            self._state.last_pop_no_jobs_available = True
             # A reduced-size pop asks for a different job range than the regular lane, so its skips are kept
             # apart: the operator reads why the constrained models find nothing without that answer
             # overwriting, or being overwritten by, the full-size lane's answer.
@@ -3054,11 +3045,13 @@ class JobPopper:
                 self._state.idle_fill_rung = min(self._state.idle_fill_rung + 1, _MAX_IDLE_FILL_RUNG)
             logger.info(info_string)
             self._pop_throttler.on_no_jobs_available(
-                cur_time,
+                completed_at,
                 # Active alchemy work counts as the worker being busy, so an alchemy-only
                 # stretch does not accrue "time without jobs".
                 queue_empty=(
-                    len(self._job_tracker.jobs_pending_inference) == 0 and self._state.alchemy_forms_in_flight == 0
+                    self._state.pop_no_jobs_evidence_fresh(completed_at)
+                    and not self._job_tracker.jobs_pending_inference
+                    and self._state.alchemy_forms_in_flight == 0
                 ),
             )
             self._report_pool_pop_outcome(pool_lane, popped_model=None)
@@ -3093,7 +3086,7 @@ class JobPopper:
         if idle_fill_wanted:
             # Fed at this rung; restart the ladder at the smallest, quickest rung for the next idle episode.
             self._state.idle_fill_rung = 0
-        self._pop_throttler.on_job_popped()
+        self._pop_throttler.end_no_jobs_interval()
         self._report_pool_pop_outcome(pool_lane, popped_model=job_pop_response.model)
 
         has_loras = job_pop_response.payload.loras is not None and len(job_pop_response.payload.loras) > 0

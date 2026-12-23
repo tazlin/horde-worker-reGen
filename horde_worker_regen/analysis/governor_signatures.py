@@ -21,7 +21,7 @@ GOVERNOR_PLAIN_PHRASES = {
     "whole_card_residency": "The whole-card reservation",
     "large_model_switch": "The wait between large models",
     "large_model_reentry": "The wait before returning to a large model",
-    "post_inference_backpressure": "The wait for the safety check to catch up",
+    "post_inference_backpressure": "The wait for safety or submission to catch up",
     "unservable_model_holdback": "The hold on a model this card cannot run",
     "consecutive_failure_pause": "The pause after repeated failed jobs",
     "pop_error_backoff": "The wait after horde errors",

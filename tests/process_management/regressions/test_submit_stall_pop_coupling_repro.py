@@ -176,7 +176,7 @@ def _pop_is_withholding(popper: JobPopper, bridge_data: reGenBridgeData, state: 
     return bool(
         popper.is_in_error_backoff
         or state.consecutive_failed_jobs >= 3
-        or popper._is_post_inference_backlogged()
+        or popper.update_post_inference_backpressure()
         or popper._is_queue_full(bridge_data),
     )
 

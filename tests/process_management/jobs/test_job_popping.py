@@ -1402,7 +1402,7 @@ class TestPostInferenceBackpressure:
         state = WorkerState(avg_safety_seconds=10.0, recent_job_ttl=60.0)
         await _queue_n_jobs_for_safety(job_tracker, 3)
         popper = _make_popper(state=state, job_tracker=job_tracker)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
 
     async def test_shallow_safety_backlog_does_not_block(self) -> None:
         """A backlog below the cap leaves popping unthrottled."""
@@ -1410,12 +1410,12 @@ class TestPostInferenceBackpressure:
         state = WorkerState(avg_safety_seconds=10.0, recent_job_ttl=60.0)  # cap 3
         await _queue_n_jobs_for_safety(job_tracker, 2)
         popper = _make_popper(state=state, job_tracker=job_tracker)
-        assert popper._is_post_inference_backlogged() is False
+        assert popper.update_post_inference_backpressure() is False
 
     async def test_empty_backlog_never_blocks(self) -> None:
         """With nothing waiting for safety the gate is inert regardless of timings."""
         popper = _make_popper(state=WorkerState(avg_safety_seconds=99.0, recent_job_ttl=1.0))
-        assert popper._is_post_inference_backlogged() is False
+        assert popper.update_post_inference_backpressure() is False
 
     async def test_cap_rises_when_safety_is_faster(self) -> None:
         """Faster measured safety raises the tolerated backlog (self-tuning, no knob)."""
@@ -1424,8 +1424,8 @@ class TestPostInferenceBackpressure:
         slow = _make_popper(state=WorkerState(avg_safety_seconds=10.0, recent_job_ttl=60.0), job_tracker=job_tracker)
         fast = _make_popper(state=WorkerState(avg_safety_seconds=2.0, recent_job_ttl=60.0), job_tracker=job_tracker)
         # cap_slow = int(30/10)=3 -> 5 blocks; cap_fast = int(30/2)=15 -> 5 is fine.
-        assert slow._is_post_inference_backlogged() is True
-        assert fast._is_post_inference_backlogged() is False
+        assert slow.update_post_inference_backpressure() is True
+        assert fast.update_post_inference_backpressure() is False
 
     async def test_cap_tightens_for_shorter_ttl(self) -> None:
         """A shorter horde deadline lowers the cap so jobs still clear in time."""
@@ -1436,8 +1436,8 @@ class TestPostInferenceBackpressure:
         long_ttl = _make_popper(state=long_state, job_tracker=job_tracker)
         short_ttl = _make_popper(state=short_state, job_tracker=job_tracker)
         # long: int(150/5)=30 -> 4 fine; short: int(15/5)=3 -> 4 blocks.
-        assert long_ttl._is_post_inference_backlogged() is False
-        assert short_ttl._is_post_inference_backlogged() is True
+        assert long_ttl.update_post_inference_backpressure() is False
+        assert short_ttl.update_post_inference_backpressure() is True
 
     async def test_falls_back_to_defaults_without_measurements(self) -> None:
         """Before any safety sample or ttl, a conservative default cap still bounds the backlog."""
@@ -1445,7 +1445,7 @@ class TestPostInferenceBackpressure:
         # defaults: 8s safety, 150s ttl -> budget 75s -> cap int(75/8)=9.
         await _queue_n_jobs_for_safety(job_tracker, 9)
         popper = _make_popper(state=WorkerState(), job_tracker=job_tracker)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
 
     async def test_cap_scales_with_safety_process_count(self) -> None:
         """Two safety processes clear the backlog twice as fast, so the cap doubles."""
@@ -1458,8 +1458,8 @@ class TestPostInferenceBackpressure:
             job_tracker=job_tracker,
             process_map=_make_process_map_with_available_processes(num_safety=2),
         )
-        assert one._is_post_inference_backlogged() is True  # cap 3 < 5
-        assert two._is_post_inference_backlogged() is False  # cap 6 >= 5
+        assert one.update_post_inference_backpressure() is True  # cap 3 < 5
+        assert two.update_post_inference_backpressure() is False  # cap 6 >= 5
 
     async def test_api_job_pop_records_skip_reason_when_backlogged(self) -> None:
         """A pop suppressed by backpressure records the reason and sends no request."""
@@ -1479,6 +1479,63 @@ class TestPostInferenceBackpressure:
 
         session.submit_request.assert_not_awaited()
         assert state.last_pop_skipped_reasons.get("safety_backlog", 0) >= 1
+
+    @pytest.mark.parametrize("submit_first", [False, True])
+    async def test_simultaneous_downstream_holds_release_independently(self, submit_first: bool) -> None:
+        """Check both stage orders, read-only projections, gate reasons and resumption."""
+        manager = make_testable_process_manager()
+        tracker = manager._job_tracker
+        state = manager._state
+        state.avg_safety_seconds = 10
+        state.recent_job_ttl = 60
+        session = Mock()
+        session.submit_request = AsyncMock(return_value=_no_job_answer())
+        popper = _make_popper(
+            state=state,
+            job_tracker=tracker,
+            process_map=_make_process_map_with_available_processes(),
+            horde_client_session=session,
+        )
+        manager._job_popper = popper
+
+        async def fill_submit() -> None:
+            for _ in range(popper._submit_backlog_cap()):
+                await tracker.queue_for_submit(Mock(sdk_api_job_info=make_job_pop_response()))
+
+        def reason() -> str:
+            readings = manager._collect_pop_governor_readings(time.time())
+            return next(r.reason or "" for r in readings if r.name == "post_inference_backpressure")
+
+        if submit_first:
+            await fill_submit()
+        else:
+            await _queue_n_jobs_for_safety(tracker, popper._max_safe_safety_backlog())
+        for _ in range(3):
+            assert reason().startswith("submit" if submit_first else "safety")
+        assert not popper._safety_backpressure_engaged and not popper._submit_backpressure_engaged
+        await popper.api_job_pop(urgent=True)
+        assert state.last_pop_gate == ("submit_backlog" if submit_first else "safety_backlog")
+        if submit_first:
+            await _queue_n_jobs_for_safety(tracker, popper._max_safe_safety_backlog())
+        else:
+            await fill_submit()
+        await popper.api_job_pop(urgent=True)
+        assert state.last_pop_gate == "safety_backlog"
+        assert reason().startswith("safety and submit")
+        for info in tracker.jobs_pending_safety_check:
+            await tracker.abandon_pending_safety(info)
+        await popper.api_job_pop(urgent=True)
+        assert state.last_pop_gate == "submit_backlog"
+        assert "safety_backlog" not in state.last_pop_skipped_reasons
+        assert reason().startswith("submit")
+        session.submit_request.assert_not_awaited()
+        for info in tracker.jobs_pending_submit:
+            await tracker.finalize_submitted(info)
+        manager._update_pop_governors()
+        assert not reason()
+        assert "submit_backlog" not in state.last_pop_skipped_reasons
+        await popper.api_job_pop(urgent=True)
+        session.submit_request.assert_awaited_once()
 
     def test_hungry_is_false_when_backlogged(self) -> None:
         """The fast-pop path also yields to backpressure so it cannot bypass the gate."""
@@ -1536,13 +1593,13 @@ class TestBackpressureReleaseHysteresis:
         tracker = popper._job_tracker
 
         tracker.set_backlog(4)
-        assert popper._is_post_inference_backlogged() is True  # engage at cap
+        assert popper.update_post_inference_backpressure() is True  # engage at cap
 
         tracker.set_backlog(3)
-        assert popper._is_post_inference_backlogged() is True  # above the lower bound: still engaged
+        assert popper.update_post_inference_backpressure() is True  # above the lower bound: still engaged
 
         tracker.set_backlog(2)
-        assert popper._is_post_inference_backlogged() is False  # at/below the lower bound: released
+        assert popper.update_post_inference_backpressure() is False  # at/below the lower bound: released
 
     def test_released_gate_does_not_reengage_until_cap_again(self) -> None:
         """After release, a backlog between the bounds does not re-engage until it reaches the cap again."""
@@ -1550,14 +1607,14 @@ class TestBackpressureReleaseHysteresis:
         tracker = popper._job_tracker
 
         tracker.set_backlog(4)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
         tracker.set_backlog(1)
-        assert popper._is_post_inference_backlogged() is False  # released
+        assert popper.update_post_inference_backpressure() is False  # released
 
         tracker.set_backlog(3)  # between bounds, but coming from released state
-        assert popper._is_post_inference_backlogged() is False
+        assert popper.update_post_inference_backpressure() is False
         tracker.set_backlog(4)  # back at the cap
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
 
     def test_small_backlog_is_a_noop(self) -> None:
         """A backlog that never reaches the cap never engages the gate."""
@@ -1566,7 +1623,7 @@ class TestBackpressureReleaseHysteresis:
 
         for depth in (0, 1, 2, 3, 3, 2, 1, 0):
             tracker.set_backlog(depth)
-            assert popper._is_post_inference_backlogged() is False
+            assert popper.update_post_inference_backpressure() is False
 
 
 class TestHandleConsecutiveFailures:
@@ -2238,9 +2295,11 @@ class TestApiJobPopFullFlow:
         """A successful pop with a valid job should add it to the queue."""
         job_response = make_job_pop_response()
         popper = self._make_ready_popper(api_response=job_response)
+        popper._state.conclude_image_pop(popper._clock() - 5, empty=True)
 
         await popper.api_job_pop()
 
+        assert not popper._state.pop_no_jobs_evidence_fresh(popper._clock())
         assert len(popper._job_tracker.jobs_pending_inference) == 1
         assert popper._state.last_pop_no_jobs_available is False
 
@@ -3990,6 +4049,45 @@ class TestPerCardIntake:
         session = Mock()
         session.submit_request = AsyncMock(return_value=RequestErrorResponse(message="no jobs"))
         return session
+
+    @pytest.mark.parametrize("failure", ["Wrong credentials", "maintenance mode", "no jobs", "timeout"])
+    async def test_unsuccessful_attempt_invalidates_demand_evidence(self, failure: str) -> None:
+        """An error concludes the attempt without confirming an earlier empty offer."""
+        session = self._session()
+        popper = self._two_card_popper(
+            large_card_queue_size=1,
+            job_tracker=JobTracker(),
+            session=session,
+            card_budgets={0: 15, 1: 15},
+        )
+        state = popper._state
+        state.conclude_image_pop(popper._clock() - 5, empty=True)
+        before = state.last_pop_attempt_completed_at
+        assert state.pop_no_jobs_evidence_fresh(popper._clock())
+        if failure == "timeout":
+            session.submit_request.side_effect = TimeoutError()
+        else:
+            session.submit_request.return_value = RequestErrorResponse(message=failure)
+        await popper.api_job_pop(urgent=True)
+        session.submit_request.assert_awaited_once()
+        assert state.last_pop_attempt_completed_at > before
+        assert popper.is_in_error_backoff is (failure != "maintenance mode")
+        assert not state.pop_no_jobs_evidence_fresh(popper._clock())
+
+    async def test_empty_card_offer_only_excuses_idle_after_rotation(self) -> None:
+        """Exercise the real response type and scoped rotation through the network seam."""
+        session = self._session()
+        session.submit_request.return_value = _no_job_answer()
+        popper = self._two_card_popper(
+            large_card_queue_size=1,
+            job_tracker=JobTracker(),
+            session=session,
+            card_budgets={0: 15, 1: 15},
+        )
+        for expected in (False, True):
+            await popper.api_job_pop(urgent=True)
+            assert popper._state.pop_no_jobs_evidence_fresh(popper._clock()) is expected
+        assert session.submit_request.await_count == 2
 
     @staticmethod
     async def _hold_jobs_past_the_warm_up(job_tracker: JobTracker, jobs: list[ImageGenerateJobPopResponse]) -> None:

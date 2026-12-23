@@ -474,14 +474,14 @@ class TestSafetyBacklogHysteresisLatch:
         popper, tracker = self._popper_with_fixed_cap(cap)
 
         tracker.set_backlog(cap)
-        assert popper._is_post_inference_backlogged() is True, "precondition: the latch engages at the cap"
+        assert popper.update_post_inference_backpressure() is True, "precondition: the latch engages at the cap"
 
         # Hysteresis: the latch deliberately holds while the backlog hovers just under the cap.
         tracker.set_backlog(cap - 1)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
 
         tracker.set_backlog(0)
-        assert popper._is_post_inference_backlogged() is False, (
+        assert popper.update_post_inference_backpressure() is False, (
             "a drained safety stage must reopen intake; a latch that survives its own release condition is a wedge"
         )
 
@@ -494,11 +494,11 @@ class TestSafetyBacklogHysteresisLatch:
         cap = 10
         popper, tracker = self._popper_with_fixed_cap(cap)
         tracker.set_backlog(cap)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
 
         for backlog in range(cap, -1, -1):
             tracker.set_backlog(backlog)
-            if not popper._is_post_inference_backlogged():
+            if not popper.update_post_inference_backpressure():
                 assert backlog < cap, "the latch must release strictly below the depth that engaged it"
                 return
         pytest.fail("the latch never released, even at an empty safety stage")
@@ -507,10 +507,10 @@ class TestSafetyBacklogHysteresisLatch:
         """Bounded resolution: the verdict is deterministic in the current backlog, so release costs one read."""
         popper, tracker = self._popper_with_fixed_cap(4)
         tracker.set_backlog(4)
-        assert popper._is_post_inference_backlogged() is True
+        assert popper.update_post_inference_backpressure() is True
         tracker.set_backlog(0)
-        assert popper._is_post_inference_backlogged() is False
-        assert popper._is_post_inference_backlogged() is False, "the verdict is stable, not alternating"
+        assert popper.update_post_inference_backpressure() is False
+        assert popper.update_post_inference_backpressure() is False, "the verdict is stable, not alternating"
 
 
 class TestQueueFullPopGate:

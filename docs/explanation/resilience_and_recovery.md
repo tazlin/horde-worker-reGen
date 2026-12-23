@@ -629,7 +629,7 @@ manager-side **actions**:
   every process idle, held long enough to rule out the transient all-idle gap
   between jobs), a recurring [orphaned-job](#stranded-in-progress-jobs) punt
   storm, or job pops held at one gate past `POP_GATE_HELD_WEDGE_SECONDS` with
-  no job submitted behind it. A busy, slow, replacing, or model-loading worker is never wedged, and a
+  no successful submit during that window. A busy, slow, replacing, or model-loading worker is never wedged, and a
   queue deliberately held while a heavy model establishes whole-card residency is
   excused by a bounded grace, as is one held while a churn governor defers a new
   whole-card establishment (see
@@ -675,9 +675,11 @@ manager-side **actions**:
   Every signal above names a condition, and a condition nobody modelled holds the
   intake path just as effectively, so the assessment also carries one
   **failure-independent backstop**: pops held at the same gate for longer than
-  `POP_GATE_HELD_WEDGE_SECONDS` (15 minutes), with no pop attempt reaching the
-  horde in that span and no job submitted since the hold began, is a wedge
-  whichever gate it is. Work completed end to end is the proof it keys on
+  `POP_GATE_HELD_WEDGE_SECONDS` (15 minutes), with no concluded pop attempt or
+  successful submit in that window, is a wedge. Each newly observed successful
+  submit restarts the window without resetting the displayed gate age. Deliberate
+  worker-wide pauses and the image role being off do not trip this check. The
+  other checks can still see a stalled job during an operator pause. Work completed end to end is the proof it keys on
   precisely because no gate-holding failure can produce it on its own, which is
   what lets the check stand over gates added later. The count is
   `JobTracker.total_num_successful_submits`: jobs whose unfaulted generation

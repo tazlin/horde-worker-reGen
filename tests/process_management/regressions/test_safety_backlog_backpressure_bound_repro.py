@@ -6,7 +6,7 @@ climbed monotonically as inference outpaced safety, until jobs aged past their h
 backpressure exists to bound that: when the backlog reaches the self-tuning cap, intake stops until the
 backlog drains below the lower hysteresis bound, so arrivals cannot outrun the slow stage indefinitely.
 
-This drives the real :meth:`JobPopper._is_post_inference_backlogged` gate across a producer/consumer loop
+This drives the real :meth:`JobPopper.update_post_inference_backpressure` gate across a producer/consumer loop
 and asserts the backlog settles into a small band around the cap rather than the unbounded climb the ungated
 pipeline showed.
 """
@@ -35,7 +35,7 @@ def test_two_producers_slow_safety_never_grows_backlog_unboundedly() -> None:
         backlog = max(0, backlog - consumer_rate)
         tracker.set_backlog(backlog)
         # Intake only admits (and thus feeds more completions into safety) while the gate is open.
-        if not popper._is_post_inference_backlogged():
+        if not popper.update_post_inference_backpressure():
             backlog += producer_rate
         tracker.set_backlog(backlog)
         peak_backlog = max(peak_backlog, backlog)

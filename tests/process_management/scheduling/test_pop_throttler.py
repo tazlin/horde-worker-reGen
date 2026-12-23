@@ -231,8 +231,9 @@ class TestOnNoJobsAvailable:
         throttler.on_no_jobs_available(102.0, queue_empty=True)
         assert throttler._time_spent_no_jobs_available == pytest.approx(2.0)
 
-        # Non-empty poll does NOT reset the tracker (by design)
+        # A busy interval cannot be charged when the next idle poll arrives.
         throttler.on_no_jobs_available(105.0, queue_empty=False)
+        throttler.on_no_jobs_available(120.0, queue_empty=True)
         assert throttler._time_spent_no_jobs_available == pytest.approx(2.0)
 
 
@@ -246,7 +247,7 @@ class TestOnJobPopped:
         throttler.on_no_jobs_available(103.0, queue_empty=True)
         assert throttler._last_pop_no_jobs_available_time == 103.0
 
-        throttler.on_job_popped()
+        throttler.end_no_jobs_interval()
         assert throttler._last_pop_no_jobs_available_time == 0.0
 
 

@@ -3006,7 +3006,7 @@ class TestNoJobsEvidenceDoesNotDisableTheReaper:
         plm = _make_plm(process_map=process_map)
         plm._replace_inference_process = Mock()  # type: ignore[method-assign]
         plm._state.last_pop_no_jobs_available = last_pop_no_jobs_available
-        plm._state.last_pop_attempt_completed_at = time.time() - attempt_age_seconds
+        plm._state.conclude_image_pop(time.time() - attempt_age_seconds, empty=last_pop_no_jobs_available)
         return plm
 
     def test_slots_wedged_in_startup_are_reaped_despite_stale_no_jobs_evidence(self) -> None:

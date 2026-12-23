@@ -111,7 +111,9 @@ class PopThrottler:
 
     def on_no_jobs_available(self, cur_time: float, *, queue_empty: bool) -> None:
         """Track idle time when no jobs are available."""
-        if queue_empty:
+        if not queue_empty:
+            self.end_no_jobs_interval()
+        else:
             if self._last_pop_no_jobs_available_time == 0.0:
                 self._last_pop_no_jobs_available_time = cur_time
             self._time_spent_no_jobs_available += cur_time - self._last_pop_no_jobs_available_time
@@ -119,8 +121,8 @@ class PopThrottler:
                 self._max_time_spent_no_jobs_available = self._time_spent_no_jobs_available
             self._last_pop_no_jobs_available_time = cur_time
 
-    def on_job_popped(self) -> None:
-        """Reset idle tracking after a job is popped."""
+    def end_no_jobs_interval(self) -> None:
+        """Stop accruing idle time until the next fresh empty answer."""
         self._last_pop_no_jobs_available_time = 0.0
 
     def should_wait_for_megapixelsteps(self, bridge_data: reGenBridgeData) -> bool:
