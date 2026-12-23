@@ -17,6 +17,7 @@ from horde_model_reference.model_reference_records import ImageGenerationModelRe
 from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse
 from loguru import logger
 
+from horde_worker_regen.bridge_data.gpu_config import fleet_image_models
 from horde_worker_regen.compute_mode import is_cpu_only_install
 from horde_worker_regen.process_management.config.runtime_config import RuntimeConfig
 from horde_worker_regen.process_management.config.worker_state import WorkerState
@@ -5885,6 +5886,20 @@ class InferenceScheduler:
             or self.ram_reclaim_cycle_grace_active()
         )
 
+    def _configured_image_models(self) -> list[str]:
+        """Read shared inventory from the current plan, falling back to globals before card setup."""
+        if not self._card_runtimes:
+            return self._runtime_config.bridge_data.image_models_to_load
+        return fleet_image_models(card.config for card in self._card_runtimes.values())
+
+    def _largest_configured_context_mb(self, *, default: float) -> float:
+        """Price the largest possible context on this host, including override-only models."""
+        seeds = (
+            predict_context_ram_mb(self._model_metadata.get_baseline(model), model)
+            for model in self._configured_image_models()
+        )
+        return max((seed for seed in seeds if seed is not None), default=default)
+
     def _ram_per_process_ceiling_mb(self) -> float | None:
         """The configured per-process resident-RAM ceiling (MB), or None when disabled/unset.
 
@@ -5894,11 +5909,7 @@ class InferenceScheduler:
         ceiling = config_number(self._runtime_config.bridge_data.ram_per_process_max_mb)
         if ceiling is None or ceiling <= 0:
             return None
-        seeds = [
-            predict_context_ram_mb(self._model_metadata.get_baseline(model), model)
-            for model in self._runtime_config.bridge_data.image_models_to_load
-        ]
-        largest_seed = max((seed for seed in seeds if seed is not None), default=0.0)
+        largest_seed = self._largest_configured_context_mb(default=0.0)
         return ram_headroom(None, context_cost_mb=largest_seed, per_process_max_mb=ceiling).per_process_ceiling_mb
 
     def _outstanding_planned_ram_mb(self) -> float:
@@ -5941,11 +5952,7 @@ class InferenceScheduler:
         ]
         if measured:
             return max(measured)
-        seeds = [
-            predict_context_ram_mb(self._model_metadata.get_baseline(model), model)
-            for model in self._runtime_config.bridge_data.image_models_to_load
-        ]
-        return max((seed for seed in seeds if seed is not None), default=FRESH_INFERENCE_CHILD_BASELINE_MB)
+        return self._largest_configured_context_mb(default=FRESH_INFERENCE_CHILD_BASELINE_MB)
 
     def _committed_vram_reserve_mb(self, *, device_index: int | None = None) -> float:
         """Return the combined committed VRAM (MB) across every flow in the shared ledger.
@@ -7006,7 +7013,7 @@ class InferenceScheduler:
         if total_vram_mb is None or total_vram_mb <= 0:
             return None
         config = self._card_bridge_data(device_index)
-        offered = config.image_models_to_load
+        offered = self._configured_image_models() if device_index is None else config.image_models_to_load
         offered_models = (
             frozenset(str(model) for model in offered)
             if isinstance(offered, (list, tuple, set, frozenset))
@@ -15968,7 +15975,7 @@ class InferenceScheduler:
         Returns True if an idle resident model's unload was issued (room is on the way), False if there
         was nothing to reclaim.
         """
-        bridge_data = self._runtime_config.bridge_data
+        configured = self._configured_image_models() if not under_pressure else []
         wanted_models = self._compute_wanted_models()
         next_n_models = list(self._job_tracker.next_models(self._max_inference_processes))
         self._log_next_models_for_vram_unload(
@@ -16034,7 +16041,7 @@ class InferenceScheduler:
                 continue
 
             if process_info.loaded_horde_model_name is not None:
-                if len(bridge_data.image_models_to_load) == 1 and not under_pressure:
+                if configured == [process_info.loaded_horde_model_name]:
                     logger.debug("Not unloading models from VRAM because there is only one model to load.")
                     continue
 
@@ -16287,8 +16294,6 @@ class InferenceScheduler:
         given room. It never evicts an in-progress (live) model, a resident copy a queued job past its
         anti-starvation age is waiting to run on, or a slot that owns a dispatched job.
         """
-        bridge_data = self._runtime_config.bridge_data
-
         # An empty queue short-circuits the *normal* path (nothing to make room for), but not the pressure
         # path: under the RAM danger floor the held pops drain the queue, and the idle resident footprint
         # left behind is precisely what must be reclaimed to get the host back off its floor. Gating the
@@ -16296,13 +16301,12 @@ class InferenceScheduler:
         if len(self._job_tracker.jobs_pending_inference) == 0 and not under_pressure:
             return False
 
-        if (
-            self._max_concurrent_inference_processes == 1
-            and len(bridge_data.image_models_to_load) == 1
-            and not under_pressure
-        ):
-            return False
-
+        # Protect only a current sole model. A reload can leave yesterday's model on the idle lane.
+        configured = (
+            self._configured_image_models()
+            if self._max_concurrent_inference_processes == 1 and not under_pressure
+            else []
+        )
         wanted_models = self._compute_wanted_models()
         in_progress_models = {job.model for job in self._job_tracker.jobs_in_progress}
         starving_pending_models = (
@@ -16330,6 +16334,8 @@ class InferenceScheduler:
                 continue
 
             if process_info.loaded_horde_model_name is not None:
+                if configured == [process_info.loaded_horde_model_name]:
+                    continue
                 if self._horde_model_map.is_model_loading(process_info.loaded_horde_model_name):
                     continue
 

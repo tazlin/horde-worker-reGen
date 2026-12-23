@@ -26,6 +26,7 @@ returned config must be treated as read-only by consumers.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from horde_sdk.worker.dispatch.ai_horde.bridge_data import MetaInstruction
 from loguru import logger
@@ -38,6 +39,7 @@ from horde_worker_regen.bridge_data.data_model import (
     compute_performance_timeout,
     reGenBridgeData,
 )
+from horde_worker_regen.capabilities import serves_image_generation
 
 # The base for performance-mode timeout scaling, mirroring reGenBridgeData.process_timeout's field default.
 # A card with a performance mode set recomputes its timeout from this base; without one it keeps the global
@@ -137,9 +139,7 @@ def _renormalize_overridden_config(resolved: reGenBridgeData, *, changed_fields:
     # read. A card that replaces either list needs the same subtraction, because the pop offer and card
     # eligibility read the card's ``image_models_to_load`` as the card's served models.
     if changed_fields & {"image_models_to_load", "image_models_to_skip"}:
-        skipped = set(resolved.image_models_to_skip or [])
-        if skipped:
-            resolved.image_models_to_load = [model for model in resolved.image_models_to_load if model not in skipped]
+        resolved.image_models_to_load = effective_image_models(resolved)
 
 
 def _split_meta_instructions(entries: list[str]) -> tuple[list[str], list[str] | None]:
@@ -176,6 +176,16 @@ def resolve_all_effective_gpu_configs(
     for index in device_indices:
         override = base.gpu_overrides.get(index)
         config = resolve_effective_gpu_config(base, override)
+        # A replacement list is applied after the global role and custom registry checks. It must
+        # neither re-enable a disabled workload nor bring back a rejected local file.
+        if override is not None and override.image_models_to_load is not None:
+            if not serves_image_generation(dreamer=base.dreamer):
+                config.image_models_to_load = []
+            else:
+                rejected = base._excluded_override_models.union(
+                    {definition.name for definition in base.custom_models} - base.custom_model_ready_names
+                )
+                config.image_models_to_load = [name for name in config.image_models_to_load if name not in rejected]
         configs[index] = config
         if override is None:
             continue
@@ -189,3 +199,16 @@ def resolve_all_effective_gpu_configs(
                     "List individual model names on this card or use meta commands in the global configuration.",
                 )
     return configs
+
+
+def effective_image_models(config: reGenBridgeData) -> list[str]:
+    """Return this card's load list after literal skips, including when the card inherits both lists."""
+    if not config.image_models_to_skip:
+        return config.image_models_to_load
+    skipped = set(config.image_models_to_skip)
+    return [name for name in config.image_models_to_load if name not in skipped]
+
+
+def fleet_image_models(configs: Iterable[reGenBridgeData]) -> list[str]:
+    """Collect the driven cards' effective models in first-seen order for shared inventory decisions."""
+    return list(dict.fromkeys(name for config in configs for name in effective_image_models(config)))

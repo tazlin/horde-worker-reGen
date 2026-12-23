@@ -49,7 +49,9 @@ def _coordinator(
     """Create the minimal coordinator surface needed for disk-plan refreshes."""
     state = SimpleNamespace(downloads_only_hold=False)
     holder = SimpleNamespace(reference=reference)
-    bridge_data = SimpleNamespace(image_models_to_load=names, extra_model_directories=None)
+    bridge_data = SimpleNamespace(
+        image_models_to_load=names, extra_model_directories=None, custom_model_ready_names=frozenset({"private"})
+    )
     coordinator = ModelDownloadCoordinator(
         state=state,  # type: ignore[arg-type]
         process_map=SimpleNamespace(),  # type: ignore[arg-type]
@@ -67,7 +69,8 @@ def test_plan_recomputes_after_file_appears(tmp_path: Path, monkeypatch: pytest.
     """num_present climbs once a model lands on disk and the throttle window has elapsed."""
     monkeypatch.setenv("AIWORKER_CACHE_HOME", str(_model_tree(tmp_path)))
     reference = {"M": _record("M", "m.safetensors")}
-    coordinator, _holder = _coordinator(reference, ["M"])
+    reference["private"] = _record("private", "local.safetensors")
+    coordinator, _holder = _coordinator(reference, ["M", "private"])
 
     first = coordinator.get_download_plan_summary()
     assert first is not None

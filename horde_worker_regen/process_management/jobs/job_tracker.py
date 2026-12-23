@@ -629,7 +629,7 @@ class JobTracker:
         # card's current achievable ceiling (total net of the noise buffer and the sustained foreign floor), so
         # it is not servable *while that ceiling holds*. Keyed by (model, device_index) to the candidate demand
         # (MB) recorded at hold time; consulted by is_model_locally_unservable_for so pop advertising and
-        # dispatch both stop offering the model. The hold is not permanent: is_model_held_by_ceiling re-reads
+        # dispatch both stop offering the model. The hold is not permanent: release_recovered_ceiling_holds re-reads
         # the *current* ceiling via the injected provider and lifts the hold once the ceiling has receded past
         # the hysteresis margin (the foreign floor dropped, e.g. the operator freed other-process VRAM), so the
         # model becomes advertisable again with no operator action; a later shortfall re-arms it.
@@ -745,7 +745,7 @@ class JobTracker:
     ) -> bool:
         """Place (or refresh) a conditional ceiling hold on a model; return True when newly armed.
 
-        Records the candidate demand (MB) the hold was taken under, so :meth:`is_model_held_by_ceiling` can lift
+        Records the candidate demand (MB) the hold was taken under, so :meth:`release_recovered_ceiling_holds` can lift
         it once the current ceiling recedes past the hysteresis margin. Returns True only when the hold was not
         already present (a fresh arm, or a re-arm after an earlier lift), so a caller can edge-trigger its one
         operator warning on each arm rather than on every evaluation. ``device_index`` is None on a single-GPU
@@ -758,44 +758,32 @@ class JobTracker:
         self._ceiling_held_models[key] = candidate_mb
         return newly_armed
 
-    def is_model_held_by_ceiling(self, model: str | None, *, device_index: int | None = None) -> bool:
-        """Return whether ``model`` is currently held below a card's achievable ceiling, lifting stale holds.
+    def _ceiling_still_holds(self, key: tuple[str, int | None]) -> bool:
+        ceiling = self._achievable_ceiling_provider(key[1]) if self._achievable_ceiling_provider else None
+        return ceiling is None or HysteresisLatch(active=True).update(
+            self._ceiling_held_models[key] - ceiling,
+            engage_at=0.0,
+            release_at=-self._CEILING_HOLD_LIFT_MARGIN_MB,
+        )
 
-        A live predicate, not a latch: each matching hold is re-checked against the *current* achievable ceiling
-        read through the injected provider. A hold is lifted (and forgotten, so a later shortfall re-arms and may
-        re-warn) once the candidate fits the current ceiling with the hysteresis margin to spare
-        (``candidate <= ceiling - margin``); until then it stays held. When no current ceiling can be read (no
-        provider wired, or the card has no reading yet) the hold cannot be proven lifted and is kept. With
-        ``device_index`` given, the card's own hold and any worker-wide (None-keyed) hold are considered; with
-        None, every card's hold for the model is (so a single-GPU query, with one None-keyed entry, is
-        unchanged).
+    def release_recovered_ceiling_holds(self) -> None:
+        """Forget holds with a full margin of spare capacity once per manager tick, even while intake pauses."""
+        for key in tuple(self._ceiling_held_models):
+            if not self._ceiling_still_holds(key):
+                del self._ceiling_held_models[key]
+
+    def is_model_held_by_ceiling(self, model: str | None, *, device_index: int | None = None) -> bool:
+        """Project the live ceiling without letting a dashboard read permanently clear a hold.
+
+        A specific card also inherits a worker-wide hold. A worker-wide query considers every card.
+        Missing readings cannot prove recovery. Only the manager tick commits a release.
         """
         if model is None:
             return False
-        if device_index is None:
-            candidate_keys = [key for key in self._ceiling_held_models if key[0] == model]
-        else:
-            candidate_keys = [
-                key for key in ((model, device_index), (model, None)) if key in self._ceiling_held_models
-            ]
-        held = False
-        for key in candidate_keys:
-            candidate_mb = self._ceiling_held_models[key]
-            current_ceiling_mb = (
-                self._achievable_ceiling_provider(key[1]) if self._achievable_ceiling_provider is not None else None
-            )
-            if current_ceiling_mb is None:
-                held = True
-                continue
-            if HysteresisLatch(active=True).update(
-                candidate_mb - current_ceiling_mb,
-                engage_at=0.0,
-                release_at=-self._CEILING_HOLD_LIFT_MARGIN_MB,
-            ):
-                held = True
-            else:
-                del self._ceiling_held_models[key]
-        return held
+        keys = self._ceiling_held_models if device_index is None else ((model, device_index), (model, None))
+        return any(
+            self._ceiling_still_holds(key) for key in keys if key[0] == model and key in self._ceiling_held_models
+        )
 
     def get_model_overbudget_fault_count(self, model: str | None, *, device_index: int | None = None) -> int:
         """Return the consecutive terminal over-budget fault count for ``model`` (0 if none).

@@ -45,6 +45,7 @@ from horde_sdk.worker.feature_flags import (
 )
 from strenum import StrEnum
 
+from horde_worker_regen.bridge_data.gpu_config import effective_image_models
 from horde_worker_regen.process_management.models.model_sizing import is_extra_large_model
 from horde_worker_regen.process_management.resources.model_serviceability import check_card_weight_budget
 from horde_worker_regen.process_management.resources.resource_budget import predict_job_weight_mb
@@ -344,7 +345,7 @@ def card_eligibility_for(
             device_index=card.device_index,
             total_vram_mb=card.total_vram_mb,
             config=card.config,
-            served_models=frozenset(card.config.image_models_to_load),
+            served_models=frozenset(effective_image_models(card.config)),
             fixed_reserved_vram_mb=reserved_by_card.get(card.device_index, 0.0),
         )
         for card in card_runtimes.values()

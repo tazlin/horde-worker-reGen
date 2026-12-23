@@ -222,3 +222,42 @@ def test_an_env_var_config_with_the_key_absent_loads_top_2(monkeypatch: pytest.M
 
     assert bridge_data.meta_load_instructions == list(DEFAULT_IMAGE_MODELS_TO_LOAD)
     assert _default_lines(warnings) == [DEFAULT_IMAGE_MODELS_MESSAGE]
+
+
+@pytest.mark.parametrize("dreamer", [True, False])
+def test_card_list_cannot_reenable_disabled_images(tmp_path: Path, dreamer: bool) -> None:
+    """Only driven cards contribute, after per-card skips and worker role policy."""
+    from horde_worker_regen.bridge_data.gpu_config import fleet_image_models, resolve_all_effective_gpu_configs
+
+    bridge, _ = _load(
+        tmp_path,
+        f"dreamer: {str(dreamer).lower()}\nalchemist: true\n"
+        "gpu_overrides:\n  0:\n    models_to_load: [Deliberate, skipped]\n    models_to_skip: [skipped]\n"
+        "  1:\n    models_to_load: [undriven]\n",
+    )
+    cards = resolve_all_effective_gpu_configs(bridge, [0, 2])
+    assert fleet_image_models(cards.values()) == (["Deliberate"] if dreamer else [])
+    assert cards[2].image_models_to_load == bridge.image_models_to_load == []
+
+
+@pytest.mark.parametrize("on_disk_only", [False, True])
+def test_override_models_obey_reference_and_disk_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_disk_only: bool
+) -> None:
+    """Reject unknown models and enforce disk-only mode without expanding the inherited default."""
+    from horde_worker_regen.bridge_data.gpu_config import resolve_all_effective_gpu_configs
+    from tests.test_only_models_on_disk import _manager_with_beta
+
+    monkeypatch.setenv("AIWORKER_CACHE_HOME", str(tmp_path))
+    manager = _manager_with_beta(tmp_path, monkeypatch)
+    bridge, _ = _load(
+        tmp_path,
+        f"only_models_on_disk: {str(on_disk_only).lower()}\n"
+        "gpu_overrides:\n  0:\n    models_to_load: [Canonical-Absent, Beta-Present, unknown]\n",
+    )
+    BridgeDataLoader._resolve_meta_instructions(bridge, manager)  # type: ignore[arg-type]
+    cards = resolve_all_effective_gpu_configs(bridge, [0, 1])
+    expected = ["Beta-Present"] if on_disk_only else ["Canonical-Absent", "Beta-Present"]
+    assert cards[0].image_models_to_load == expected
+    assert cards[1].image_models_to_load == bridge.image_models_to_load == []
+    assert bridge.gpu_overrides[0].image_models_to_load == ["Canonical-Absent", "Beta-Present", "unknown"]

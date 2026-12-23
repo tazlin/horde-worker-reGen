@@ -1671,7 +1671,10 @@ fp8 checkpoint under a heavy desktop can fit it once the desktop's VRAM is relea
 candidate demand it was taken under and is re-evaluated against the card's *current* achievable ceiling on
 every pop/dispatch check: it lifts automatically, with no operator action, once the candidate fits the
 current ceiling with a small hysteresis margin (256 MB, so a ceiling hovering at the demand does not flap the
-hold on and off). When the foreign floor recedes (the operator closes other GPU apps, or safety is demoted
+hold on and off). Reads project that fit without changing the stored hold.
+`_control_loop_tick` calls `JobTracker.release_recovered_ceiling_holds` even when intake pauses.
+A recovery seen only between ticks leaves the stored hold intact if capacity falls again.
+When the foreign floor recedes (the operator closes other GPU apps, or safety is demoted
 off-GPU), the sustained floor falls as its high samples age out of the trailing window, the ceiling rises,
 and the model becomes advertisable again; a later shortfall re-arms the hold and re-warns (edge-triggered on
 each arm). The operator warning names the arithmetic (the model's demand, the card's current achievable
@@ -2188,16 +2191,20 @@ scheduler evaluates the full job against every configured card. If no card is el
 scheduling fault with per-card reasons, removes that head from runnable work, and continues to a valid follower rather
 than repeatedly trying an impossible placement.
 
-When the local queue becomes lopsided - a card cannot serve at least `gpu_pop_balance_threshold` (default
-0.5) of the held work - the next pop prioritizes that under-fed card's capabilities
-([`under_fed_card`][horde_worker_regen.process_management.gpu.gpu_pop_shaping.under_fed_card]), so the horde
-returns work the starved card can actually run rather than more for the already-fed cards. This changes the
-order of heterogeneous card scopes; it is not what makes their offers safe.
+For each card, [`under_fed_cards`][horde_worker_regen.process_management.gpu.gpu_pop_shaping.under_fed_cards]
+counts held jobs it cannot serve. A positive share reaching `gpu_pop_balance_threshold` (default
+0.5) qualifies for priority. Of the cards tied for the highest share, the popper considers those
+open for intake and still eligible for priority under the standby rule. A sole candidate takes
+priority directly. Tied candidates share the ordinary card rotation cursor. The turn is spent when
+the offer is scoped, even if a later model gate withholds it or the horde has no job for it.
+This keeps one empty offer from blocking an equally under-fed sibling.
 
 The "locally unservable" breaker (above) is likewise **per card**: a model's over-budget fault streak is
 keyed to the card it faulted on, so a model the small card cannot run is still advertised and dispatched to a
 larger one, and the popper holds a model back only when *every* card that serves it has flagged it
-unservable. A single-GPU worker has one scope, no pop is ever targeted, and the streak is worker-wide. That
+unservable within the current offer. A targeted offer reads just the target card's breaker.
+Pool ranking and the worker-wide governor consider every serving card, while each card snapshot
+shows that card's own holds. A single-GPU worker has one scope, no pop is ever targeted, and the streak is worker-wide. That
 scope uses the card's canonical profile rather than a separate global-config feature path.
 
 ## See also

@@ -43,6 +43,7 @@ def _make_bridge(image_models_to_load: list[str]) -> SimpleNamespace:
         meta_skip_instructions=None,
         image_models_to_load=image_models_to_load,
         image_models_to_skip=[],
+        gpu_overrides={},
         only_models_on_disk=False,
         load_large_models=False,
         custom_models=[],

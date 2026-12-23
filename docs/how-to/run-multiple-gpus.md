@@ -80,8 +80,12 @@ gpu_overrides:
   1:                         # the 12 GB card
     allow_lora: false
     models_to_load:
-      - "top 3"
+      - "Deliberate"
 ```
+
+The worker downloads models needed by any driven card. In this example only card 1 requests
+`Deliberate` unless card 0 inherits it from the global list. Use literal model names under
+`gpu_overrides`. The worker logs and ignores per-card meta commands such as `top 3`.
 
 Overridable per card: `max_threads`, `queue_size`, `high_performance_mode`, `moderate_performance_mode`,
 `extra_slow_worker`, `preload_timeout`, `models_to_load`, `models_to_skip`, `dynamic_models`, `allow_lora`,
@@ -125,6 +129,8 @@ When cards advertise different models, features, policy, resolution ceilings, or
 rotates complete card-scoped offers. This preserves the relationship between those fields; separately unioning them could ask
 for a model from one card with a feature or size supported only by another. `gpu_pop_balance_threshold`
 (default `0.5`) lets local queue imbalance prioritize the most under-fed card ahead of that fair rotation.
+If several open cards tie for that priority, they take turns even when one gets no jobs or
+its models are withheld locally. A card with a strictly greater imbalance still takes priority.
 Cards with equivalent externally visible offers can safely share a combined request.
 
 ## Concurrency and intake are per card

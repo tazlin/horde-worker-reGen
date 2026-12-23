@@ -332,6 +332,8 @@ class TestConditionalCeilingHold:
         ceiling_box[0] = _IMPOSSIBLE_CANDIDATE_MB + self._MARGIN_MB + 1.0
         assert job_tracker.is_model_held_by_ceiling(_HEAD_MODEL) is False
 
+        job_tracker.release_recovered_ceiling_holds()
+
         # A later shortfall re-arms: newly armed again, so the edge-triggered warning fires once more.
         ceiling_box[0] = 13644.0
         assert job_tracker.hold_model_by_ceiling(_HEAD_MODEL, candidate_mb=_IMPOSSIBLE_CANDIDATE_MB) is True

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from hordelib.feature_impact import FEATURE_KIND, BaselineBurden, BurdenEstimate
 
     from horde_worker_regen.bridge_data.data_model import reGenBridgeData
+    from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
     from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
 
 
@@ -62,6 +63,38 @@ def is_model_locally_unservable(
         return False
     current = time.time() if now is None else now
     return (current - last_overbudget_fault_time) < cooldown_seconds
+
+
+def models_held_for_offer(
+    bridge_data: reGenBridgeData,
+    job_tracker: JobTracker,
+    models: Iterable[str],
+    cards: Mapping[int, CardRuntime] | None,
+    *,
+    multi_gpu_host: bool = False,
+) -> set[str]:
+    """Return models held on every serving card in this offer.
+
+    A targeted offer can contain just one card on a multi-GPU host. Pass the host topology before
+    narrowing the offer so that card still reads its own breaker. Only a real single-card worker
+    stores streaks under the collapsed None key.
+    """
+    # Bridge configuration imports the resource budget through the RAM governor.
+    from horde_worker_regen.bridge_data.gpu_config import effective_image_models
+
+    if not cards or (len(cards) == 1 and not multi_gpu_host):
+        return {model for model in models if is_model_locally_unservable_for(bridge_data, job_tracker, model)}
+
+    candidates = set(models)
+    held: set[str] = set()
+    healthy: set[str] = set()
+    for index, card in cards.items():
+        for model in candidates.intersection(effective_image_models(card.config)):
+            if is_model_locally_unservable_for(bridge_data, job_tracker, model, device_index=index):
+                held.add(model)
+            else:
+                healthy.add(model)
+    return held - healthy
 
 
 def is_model_locally_unservable_for(

@@ -646,6 +646,8 @@ class reGenBridgeData(CombinedHordeBridgeData):
     _custom_model_registry_path: Path | None = PrivateAttr(default=None)
     _custom_model_configured_count: int = PrivateAttr(default=0)
     _models_to_load_configured: bool = PrivateAttr(default=True)
+    # Keep the operator's literal overrides intact when a reference or disk pass rejects some names.
+    _excluded_override_models: frozenset[str] = PrivateAttr(default_factory=frozenset)
 
     gpu_device_indices: list[int] | None = Field(default=None)
     """Which accelerator indices (stable PCI-bus order) this one worker drives.

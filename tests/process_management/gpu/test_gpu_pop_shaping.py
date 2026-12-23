@@ -18,7 +18,7 @@ from horde_worker_regen.process_management.gpu.gpu_pop_shaping import (
     advertised_capabilities,
     card_intake_loads,
     requires_card_scoped_pops,
-    under_fed_card,
+    under_fed_cards,
 )
 from tests.process_management.conftest import make_mock_bridge_data, make_test_card_runtimes
 
@@ -208,28 +208,33 @@ class TestUnderFedCard:
     def test_targets_the_starved_card_when_queue_is_lopsided(self) -> None:
         """Three of four held jobs run only on card 0, so card 1 is under-fed (75% >= 0.5 threshold)."""
         eligible_sets = [{0}, {0}, {0}, {0, 1}]
-        assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.5) == 1
+        assert under_fed_cards(eligible_sets, [0, 1], balance_threshold=0.5) == {1}
 
     def test_no_target_when_queue_is_balanced(self) -> None:
         """When most work is servable by both cards, neither is starved past the threshold."""
         eligible_sets = [{0, 1}, {0, 1}, {0}, {1}]
-        assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.5) is None
+        assert under_fed_cards(eligible_sets, [0, 1], balance_threshold=0.5) == set()
 
     def test_picks_the_most_starved_of_several(self) -> None:
         """Card 2 (served by none of the held jobs) is more under-fed than card 1."""
         eligible_sets = [{0}, {0}, {0, 1}, {0, 1}]
-        assert under_fed_card(eligible_sets, [0, 1, 2], balance_threshold=0.5) == 2
+        assert under_fed_cards(eligible_sets, [0, 1, 2], balance_threshold=0.5) == {2}
 
     def test_single_card_and_empty_queue_never_target(self) -> None:
         """One card cannot be lopsided, and an empty queue gives nothing to balance against."""
-        assert under_fed_card([{0}, {0}], [0], balance_threshold=0.5) is None
-        assert under_fed_card([], [0, 1], balance_threshold=0.5) is None
+        assert under_fed_cards([{0}, {0}], [0], balance_threshold=0.5) == set()
+        assert under_fed_cards([], [0, 1], balance_threshold=0.5) == set()
+
+    def test_ties_ignore_device_order_and_require_positive_imbalance(self) -> None:
+        """With threshold zero, a fully shared queue still leaves the normal offer intact."""
+        assert under_fed_cards([{0}], [2, 0, 1], balance_threshold=1.0) == {1, 2}
+        assert under_fed_cards([{0, 1, 2}], [2, 0, 1], balance_threshold=0.0) == set()
 
     def test_threshold_gates_targeting(self) -> None:
         """Half the queue unservable by card 1 targets it at threshold 0.5 but not at 0.75."""
         eligible_sets = [{0}, {0}, {0, 1}, {0, 1}]
-        assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.5) == 1
-        assert under_fed_card(eligible_sets, [0, 1], balance_threshold=0.75) is None
+        assert under_fed_cards(eligible_sets, [0, 1], balance_threshold=0.5) == {1}
+        assert under_fed_cards(eligible_sets, [0, 1], balance_threshold=0.75) == set()
 
 
 _CARDS = st.integers(min_value=1, max_value=4)

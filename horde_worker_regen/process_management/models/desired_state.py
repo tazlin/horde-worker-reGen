@@ -38,7 +38,7 @@ class ReconcilePlan:
 class DesiredState:
     """Parent-side authority for which image models should be on disk, and why.
 
-    The desired set is the resolved configured set (``bridge_data.image_models_to_load``, passed in fresh on
+    The desired set is the resolved configured set (the effective models of driven cards, passed fresh on
     every reconcile so it is never stale) unioned with the operator's transient picker additions (held here).
     The picker edits this one set rather than sending a parallel, un-reconciled request, so config and picker
     can never diverge. Picker additions live only in memory: a downloaded one stays on disk across a restart,

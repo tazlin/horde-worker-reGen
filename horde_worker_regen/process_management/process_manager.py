@@ -70,7 +70,11 @@ from horde_worker_regen.bridge_data.beta_source import (
 )
 from horde_worker_regen.bridge_data.data_model import ModelPoolConfig, reGenBridgeData
 from horde_worker_regen.bridge_data.disagg_model_selection import compute_vae_cluster_sizes
-from horde_worker_regen.bridge_data.gpu_config import resolve_all_effective_gpu_configs
+from horde_worker_regen.bridge_data.gpu_config import (
+    effective_image_models,
+    fleet_image_models,
+    resolve_all_effective_gpu_configs,
+)
 from horde_worker_regen.capabilities import (
     coerce_bridge_data_to_capabilities,
     enabled_workloads,
@@ -252,6 +256,7 @@ from horde_worker_regen.process_management.resources.reclaim_ladder import (
 from horde_worker_regen.process_management.resources.resource_budget import (
     CommittedReserveLedger,
     is_model_locally_unservable_for,
+    models_held_for_offer,
 )
 from horde_worker_regen.process_management.resources.run_metrics import (
     DecisionKind,
@@ -1483,7 +1488,6 @@ class HordeWorkerProcessManager:
         # cache cadence, so children are not left on empty beta categories until the next full refresh.
         self._pending_publish_incomplete = False
         self._last_pending_publish = 0.0
-        logger.debug(f"Models to load: {bridge_data.image_models_to_load}")
         logger.debug(f"Custom Models to load: {bridge_data.custom_models}")
 
         self.horde_model_reference_manager = horde_model_reference_manager
@@ -1545,7 +1549,10 @@ class HordeWorkerProcessManager:
         # cap can size the resident-context count against the rest of the shared pool.
         self.target_ram_overhead_bytes = min(int(self.total_ram_bytes / 2), 9 * 1024 * 1024 * 1024)
 
-        if any_offered_model_wants_whole_card(self.bridge_data.image_models_to_load):
+        effective_configs = resolve_all_effective_gpu_configs(self.bridge_data, sorted(self._device_map.root) or [0])
+        configured_models = fleet_image_models(effective_configs.values())
+        logger.debug(f"Models to load: {configured_models}")
+        if any_offered_model_wants_whole_card(configured_models):
             if self.total_ram_bytes < (24 * 1024 * 1024 * 1024):
                 raise ValueError(
                     "A configured model requires the whole GPU (e.g. Flux, Stable Cascade), but total system RAM "
@@ -1591,6 +1598,7 @@ class HordeWorkerProcessManager:
         # a one-entry map whose process count and semaphore sizes equal the old global computation, so the
         # total process count and LRU capacity stay identical for one card.
         self._card_runtimes, mp_primitives = self._build_card_runtimes(
+            effective_configs=effective_configs,
             ctx=ctx,
             mp_primitives=mp_primitives,
             max_threads_ceiling=ceiling,
@@ -1751,6 +1759,7 @@ class HordeWorkerProcessManager:
             bridge_data_provider=lambda: self.bridge_data,
             stable_diffusion_reference_provider=lambda: self.stable_diffusion_reference,
             enable_background_downloads=self._enable_background_downloads,
+            configured_models_provider=self._fleet_image_models,
             pool_pending_models_provider=lambda: self._model_pool.pending_download_models(),
             on_event=self._run_metrics.record_event,
         )
@@ -2180,7 +2189,7 @@ class HordeWorkerProcessManager:
             build_pool_params(
                 bridge_data.model_pool,
                 self.max_inference_processes,
-                eligible_models=self._pool_eligible_models(bridge_data),
+                eligible_models=frozenset(self._fleet_image_models()),
             ),
         )
         self._model_pool_ineligible_pins_warned: frozenset[str] = frozenset()
@@ -2381,6 +2390,7 @@ class HordeWorkerProcessManager:
     def _build_card_runtimes(
         self,
         *,
+        effective_configs: dict[int, reGenBridgeData],
         ctx: BaseContext,
         mp_primitives: MultiprocessingPrimitives | None,
         max_threads_ceiling: int,
@@ -2394,6 +2404,7 @@ class HordeWorkerProcessManager:
         A host with no detected accelerator (CPU/dry-run) yields a single notional card 0.
 
         Args:
+            effective_configs: The same driven card configs used for startup RAM sizing.
             ctx: The multiprocessing context (used only when primitives must be created).
             mp_primitives: Pre-created primitives (injected by tests), or None to create real ones.
             max_threads_ceiling: The session-wide concurrency ceiling applied to each card.
@@ -2402,8 +2413,7 @@ class HordeWorkerProcessManager:
             A 2-tuple of the per-card runtime map (keyed by stable device index) and the primitives used.
         """
         bridge_data = self.bridge_data
-        device_indices = sorted(self._device_map.root) or [0]
-        effective_configs = resolve_all_effective_gpu_configs(bridge_data, device_indices)
+        device_indices = sorted(effective_configs)
         # The dreamer/alchemist roles are worker-wide (not per-card overrides), so whether image
         # generation is served is decided once for the whole worker. A worker that does not serve it
         # plans no inference process on any card: no alchemy form and no text job runs on one.
@@ -5147,6 +5157,7 @@ class HordeWorkerProcessManager:
                 self._publish_supervisor_snapshot()
                 return False
 
+        self._job_tracker.release_recovered_ceiling_holds()
         self._maybe_refresh_references()
         self.print_status_method()
         self._maybe_log_duty_cycle()
@@ -6506,7 +6517,7 @@ class HordeWorkerProcessManager:
             return
         self._model_pool_tick_last_at = now
 
-        eligible_models = self._pool_eligible_models(self.bridge_data)
+        eligible_models = frozenset(self._fleet_image_models())
         self._warn_ineligible_pool_pins(pool_config, eligible_models)
         desired_params = build_pool_params(
             pool_config,
@@ -6525,10 +6536,9 @@ class HordeWorkerProcessManager:
         for transition in self._model_pool.tick(now, ranked=ranked_candidates, demand_is_stale=demand_is_stale):
             self._emit_pool_transition(transition)
 
-    @staticmethod
-    def _pool_eligible_models(bridge_data: reGenBridgeData) -> frozenset[str]:
-        """Return resolved load models that the operator did not also skip."""
-        return frozenset(bridge_data.image_models_to_load).difference(bridge_data.image_models_to_skip or [])
+    def _fleet_image_models(self) -> list[str]:
+        """Read the current shared inventory, including overrides applied on reload."""
+        return fleet_image_models(card.config for card in self._card_runtimes.values())
 
     def _warn_ineligible_pool_pins(
         self,
@@ -6559,8 +6569,8 @@ class HordeWorkerProcessManager:
 
         Candidates are the configured image models minus the operator skip list and minus any model the pop
         gauntlet is currently holding back as locally unservable (repeated over-budget faults, or a conditional
-        VRAM-ceiling hold), so the pool never seats a model the worker would refuse to advertise. The skip list
-        is the ranker's excluded set. On-disk membership comes from the availability report, cluster sizes from
+        VRAM-ceiling hold), so the pool never seats a model the worker would refuse to advertise. Each card
+        applies its own skips. On-disk membership comes from the availability report, cluster sizes from
         the shared-VAE grouping (computed once and cached), and expected speed from the performance-model
         adapter. When rescue is enabled the most-starved eligible candidate is merged in so a seat can be lent to
         it. A final download-budget pass drops off-disk candidates the operator's budget cannot afford, so a
@@ -6569,13 +6579,11 @@ class HordeWorkerProcessManager:
         if snapshot is None:
             return None
 
-        skip_list = frozenset(self.bridge_data.image_models_to_skip or [])
-        candidates = {
-            model
-            for model in (set(self.bridge_data.image_models_to_load) - skip_list)
-            if not is_model_locally_unservable_for(self.bridge_data, self._job_tracker, model)
-        }
-        on_disk = frozenset(self._model_availability.filter_present(set(candidates)))
+        candidates = set(self._fleet_image_models())
+        candidates -= models_held_for_offer(self.bridge_data, self._job_tracker, candidates, self._card_runtimes)
+        on_disk = frozenset(self._model_availability.filter_present(candidates)) | (
+            self.bridge_data.custom_model_ready_names & candidates
+        )
 
         ranked_models = pool_ranker.rank_candidates(
             snapshot=snapshot,
@@ -6583,7 +6591,7 @@ class HordeWorkerProcessManager:
             on_disk=on_disk,
             expected_value=self._model_pool_expected_value,
             cluster_sizes=self._pool_vae_cluster_sizes(),
-            excluded=skip_list,
+            excluded=frozenset(),
         )
         ranked_candidates = [
             RankedCandidate(
@@ -6602,7 +6610,7 @@ class HordeWorkerProcessManager:
                 snapshot=snapshot,
                 candidates=candidates,
                 on_disk=on_disk,
-                excluded=skip_list,
+                excluded=frozenset(),
                 eta_threshold_seconds=pool_config.rescue_eta_seconds,
             )
             if rescue_pick is not None and rescue_pick.name not in already_ranked:
@@ -6807,7 +6815,7 @@ class HordeWorkerProcessManager:
         absent for a production run, which has no scenario.
         """
         bridge = self.bridge_data
-        image_models = bridge.image_models_to_load
+        image_models = self._fleet_image_models()
         return {
             **scenario_provenance_from_env(),
             "max_power": bridge.max_power,
@@ -8523,18 +8531,17 @@ class HordeWorkerProcessManager:
             ),
         )
 
-        held_unservable = [
-            model
-            for model in bridge_data.image_models_to_load
-            if is_model_locally_unservable_for(bridge_data, self._job_tracker, model)
-        ]
+        held_unservable = models_held_for_offer(
+            bridge_data, self._job_tracker, self._fleet_image_models(), self._card_runtimes
+        )
         readings.append(
             PopGovernorReading(
                 name="unservable_model_holdback",
                 label="Unservable-model holdback",
                 active=bool(held_unservable),
                 reason=(
-                    f"{len(held_unservable)} model(s) held after repeated faults: {', '.join(sorted(held_unservable))}"
+                    f"{len(held_unservable)} model(s) held by faults or VRAM ceiling on every serving card: "
+                    f"{', '.join(sorted(held_unservable))}"
                 )
                 if held_unservable
                 else None,
@@ -8619,7 +8626,7 @@ class HordeWorkerProcessManager:
             isinstance(stickiness, (int, float))
             and not isinstance(stickiness, bool)
             and stickiness > 0
-            and len(bridge_data.image_models_to_load) > self.max_inference_processes
+            and len(self._fleet_image_models()) > self.max_inference_processes
             and loaded_count >= self.max_inference_processes,
         )
         readings.append(
@@ -8813,7 +8820,8 @@ class HordeWorkerProcessManager:
 
             unservable_models: list[str] = []
             worst_fault_streak = 0
-            for model in card_runtime.config.image_models_to_load:
+            card_models = effective_image_models(card_runtime.config)
+            for model in card_models:
                 worst_fault_streak = max(
                     worst_fault_streak,
                     self._job_tracker.get_model_overbudget_fault_count(model, device_index=fault_key),
@@ -8832,7 +8840,7 @@ class HordeWorkerProcessManager:
 
             unserviceable_models: list[str] = []
             constrained_models: dict[str, int] = {}
-            for model in card_runtime.config.image_models_to_load:
+            for model in card_models:
                 for _, verdict in model_serviceability_verdicts(
                     model,
                     card_runtimes={device_index: card_runtime},
@@ -9687,7 +9695,7 @@ class HordeWorkerProcessManager:
     def _apply_reloaded_bridge_data(self, bridge_data: reGenBridgeData) -> None:
         """Swap in freshly-loaded bridge data and re-derive dependent state."""
         previous_effective = self._runtime_config.effective_max_threads
-        previously_configured = set(self.bridge_data.image_models_to_load)
+        previously_configured = set(self._fleet_image_models())
         previous_download_flags = self._download_coordinator.download_process_flags()
 
         previous_custom_models = [definition.model_dump() for definition in self.bridge_data.custom_models]
@@ -9713,10 +9721,10 @@ class HordeWorkerProcessManager:
                 f"{self._max_concurrent_inference_processes} (capped to {new_effective}); "
                 "restart the worker to raise the ceiling.",
             )
-        logger.debug(f"Models to load: {self.bridge_data.image_models_to_load}")
         logger.debug(f"Custom models: {self.bridge_data.custom_models}")
 
         self._refresh_card_configs()
+        logger.debug(f"Models to load: {self._fleet_image_models()}")
 
         self._process_lifecycle.set_download_controls(
             paused=self.bridge_data.downloads_paused,

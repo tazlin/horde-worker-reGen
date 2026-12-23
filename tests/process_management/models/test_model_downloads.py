@@ -295,6 +295,62 @@ class TestManagerDownloadHandling:
         manager._download_coordinator._process_lifecycle = manager._process_lifecycle
         return manager  # type: ignore[return-value]
 
+    async def test_driven_override_survives_global_removal_and_controls_startup(self, tmp_path: Path) -> None:
+        """The real loader and runtime plan keep override-only inventory across a reload."""
+        from horde_worker_regen.bridge_data.load_config import BridgeDataLoader
+
+        path = tmp_path / "bridgeData.yaml"
+        overrides = (
+            'api_key: "0123456789abcdef012345"\n'
+            "gpu_overrides:\n  0:\n    models_to_load: [Deliberate, skipped]\n    models_to_skip: [skipped]\n"
+            "  1:\n    models_to_load: [undriven]\n"
+        )
+        path.write_text(overrides + "models_to_load: [Deliberate, unused]\n", encoding="utf-8")
+        manager = self._manager_in_download_mode(bridge_data=BridgeDataLoader.load(path))
+        coordinator = manager._download_coordinator
+        lifecycle = manager._process_lifecycle
+        coordinator.on_download_availability(_availability_message(["unused", "skipped", "undriven"]))
+        lifecycle.start_inference_processes.assert_not_called()
+        assert lifecycle.request_downloads.call_args.args[0] == ["Deliberate"]
+        assert lifecycle.request_downloads.call_args.kwargs["desired_image_models"] == ["Deliberate"]
+        lifecycle.request_downloads.reset_mock()
+
+        path.write_text(overrides, encoding="utf-8")
+        manager._apply_reloaded_bridge_data(BridgeDataLoader.load(path))
+        assert manager.bridge_data.image_models_to_load == []
+        assert manager._card_runtimes[0].config.image_models_to_load == ["Deliberate"]
+        assert lifecycle.request_downloads.call_args.kwargs["desired_image_models"] == ["Deliberate"]
+        coordinator.on_download_availability(_availability_message(["Deliberate"]))
+        lifecycle.start_inference_processes.assert_called_once()
+        from tests.process_management.jobs.test_job_popping import (
+            TestPerCardIntake,
+            _make_popper,
+            _make_process_map_with_available_processes,
+        )
+
+        session = TestPerCardIntake._session()
+        popper = _make_popper(
+            bridge_data=manager.bridge_data,
+            process_map=_make_process_map_with_available_processes(),
+            card_runtimes=manager._card_runtimes,
+            model_availability=manager._model_availability,
+            horde_client_session=session,
+        )
+        await popper.api_job_pop(urgent=True)
+        assert session.submit_request.call_args.args[0].models == ["Deliberate"]
+        coordinator.request_pool_model_download("another")
+        assert lifecycle.request_downloads.call_args.kwargs["desired_image_models"] == ["Deliberate", "another"]
+
+    def test_ready_custom_model_can_start_without_a_public_download(self) -> None:
+        """Startup-validated local weights are available even with an empty public scan."""
+        manager = self._manager_in_download_mode(
+            image_models_to_load=["private"], custom_model_ready_names=frozenset({"private"})
+        )
+        manager._download_coordinator.on_download_availability(_availability_message([]))
+        manager._process_lifecycle.start_inference_processes.assert_called_once()
+        for call in manager._process_lifecycle.request_downloads.call_args_list:
+            assert call.args[0] == []
+
     def test_first_report_requests_missing_and_starts_inference(self) -> None:
         """The first report requests the missing models and starts inference once one is present."""
         manager = self._manager_in_download_mode(image_models_to_load=["a", "b"])

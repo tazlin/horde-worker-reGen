@@ -1638,6 +1638,40 @@ class TestStartInference:
 class TestUnloadModels:
     """Tests for unload_models and related methods."""
 
+    def test_context_seeds_follow_driven_cards_and_skips(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An override-only model raises the host ceiling, but unused globals and skipped models cannot."""
+        config = make_mock_bridge_data(image_models_to_load=["large", "skipped"], image_models_to_skip=["skipped"])
+        cards = make_test_card_runtimes(device_indices=(0,), config=config)
+        scheduler = _make_inference_scheduler(
+            bridge_data=make_mock_bridge_data(image_models_to_load=["unused"], ram_per_process_max_mb=1024),
+            card_runtimes=cards,
+        )
+        costs = {"large": 24000, "skipped": 48000, "unused": 32000, "small": 6000}
+        monkeypatch.setattr(_sched_mod, "predict_context_ram_mb", lambda _, model: costs[model])
+        assert scheduler._estimated_resident_context_ram_mb() == 24000
+        assert scheduler._ram_per_process_ceiling_mb() == pytest.approx(27500)
+        cards[0].config.image_models_to_load = ["small"]
+        assert scheduler._estimated_resident_context_ram_mb() == 6000
+
+    @pytest.mark.parametrize("vram", [False, True])
+    @pytest.mark.parametrize("resident", ["current", "previous"])
+    async def test_single_model_exemption_only_protects_the_current_model(self, resident: str, vram: bool) -> None:
+        """After reload the old copy must no longer qualify for the single-model exemption."""
+        target = make_mock_process_info(0, model_name=None, state=HordeProcessState.WAITING_FOR_JOB)
+        holder = make_mock_process_info(1, model_name=resident, state=HordeProcessState.WAITING_FOR_JOB)
+        config = make_mock_bridge_data(image_models_to_load=["current"])
+        scheduler = _make_inference_scheduler(
+            process_map=ProcessMap({0: target, 1: holder}),
+            bridge_data=make_mock_bridge_data(image_models_to_load=["previous"]),
+            card_runtimes=make_test_card_runtimes(device_indices=(0,), config=config),
+        )
+        await track_popped_job_async(scheduler._job_tracker, make_job_pop_response("other"))
+        if vram:
+            reclaimed = scheduler.unload_models_from_vram(target, for_head_of_queue=True)
+        else:
+            reclaimed = scheduler.unload_models(for_head_of_queue=True)
+        assert reclaimed is (resident == "previous")
+
     def test_unload_models_no_pending_returns_false(self) -> None:
         """unload_models should return False if there are no pending inference jobs."""
         inference_scheduler = _make_inference_scheduler()

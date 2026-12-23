@@ -334,7 +334,16 @@ inference/safety processes when their model gates clear. A reconcile asked for b
 against an empty set would fetch the whole configured list.
 
 [`ModelDownloadCoordinator`][horde_worker_regen.process_management.models.download_coordinator.ModelDownloadCoordinator]
-owns this parent-side reconciliation and startup gating. The configured
+owns this parent-side reconciliation and startup gating. The running worker uses
+`bridge_data.gpu_config.fleet_image_models` to collect the effective lists of the cards it drives,
+after each card's skips, in device and list order. The loader checks card literals against the
+same reference and `only_models_on_disk` policy as the global list. It preserves the original
+override entries for editing. A model requested only by a card override counts
+toward startup and downloads even with an empty global list. A global removal leaves a download
+in place while a driven card still requests it. Startup-validated custom files count as present
+and require no public fetch. A pop still uses only the models in its own offer scope.
+
+The configured
 image-model set is **authoritative on every config reload**, in
 both directions. Adding a model fetches it in the background without a restart;
 removing one prunes it from the download queue and aborts it if it is the

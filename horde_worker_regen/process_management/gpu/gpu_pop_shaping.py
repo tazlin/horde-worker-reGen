@@ -32,6 +32,7 @@ from horde_sdk.generation_parameters.image.consts import (
 from horde_sdk.generation_parameters.image.object_models import ImageGenerationFeatureFlags
 from horde_sdk.worker.feature_flags import ImageWorkerFeatureFlags, union_image_worker_feature_flags
 
+from horde_worker_regen.bridge_data.gpu_config import effective_image_models
 from horde_worker_regen.consts import EXTENDED_CONTROL_TYPES
 from horde_worker_regen.process_management.gpu.gpu_eligibility import image_worker_feature_flags
 
@@ -138,7 +139,7 @@ def advertised_capabilities(card_runtimes: Mapping[int, CardRuntime]) -> Adverti
 
     for card in card_runtimes.values():
         config = card.config
-        models.update(config.image_models_to_load)
+        models.update(effective_image_models(config))
         nsfw = nsfw and bool(config.nsfw)
         feature_profiles.append(image_worker_feature_flags(config))
         max_power = max(max_power, int(config.max_power))
@@ -247,43 +248,32 @@ def pop_request_supports_image_features(
     return not (needs_sdxl_controlnet and not pop_request.allow_sdxl_controlnet)
 
 
-def under_fed_card(
+def under_fed_cards(
     eligible_card_sets: Sequence[frozenset[int] | set[int]],
     card_indices: Iterable[int],
     *,
     balance_threshold: float,
-) -> int | None:
-    """Return the card most starved by the current local queue, when the imbalance crosses the threshold.
-
-    For each driven card, this measures the fraction of held jobs that card *cannot* serve. A card that
-    cannot serve at least ``balance_threshold`` of the held work is under-fed: the local queue is dominated
-    by work only other cards can run, so the next pop should be scoped to this card's capabilities to draw
-    work it can actually run. Returns the most under-fed such card, or None when the queue is empty, there is
-    only one card, or no card is starved past the threshold (in which case the worker uses the topology's
-    normal safe-union or card-rotation strategy).
+) -> set[int]:
+    """Return every card tied for the greatest share of held work it cannot serve.
 
     Args:
-        eligible_card_sets: One eligible-card set per held job (from
-            :func:`~horde_worker_regen.process_management.gpu.gpu_eligibility.eligible_card_indices_for`).
+        eligible_card_sets: Dispatch-eligible cards for each held job.
         card_indices: The driven cards' stable device indices.
-        balance_threshold: The fraction of held work a card must be unable to serve to count as under-fed.
+        balance_threshold: Minimum unservable share for queue imbalance to take priority.
 
     Returns:
-        The device index of the most under-fed card, or None.
+        Device indices for the popper to rotate among. An empty queue, a single card or no
+        positive imbalance reaching the threshold leaves the topology's normal strategy in effect.
     """
-    cards = list(card_indices)
-    total = len(eligible_card_sets)
-    if total == 0 or len(cards) <= 1:
-        return None
-
-    worst_card: int | None = None
-    worst_unservable_fraction = 0.0
-    for card in cards:
-        unservable_fraction = sum(1 for eligible in eligible_card_sets if card not in eligible) / total
-        if unservable_fraction >= balance_threshold and unservable_fraction > worst_unservable_fraction:
-            worst_unservable_fraction = unservable_fraction
-            worst_card = card
-    return worst_card
+    if not eligible_card_sets:
+        return set()
+    missed = {card: sum(card not in eligible for eligible in eligible_card_sets) for card in card_indices}
+    if len(missed) <= 1:
+        return set()
+    worst = max(missed.values())
+    if not worst or worst / len(eligible_card_sets) < balance_threshold:
+        return set()
+    return {card for card, count in missed.items() if count == worst}
 
 
 @dataclass(frozen=True)

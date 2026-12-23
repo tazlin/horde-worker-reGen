@@ -44,6 +44,7 @@ class ModelDownloadCoordinator:
         bridge_data_provider: Callable[[], reGenBridgeData],
         stable_diffusion_reference_provider: Callable[[], dict[str, ImageGenerationModelRecord] | None],
         enable_background_downloads: bool,
+        configured_models_provider: Callable[[], list[str]] | None = None,
         pool_pending_models_provider: Callable[[], Collection[str]] = frozenset,
         clock: Callable[[], float] = time.time,
         monotonic_clock: Callable[[], float] = time.monotonic,
@@ -60,6 +61,7 @@ class ModelDownloadCoordinator:
             bridge_data_provider: Return the current live bridge data.
             stable_diffusion_reference_provider: Return the loaded image-model reference, if available.
             enable_background_downloads: Whether the background download process is enabled.
+            configured_models_provider: Current driven-card inventory. Defaults to the standalone global list.
             pool_pending_models_provider: Return the fixed-pool models a seat is waiting to download, unioned
                 into every authoritative desired-model set sent to the download process so a config reconcile
                 does not prune a pool-initiated download. Defaults to an empty set (pool disabled or absent).
@@ -77,6 +79,7 @@ class ModelDownloadCoordinator:
         self._bridge_data_provider = bridge_data_provider
         self._stable_diffusion_reference_provider = stable_diffusion_reference_provider
         self._enable_background_downloads = enable_background_downloads
+        self._configured_models = configured_models_provider or (lambda: self.bridge_data.image_models_to_load)
         self._pool_pending_models_provider = pool_pending_models_provider
         self._clock = clock
         self._monotonic_clock = monotonic_clock
@@ -173,8 +176,8 @@ class ModelDownloadCoordinator:
         if self._model_availability.currently_downloading is not None:
             in_flight.add(self._model_availability.currently_downloading)
         plan = self._desired_state.reconcile(
-            configured=self.bridge_data.image_models_to_load,
-            present=present,
+            configured=self._configured_models(),
+            present=set(present) | self.bridge_data.custom_model_ready_names,
             in_flight=in_flight,
         )
         removed = (previously_configured or set()) - plan.desired
@@ -208,7 +211,7 @@ class ModelDownloadCoordinator:
         if not self._enable_background_downloads:
             return
         self._process_lifecycle.start_download_process()
-        desired_image_models = set(self.bridge_data.image_models_to_load)
+        desired_image_models = set(self._configured_models())
         desired_image_models.update(self._pool_pending_models_provider())
         desired_image_models.add(model_name)
         self._process_lifecycle.request_downloads(
@@ -343,7 +346,8 @@ class ModelDownloadCoordinator:
 
         # An empty configured set never sees a model land, and the lanes alchemy runs on come up with the
         # pool, so an alchemist serving images with no model list starts once the scan is done.
-        if not self.bridge_data.image_models_to_load and self.bridge_data.alchemist and availability.scan_complete:
+        configured = self._configured_models()
+        if not configured and self.bridge_data.alchemist and availability.scan_complete:
             logger.info("No image models configured; starting inference processes for the alchemy lanes")
             lifecycle.start_inference_processes()
             self.inference_processes_started = True
@@ -351,7 +355,9 @@ class ModelDownloadCoordinator:
 
         # Models left on disk by an earlier configuration do not count: the pool exists to serve the
         # configured set.
-        configured_present = set(availability.present or ()) & set(self.bridge_data.image_models_to_load)
+        configured_present = (set(availability.present or ()) | self.bridge_data.custom_model_ready_names) & set(
+            configured
+        )
         if availability.scan_complete and configured_present:
             logger.info("At least one configured model is present on disk; starting inference processes")
             lifecycle.start_inference_processes()
@@ -386,7 +392,7 @@ class ModelDownloadCoordinator:
         from horde_worker_regen import model_download_plan
 
         plan = model_download_plan.compute_download_plan(
-            list(self.bridge_data.image_models_to_load),
+            [name for name in self._configured_models() if name not in self.bridge_data.custom_model_ready_names],
             reference,
             extra_model_directories=self.bridge_data.extra_model_directories,
         )

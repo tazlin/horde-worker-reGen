@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
 from loguru import logger
 
+from horde_worker_regen.bridge_data.gpu_config import effective_image_models
 from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
 from horde_worker_regen.process_management.models.model_metadata import ModelMetadata
 from horde_worker_regen.process_management.models.model_sizing import is_extra_large_model
@@ -529,7 +530,7 @@ def model_serviceability_verdicts(
     cards fit the model's weights. Without the argument, the check uses each card's whole total. The preload
     gate leaves it out, so that a job popped before the reservation applied is not faulted as unserviceable.
     """
-    serving_cards = [card for card in card_runtimes.values() if model in set(card.config.image_models_to_load)]
+    serving_cards = [card for card in card_runtimes.values() if model in set(effective_image_models(card.config))]
     if not serving_cards:
         return []
     baseline_value = baseline_value_for_model(model_metadata, model)

@@ -540,19 +540,28 @@ class BridgeDataLoader:
                 f"{unknown_models}",
             )
 
+        # Resolve the shared reference and disk policy once, without editing raw card lists or adding
+        # their models to the global default inherited by other cards. The runtime plan applies skips,
+        # registry readiness and drive selection separately.
+        override_names: set[str] = set()
+        for override in bridge_data.gpu_overrides.values():
+            literals, _ = _split_meta_instructions(override.image_models_to_load or [])
+            override_names.update(literals)
+        unknown_overrides = override_names - known_models
+        if unknown_overrides:
+            logger.info(f"Dropped unknown models from GPU overrides: {sorted(unknown_overrides)}")
+
+        allowed = known_models
         if bridge_data.only_models_on_disk:
-            offered_custom_models = set(bridge_data.image_models_to_load).intersection(custom_model_names)
-            # Startup validation checks custom names, so the on-disk pass handles only reference models
-            # and its drop line lists only the models it dropped.
-            bridge_data.image_models_to_load = BridgeDataLoader._filter_to_models_on_disk(
-                [name for name in bridge_data.image_models_to_load if name not in custom_model_names],
+            requested = set(bridge_data.image_models_to_load) | (override_names & known_models)
+            # Custom names are checked by the startup registry, outside the public disk scan.
+            present = BridgeDataLoader._filter_to_models_on_disk(
+                sorted(requested - custom_model_names),
                 horde_model_reference_manager,
             )
-            # The public reference manager cannot see the worker-local overlay yet. Startup validation is
-            # the authoritative disk gate for these names and will remove any unreadable path before spawn.
-            bridge_data.image_models_to_load = list(
-                set(bridge_data.image_models_to_load).union(offered_custom_models),
-            )
+            allowed = set(present) | custom_model_names
+            bridge_data.image_models_to_load = [name for name in bridge_data.image_models_to_load if name in allowed]
+        bridge_data._excluded_override_models = frozenset(override_names - allowed)
 
         return bridge_data.image_models_to_load
 

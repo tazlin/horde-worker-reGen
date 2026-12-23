@@ -36,7 +36,7 @@ from horde_worker_regen.process_management.gpu.gpu_pop_shaping import (
     advertised_capabilities,
     card_intake_loads,
     requires_card_scoped_pops,
-    under_fed_card,
+    under_fed_cards,
 )
 from horde_worker_regen.process_management.ipc.action_ledger import LedgerEventType
 from horde_worker_regen.process_management.ipc.api_sessions import ApiSessions
@@ -87,7 +87,7 @@ from horde_worker_regen.process_management.resources.model_serviceability import
     serviceability_arithmetic,
 )
 from horde_worker_regen.process_management.resources.resource_budget import (
-    is_model_locally_unservable_for,
+    models_held_for_offer,
 )
 from horde_worker_regen.process_management.scheduling.governance.whole_card import (
     WholeCardPopClaim,
@@ -232,6 +232,7 @@ def _select_models_for_pop(
     last_pop_had_no_jobs: bool,
     model_availability: ModelAvailability | None = None,
     configured_models: set[str] | None = None,
+    multi_gpu_host: bool = False,
     card_runtimes: dict[int, CardRuntime] | None = None,
     model_metadata: ModelMetadata | None = None,
     admission_baseline_provider: Callable[[int | None], float | None] | None = None,
@@ -252,7 +253,8 @@ def _select_models_for_pop(
             to the global ``image_models_to_load``, byte-identical to the legacy single-GPU behaviour.
         card_runtimes: The per-card runtime plan. On a multi-GPU host a model is held back as unservable only
             when it is unservable on *every* card that serves it (so a model fine on a big card keeps being
-            advertised); when None or single-card the worker-wide streak decides, as before.
+            advertised).
+        multi_gpu_host: Whether a singleton offer still uses per-card fault attribution.
         model_metadata: Loaded model reference metadata for baseline lookups. When unavailable,
             serviceability abstains.
         admission_baseline_provider: Source of the shared device baseline (MB) per card. A missing baseline
@@ -331,23 +333,7 @@ def _select_models_for_pop(
     # over-budget attempt would otherwise be popped only to be dropped, and a steady drop stream trips
     # the horde's "dropping too many jobs" maintenance guard. Shares the scheduler's best-effort-admit
     # breaker policy so popping and admitting agree on which models are locally unservable.
-    if card_runtimes is not None and len(card_runtimes) > 1:
-        # Multi-GPU: hold a model back only when every card that serves it has flagged it unservable. A model
-        # still servable on at least one card keeps being advertised; the worker routes it to that card.
-        held_back = set()
-        for model in models:
-            serving_cards = [
-                device_index
-                for device_index, card in card_runtimes.items()
-                if model in card.config.image_models_to_load
-            ]
-            if serving_cards and all(
-                is_model_locally_unservable_for(bridge_data, job_tracker, model, device_index=device_index)
-                for device_index in serving_cards
-            ):
-                held_back.add(model)
-    else:
-        held_back = {model for model in models if is_model_locally_unservable_for(bridge_data, job_tracker, model)}
+    held_back = models_held_for_offer(bridge_data, job_tracker, models, card_runtimes, multi_gpu_host=multi_gpu_host)
     if held_back:
         logger.debug(f"Not popping models held back as locally unservable: {sorted(held_back)}")
         models = models.difference(held_back)
@@ -874,25 +860,26 @@ class JobPopper:
         return max(0.0, min(1.0, float(raw)))
 
     def _targeted_under_fed_card(
-        self, bridge_data: reGenBridgeData, eligible: list[set[int]] | None = None
+        self,
+        bridge_data: reGenBridgeData,
+        eligible: list[set[int]] | None,
+        open_cards: set[int] | None,
     ) -> int | None:
-        """The under-fed card this pop should be scoped to, or None for the topology's normal strategy.
-
-        Computes, for every held job (queued, including those already in flight), which cards could serve it,
-        then asks :func:`~horde_worker_regen.process_management.gpu.gpu_pop_shaping.under_fed_card` whether one
-        card is starved past the configured balance threshold. None on a single-GPU host (no targeting) or
-        when model metadata is unavailable (eligibility cannot be judged, so the worker union-pops).
-        """
+        """Prioritize the worst queue imbalance and consume a rotation turn only to resolve a tie."""
         if not self._multi_gpu_advertise or self._model_metadata is None:
             return None
-        held_jobs = self._job_tracker.jobs_pending_inference
-        if not held_jobs:
-            return None
-        return under_fed_card(
+        candidates = under_fed_cards(
             self._eligible_cards_of_held_jobs() if eligible is None else eligible,
             self._card_runtimes.keys(),
             balance_threshold=self._gpu_pop_balance_threshold(bridge_data),
         )
+        if open_cards is not None:
+            candidates.intersection_update(open_cards)
+        # A standby deadline gets priority only once until it stops being due.
+        candidates.difference_update(self._standby_prioritized)
+        if len(candidates) > 1:
+            return self._next_card_scoped_pop(candidates)
+        return next(iter(candidates), None)
 
     def _eligible_cards_of_held_jobs(self) -> list[set[int]]:
         """Return, for each held job in queue order, the cards that dispatch eligibility allows for it.
@@ -2623,7 +2610,8 @@ class JobPopper:
             self._note_pop_gate(PopGate.NO_INFERENCE_PROCESS)
             return
 
-        if len(bridge_data.image_models_to_load) == 0:
+        advertised = self._advertised_capabilities()
+        if not (advertised.models if advertised is not None else bridge_data.image_models_to_load):
             logger.error("No models are configured to be loaded, please check your config (models_to_load).")
             self._note_pop_gate(PopGate.NO_MODELS_CONFIGURED)
             await asyncio.sleep(3)
@@ -2660,7 +2648,6 @@ class JobPopper:
 
         # Equivalent cards form one safe union. Heterogeneous cards cannot: the wire shape would combine
         # models/features/limits contributed by different cards into jobs no card necessarily serves.
-        advertised = self._advertised_capabilities()
         target_card: int | None = None
         advertised_card_runtimes = self._card_runtimes
 
@@ -2668,15 +2655,8 @@ class JobPopper:
         # only by other cards), scope THIS pop to the under-fed card's capabilities. When no card is under-fed,
         # heterogeneous plans still rotate card-scoped offers; only equivalent profiles are safe to union.
         if advertised is not None:
-            target_card = self._targeted_under_fed_card(bridge_data, eligible_sets)
+            target_card = self._targeted_under_fed_card(bridge_data, eligible_sets, open_cards)
             target_reason = "queue imbalance"
-            if target_card is not None and open_cards is not None and target_card not in open_cards:
-                # The under-fed card's intake is held, so the pop does not target it.
-                target_card = None
-            # Prioritize a deadline once. Repeated empty or withheld offers must leave turns
-            # for idle siblings even if a sampler stops advancing near its final step.
-            if target_card in self._standby_prioritized:
-                target_card = None
             fresh = standby_cards - self._standby_prioritized
             if target_card is None and fresh:
                 target_card = self._next_card_scoped_pop(set(fresh))
@@ -2709,6 +2689,7 @@ class JobPopper:
             model_availability=self._model_availability,
             configured_models=set(advertised.models) if advertised is not None else None,
             card_runtimes=advertised_card_runtimes,
+            multi_gpu_host=self._multi_gpu_advertise,
             model_metadata=self._model_metadata,
             admission_baseline_provider=self._admission_baseline_provider,
             serviceability_logged=self._serviceability_exclusion_logged,

@@ -8,6 +8,8 @@ keying.
 
 from __future__ import annotations
 
+import pytest
+
 from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
 from horde_worker_regen.process_management.jobs.job_popper import _select_models_for_pop
 from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
@@ -149,3 +151,114 @@ class TestOrphanPuntDoesNotPoisonStreak:
         job_tracker.handle_job_fault_now(faulted_job=job, retryable=True, is_resource_failure=True)
 
         assert job_tracker.get_model_overbudget_fault_count("big", device_index=1) == 1
+
+
+@pytest.mark.parametrize("hold", ["streak", "ceiling"])
+async def test_targeted_offer_uses_the_target_breaker(hold: str) -> None:
+    """A shared model stays in A's wire request when B alone fails, then returns on B's recovery."""
+    from tests.process_management.jobs.test_job_popping import TestPerCardIntake
+
+    tracker = JobTracker()
+    session = TestPerCardIntake._session()
+    popper = TestPerCardIntake._two_card_popper(
+        large_card_queue_size=1, job_tracker=tracker, session=session, card_budgets={0: 15, 1: 15}
+    )
+    popper._runtime_config.bridge_data.image_models_to_load = []
+    popper._card_runtimes[0].config.image_models_to_load = ["small-model"]
+    popper._card_runtimes[1].config.max_power = 32
+    if hold == "ceiling":
+        tracker.hold_model_by_ceiling("small-model", device_index=1, candidate_mb=12000)
+    else:
+        _build_streak(tracker, "small-model", device_index=1, count=_THRESHOLD)
+
+    await popper.api_job_pop(urgent=True)
+    await popper.api_job_pop(urgent=True)
+    requests = [call.args[0] for call in session.submit_request.call_args_list]
+    assert [(request.models, request.max_pixels) for request in requests] == [(["small-model"], 64 * 64 * 8 * 64)]
+
+    if hold == "ceiling":
+        tracker.set_achievable_ceiling_provider(lambda _: 20000)
+        tracker.release_recovered_ceiling_holds()
+    else:
+        tracker.record_model_inference_success("small-model", device_index=1)
+    session.submit_request.reset_mock()
+    await popper.api_job_pop(urgent=True)
+    await popper.api_job_pop(urgent=True)
+    requests = [call.args[0] for call in session.submit_request.call_args_list]
+    assert [request.models for request in requests] == [["small-model"], ["small-model"]]
+    assert requests[0].max_pixels > requests[1].max_pixels
+
+
+@pytest.mark.parametrize("reads", [0, 1, 10])
+def test_only_manager_maintenance_forgets_a_recovered_hold(reads: int) -> None:
+    """Reading a transient rise never changes subsequent eligibility when the ceiling falls again."""
+    tracker = JobTracker()
+    ceiling = 20000
+    tracker.set_achievable_ceiling_provider(lambda _: ceiling)
+    tracker.hold_model_by_ceiling("shared", candidate_mb=12000, device_index=1)
+    for _ in range(reads):
+        assert not tracker.is_model_held_by_ceiling("shared", device_index=1)
+    ceiling = 10000
+    assert tracker.is_model_held_by_ceiling("shared", device_index=1)
+    ceiling = 20000
+    tracker.release_recovered_ceiling_holds()
+    ceiling = 10000
+    assert not tracker.is_model_held_by_ceiling("shared", device_index=1)
+
+
+def test_collapsed_streak_and_multi_gpu_cooldown() -> None:
+    """A real single-card host keeps its None streak, and an expired sibling streak no longer blocks."""
+    tracker = JobTracker()
+    _build_streak(tracker, "shared", device_index=None, count=_THRESHOLD)
+    card = _card(device_index=1, models=["shared"])
+    assert not TestPopperHoldbackAcrossCards()._select(job_tracker=tracker, card_runtimes={1: card}, models={"shared"})
+    _build_streak(tracker, "shared", device_index=1, count=_THRESHOLD)
+    tracker._model_last_overbudget_fault_time["shared", 1] = 1.0
+    assert _select_models_for_pop(
+        make_mock_bridge_data(unservable_model_cooldown_seconds=60),
+        ProcessMap({}),
+        tracker,
+        max_inference_processes=1,
+        last_pop_had_no_jobs=False,
+        configured_models={"shared"},
+        card_runtimes={1: card},
+        multi_gpu_host=True,
+    ) == {"shared"}
+
+
+def test_fleet_governor_and_pool_agree_with_card_breakers() -> None:
+    """A partial hold appears on the card alone. Every serving card held also blocks the pool."""
+    from tests.process_management.conftest import make_testable_process_manager
+    from tests.process_management.manager.test_model_pool_tick import _seed_demand, _set_availability
+
+    manager = make_testable_process_manager(image_models_to_load=[])
+    manager._card_runtimes.update({i: _card(device_index=i, models=["shared"]) for i in (0, 1)})
+    _seed_demand(manager, "shared")
+    _set_availability(manager, present={"shared"})
+
+    for index in (1, 0):
+        _build_streak(manager._job_tracker, "shared", device_index=index, count=_THRESHOLD)
+        holds = [row.unservable_models for row in manager._build_card_snapshots()]
+        assert holds == [(["shared"] if index == 0 else []), ["shared"]]
+        readings = {row.name: row.active for row in manager._collect_pop_governor_readings(now=0.0)}
+        assert readings["unservable_model_holdback"] is (index == 0)
+        ranked = manager._build_pool_ranked_candidates(
+            manager._model_demand_poller.latest(), manager.bridge_data.model_pool
+        )
+        assert [row.name for row in ranked or []] == (["shared"] if index == 1 else [])
+
+
+def test_a_healthy_card_that_skips_the_model_cannot_mask_a_failed_sibling() -> None:
+    """A skip removes the card from both offer membership and the set of serving cards."""
+    from horde_worker_regen.process_management.gpu.gpu_pop_shaping import advertised_capabilities
+
+    cards = {i: _card(device_index=i, models=["shared", "other"]) for i in (0, 1)}
+    cards[0].config.image_models_to_skip = ["shared"]
+    tracker = JobTracker()
+    _build_streak(tracker, "shared", device_index=1, count=_THRESHOLD)
+    assert advertised_capabilities({0: cards[0]}).models == {"other"}
+    offered = set(advertised_capabilities(cards).models)
+    assert offered == {"shared", "other"}
+    assert TestPopperHoldbackAcrossCards()._select(job_tracker=tracker, card_runtimes=cards, models=offered) == {
+        "other"
+    }

@@ -51,6 +51,7 @@ def _make_bridge(
         meta_skip_instructions=meta_skip_instructions,
         image_models_to_load=image_models_to_load,
         image_models_to_skip=image_models_to_skip if image_models_to_skip is not None else [],
+        gpu_overrides={},
         only_models_on_disk=only_models_on_disk,
         load_large_models=load_large_models,
         custom_models=[SimpleNamespace(name=name) for name in custom_models or []],

@@ -3685,7 +3685,7 @@ class ProcessLifecycleManager:
         card = self._card_runtimes.get(device_index) or self._card_runtimes[min(self._card_runtimes)]
         # Log contract: analysis/log_signatures.py (inference_lane_started).
         logger.info(f"Starting inference process on PID {pid} (device {card.device_index})")
-        vram_heavy_models = any_offered_model_wants_whole_card(bridge_data.image_models_to_load)
+        vram_heavy_models = any_offered_model_wants_whole_card(card.config.image_models_to_load)
 
         # DirectML has no env-var device mask (unlike CUDA/ROCm/XPU); a process is pinned to a DirectML
         # adapter only by its ``--directml=N`` comfy arg. When this worker drives several DirectML cards
