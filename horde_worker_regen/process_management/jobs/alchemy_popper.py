@@ -1197,6 +1197,7 @@ class AlchemyCoordinator:
         """Pop alchemy forms from the API (or the canned source) when the pop policy allows it."""
         if self._canned_alchemy_source is not None:
             self._canned_alchemy_pop()
+            self._state.alchemy_forms_in_flight = self.num_in_flight
             return
 
         # A dry run promises no API traffic, so with no canned source attached there is nothing to pop.
@@ -1207,6 +1208,14 @@ class AlchemyCoordinator:
         if not self._should_pop():
             return
 
+        with self._state.track_capacity_pop():
+            try:
+                await self._pop_allowed_forms()
+            finally:
+                # Hand the drain to any accepted forms before the submit loop can suspend again.
+                self._state.alchemy_forms_in_flight = self.num_in_flight
+
+    async def _pop_allowed_forms(self) -> None:
         self._note_pop_resumed()
         self._last_pop_time = time.time()
         bridge_data = self.bridge_data
@@ -1795,9 +1804,7 @@ class AlchemyCoordinator:
                     self._reap_lost_in_flight_forms()
                     self._sync_reserve_ledger()
                     await self.api_submit_alchemy()
-                    self._state.alchemy_forms_in_flight = (
-                        len(self._pending_forms) + len(self._in_flight) + len(self._pending_submits)
-                    )
+                    self._state.alchemy_forms_in_flight = self.num_in_flight
                 except CancelledError as e:
                     self._shutdown_manager.shutdown()
                     logger.debug(f"CancelledError: {e}")

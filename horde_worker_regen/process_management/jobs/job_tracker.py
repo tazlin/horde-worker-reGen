@@ -208,20 +208,6 @@ Terminality is what keeps a stale or duplicate result from resurrecting a job wh
 the one path that may re-open a job (:meth:`JobTracker.readopt_post_inference_result`, adopting finished
 work the worker had written off) asks for that permission explicitly rather than being granted it here."""
 
-_QUEUED_STAGES: tuple[JobStage, ...] = (
-    JobStage.PENDING_INFERENCE,
-    JobStage.PENDING_ANNOTATION,
-    JobStage.INFERENCE_IN_PROGRESS,
-    JobStage.DISAGGREGATION_DECODING,
-    JobStage.PENDING_POST_PROCESSING,
-    JobStage.POST_PROCESSING,
-    JobStage.PENDING_STRIP,
-    JobStage.PENDING_SAFETY_CHECK,
-    JobStage.SAFETY_CHECKING,
-    JobStage.PENDING_SUBMIT,
-)
-"""Stages counted by ``num_jobs_total`` (everything except ``DETACHED``)."""
-
 _POST_INFERENCE_FAULT_REF_PREFIX = "faulted after inference: "
 
 MAX_HOST_COMMIT_REQUEUES: int = 3
@@ -1405,8 +1391,33 @@ class JobTracker:
 
     @property
     def num_jobs_total(self) -> int:
-        """Return the total number of jobs across all queued stages."""
-        return sum(1 for t in self._jobs.values() if t.stage in _QUEUED_STAGES)
+        """Count accepted image work until finalization, including retries and submits in flight.
+
+        Only DETACHED is a transient hand-off outside the queues. Every new durable stage holds a drain.
+        """
+        return sum(t.stage is not JobStage.DETACHED for t in self._jobs.values())
+
+    def shutdown_fault_candidates(self) -> tuple[TrackedJob, ...]:
+        """Snapshot queued work still awaiting a result, preserving any pending submit outcome."""
+        return tuple(t for t in self.tracked_jobs() if t.stage not in (JobStage.DETACHED, JobStage.PENDING_SUBMIT))
+
+    def fault_for_shutdown(self, tracked: TrackedJob) -> None:
+        """Fault a stuck generation once, even if it advanced while the backstop took its snapshot."""
+        if self._tracked_by_id(tracked.job_id) is not tracked or tracked.stage in (
+            JobStage.DETACHED,
+            JobStage.PENDING_SUBMIT,
+        ):
+            return
+        if tracked.stage in (
+            JobStage.PENDING_INFERENCE,
+            JobStage.PENDING_ANNOTATION,
+            JobStage.INFERENCE_IN_PROGRESS,
+            JobStage.DISAGGREGATION_DECODING,
+        ):
+            self.handle_job_fault_now(tracked.sdk_api_job_info, retryable=False)
+        elif tracked.job_info is not None:
+            # Once images arrive the dispatcher already counts inference completion.
+            self._fault_post_inference_job_now(tracked.job_info, reason="shutdown grace expired")
 
     @property
     def current_queue_size(self) -> int:
@@ -1932,6 +1943,9 @@ class JobTracker:
         the horde reissues the job. Inference completion was already counted when the raw images arrived, so
         this method only clears those images, records a diagnostic, and moves the tracked job to submit.
         """
+        self._fault_post_inference_job_now(job_info, reason=reason)
+
+    def _fault_post_inference_job_now(self, job_info: HordeJobInfo, *, reason: str) -> None:
         tracked = self._tracked_for(job_info.sdk_api_job_info)
         if tracked is None:
             logger.error(f"Job {job_info.sdk_api_job_info.id_} is not tracked; cannot fault it")

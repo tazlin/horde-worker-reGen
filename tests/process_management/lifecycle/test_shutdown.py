@@ -15,7 +15,7 @@ from horde_worker_regen.process_management.config.worker_state import WorkerStat
 from horde_worker_regen.process_management.ipc.messages import HordeImageResult, HordeProcessState
 from horde_worker_regen.process_management.jobs.job_models import HordeJobInfo
 from horde_worker_regen.process_management.jobs.job_submitter import JobSubmitter
-from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
+from horde_worker_regen.process_management.jobs.job_tracker import JobStage, JobTracker
 from horde_worker_regen.process_management.lifecycle import shutdown_manager as shutdown_manager_module
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
@@ -300,6 +300,51 @@ class TestComputeShutdownGrace:
 
 class TestFaultReportOutstandingJobs:
     """The last-resort fault-report moves un-submitted in-flight jobs to PENDING_SUBMIT (faulted)."""
+
+    @pytest.mark.parametrize("stage", list(JobStage))
+    async def test_shutdown_without_live_lanes(self, stage: JobStage) -> None:
+        """Every durable stage buys grace even when all service lanes have gone away."""
+        state = WorkerState(shutting_down=True)
+        tracker = JobTracker()
+        shutdown = _make_shutdown_manager(state=state, job_tracker=tracker)
+        job = make_job_pop_response()
+        info = await tracker.record_popped_job(job)
+        (tracked,) = tracker.tracked_jobs()
+        # Isolate the stage classification from the transitions under test elsewhere.
+        tracked.stage = stage
+        detached = stage is JobStage.DETACHED
+        assert tracker.num_jobs_total == int(not detached)
+        assert shutdown.is_time_for_shutdown() is detached
+        assert shutdown._compute_shutdown_grace() == (
+            _EMPTY_SHUTDOWN_GRACE_SECONDS
+            if detached
+            else _SHUTDOWN_GRACE_BASE_SECONDS + _SHUTDOWN_GRACE_PER_JOB_SECONDS
+        )
+        state.shut_down = True  # Skip the report drain wait.
+        shutdown._fault_report_outstanding_jobs()
+        if stage in (JobStage.DETACHED, JobStage.PENDING_SUBMIT):
+            assert tracked.stage is stage and info.state is None
+        else:
+            assert tracker.jobs_pending_submit == (info,)
+            assert info.state == GENERATION_STATE.faulted
+            assert tracker.total_num_completed_jobs == int(
+                stage
+                in (
+                    JobStage.PENDING_ANNOTATION,
+                    JobStage.PENDING_INFERENCE,
+                    JobStage.INFERENCE_IN_PROGRESS,
+                    JobStage.DISAGGREGATION_DECODING,
+                )
+            )
+
+    def test_shutdown_during_a_pop(self) -> None:
+        """A request may still deliver work even though the image tracker is empty."""
+        state = WorkerState(shutting_down=True)
+        shutdown = _make_shutdown_manager(state=state)
+        with state.track_capacity_pop():
+            assert shutdown._compute_shutdown_grace() == _SHUTDOWN_GRACE_BASE_SECONDS
+            assert not shutdown.is_time_for_shutdown()
+        assert shutdown.is_time_for_shutdown()
 
     async def test_in_flight_jobs_are_faulted_for_resubmission(self) -> None:
         """Pending-inference jobs are moved to PENDING_SUBMIT (faulted) so the submitter can report them."""

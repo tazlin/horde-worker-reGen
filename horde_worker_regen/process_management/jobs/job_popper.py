@@ -2459,6 +2459,10 @@ class JobPopper:
             self._note_pop_gate(PopGate.INTAKE_PAUSED)
             return
 
+        with self._state.track_capacity_pop():
+            await self._pop_after_intake_gate(urgent=urgent)
+
+    async def _pop_after_intake_gate(self, *, urgent: bool) -> None:
         if self._state.ram_pressure_pop_hold:
             # Soft, pre-floor RAM hold: system RAM is approaching its danger floor (or an over-ceiling process
             # is being drained). Do not start a new job's ttl clock on work the degraded worker cannot promptly

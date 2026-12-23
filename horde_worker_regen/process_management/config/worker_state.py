@@ -11,6 +11,8 @@ import dataclasses
 import enum
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from horde_worker_regen.process_management.models.aux_download_backoff import AuxDownloadBackoff
 from horde_worker_regen.process_management.scheduling.workload_kind import WorkloadKind
@@ -430,6 +432,9 @@ class WorkerState:
     _eligible_last_tick_time: float | None = None
     """Internal marker: wall-clock of the last :meth:`tick_eligible_seconds` call, for delta accumulation."""
 
+    capacity_pops_in_flight: int = 0
+    """Image and alchemy intake attempts that can still deliver work after a pause."""
+
     alchemy_forms_in_flight: int = 0
     """Alchemy forms currently anywhere in the pop->dispatch->submit pipeline.
 
@@ -472,6 +477,15 @@ class WorkerState:
 
     Captured on each successful pop; the popper uses it to size the post-inference backpressure budget to
     the actual deadline. Falls back to a conservative constant when the horde does not supply one."""
+
+    @contextmanager
+    def track_capacity_pop(self) -> Iterator[None]:
+        """Hold a drain through request and source preparation, including overlapping image and alchemy pops."""
+        self.capacity_pops_in_flight += 1
+        try:
+            yield
+        finally:
+            self.capacity_pops_in_flight -= 1
 
     @property
     def workload_intake_paused(self) -> bool:

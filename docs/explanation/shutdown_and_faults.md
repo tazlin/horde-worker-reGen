@@ -69,14 +69,14 @@ There are two termination paths:
    unbounded interpreter-exit wait for a live non-daemon multiprocessing child.
    Parent-owned queue feeders are detached after the children are reaped so a
    buffered IPC put cannot pin interpreter finalization either.
-10. A timed backstop bounds the drain. If no accepted work remains anywhere in
-   the pipeline (no inference, safety, submit, or alchemy work), the backstop
-   uses a ten-second grace and then force-kills/reaps children because there is no
-   horde-owned job to lose. If work is still outstanding, the grace is scaled by
-   that work and hard-capped; after it expires, any still-outstanding jobs are
-   faulted so the still-running submitter reports them and the horde reissues
-   them immediately, and only then are all processes force-killed. This keeps
-   the no-loss invariant even when a drain cannot finish in time.
+10. A timed backstop bounds the drain. An empty pipeline gets ten seconds. Image and alchemy pop
+    attempts can still deliver work after a pause, including during source downloads. Those attempts,
+    alchemy forms and text jobs qualify for the longer base grace. Each queued image job adds time
+    up to the hard cap, including annotation, decode, post-processing, background strip, safety and
+    submission. The transient `DETACHED` hand-off adds no time. When grace expires the backstop
+    tries to fault image jobs that have yet to reach submit, so the submitter can report them for
+    reissue. It preserves existing submit outcomes. The backstop can still force termination if a
+    request or a fault report never completes.
 
 The dashboard has a separate 150-second outer graceful-stop deadline, longer
 than the worker's 120-second maximum drain plus its fault-report tail. It is only

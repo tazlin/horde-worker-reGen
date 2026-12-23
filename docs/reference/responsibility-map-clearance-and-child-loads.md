@@ -40,7 +40,11 @@ flowchart TD
 
 Runtime capacity changes belong to `HordeWorkerProcessManager._apply_resize_capacity`, through the
 supervisor's `RESIZE_CAPACITY` command. Intake must be paused and all image and alchemy work
-finalized. Inference children must be idle, with all inference permits and clearance grants
+finalized. `WorkerState.track_capacity_pop` holds the drain during image and alchemy intake attempts,
+including source downloads before enqueue. Overlapping attempts each release their hold on return,
+failure or cancellation. After enqueue, `JobTracker.num_jobs_total` counts every durable image stage
+through finalization, including annotation, strip, retries and submissions in flight.
+`AlchemyCoordinator.num_in_flight` owns the form count. Inference children must be idle, with all inference permits and clearance grants
 returned. Normal RAM/VRAM process sizing still applies.
 `ipc/inference_gate.py::ResizableInferenceGate` changes shared capacity in place, so existing
 children keep the same gate. `ClearanceController.resize_slots` changes only an idle controller. The

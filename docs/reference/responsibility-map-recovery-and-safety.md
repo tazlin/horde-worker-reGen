@@ -117,6 +117,14 @@ others before it lifts a pause. While the post-processing lane is paused, the po
 | Which LoRAs are protected from eviction | `models/aux_prefetch_coordinator.py` `AuxPrefetchCoordinator._current_pins`; `workers/download_process.py` `_apply_eviction_pins` | Every file a not-yet-terminal tracked job references is pinned. A version reference resolves through `find_lora_key_by_version` and a name through `fuzzy_find_lora_key`, since the fuzzy lookup reads a number as a model id. A file evicted before its job was popped is not held by a pin. |
 | Whether a job waiting for its files counts against intake | `scheduling/pop_throttler.py` `PopThrottler._should_preserve_standby_job`, through `JobTracker.count_dispatchable_queued_jobs` and `job_requires_aux_preparation` | The megapixelstep standby bypass does not count it: with only such jobs queued and nothing running, the worker keeps popping. The queue-size cap (`JobPopper._is_queue_full`), the megapixelstep sum and pause length (`JobTracker.get_pending_megapixelsteps`) and the per-model cap (`_select_models_for_pop`) count every queued job, including one waiting for its files. The LoRA queue cap (`JobPopper._lora_queue_cap_reached`) counts every queued job that names a LoRA, prepared or not. |
 
+## Graceful shutdown
+
+| Decision | Owner | Rule |
+| --- | --- | --- |
+| Work still draining | `ShutdownManager._has_outstanding_work` | `WorkerState.track_capacity_pop` covers image and alchemy requests through source preparation. Every durable image stage (`JobTracker.num_jobs_total`), alchemy form and text job holds shutdown and prevents the empty-pipeline grace. Only image jobs scale the grace above its base. |
+| Which lanes may end | Process manager control loop, then `ShutdownManager.is_time_for_shutdown` | Keep inference up through outstanding pops, annotation, generation and decode. Hold the service lanes for downstream work, including background strip. A drain still waits for tracked work if a service lane has already exited. |
+| Grace expiry | `ShutdownManager._fault_report_outstanding_jobs`, `JobTracker.fault_for_shutdown` | Best-effort fault each remaining image job before submit. A job awaiting decode still needs a generation outcome. Downstream faults preserve the completion count. Leave transient handoffs and existing submissions alone. |
+
 ## Limits of what can be read from a log
 
 - The kill's clock runs only while the governor reads SATURATED, while the reclaim ladder also runs under PRESSURE

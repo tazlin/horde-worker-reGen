@@ -5112,6 +5112,7 @@ class HordeWorkerProcessManager:
             if (
                 self._state.shutting_down
                 and not self._state.last_pop_recently()
+                and not self._state.capacity_pops_in_flight
                 and len(self._job_tracker.jobs_pending_inference) == 0
                 and len(self._job_tracker.jobs_in_progress) == 0
                 # A disaggregated job that has released its sampler is still in flight: the VAE lane holds the
@@ -7481,18 +7482,9 @@ class HordeWorkerProcessManager:
             return "unknown card or nonpositive capacity"
         if not self._state.supervisor_paused:
             return "pause intake before resizing capacity"
-        tracker = self._job_tracker
-        outstanding = (
-            tracker.jobs_pending_inference,
-            tracker.jobs_in_progress,
-            tracker.jobs_disaggregation_decoding,
-            tracker.jobs_pending_post_processing,
-            tracker.jobs_being_post_processed,
-            tracker.jobs_pending_safety_check,
-            tracker.jobs_being_safety_checked,
-            tracker.jobs_pending_submit,
-        )
-        if any(outstanding) or self._alchemy_coordinator.num_in_flight:
+        if self._state.capacity_pops_in_flight:
+            return "an image or alchemy pop is still in flight"
+        if self._job_tracker.num_jobs_total or self._alchemy_coordinator.num_in_flight:
             return "accepted image or alchemy work has not finalized"
         if any(
             item.process_type == HordeProcessType.INFERENCE and not item.can_accept_job()

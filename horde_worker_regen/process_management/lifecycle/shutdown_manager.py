@@ -126,16 +126,17 @@ class ShutdownManager:
         self.shutdown()
 
     def _outstanding_job_count(self) -> int:
-        """Count jobs still anywhere in the pipeline (queued, inferring, safety-checking, or pending submit).
-
-        ``jobs_pending_inference`` already includes in-progress inference, so it is not double-counted.
-        """
-        tracker = self._job_tracker
-        return len(tracker.jobs_pending_inference) + tracker.safety_backlog_depth + len(tracker.jobs_pending_submit)
+        """Count each unfinished image job once, whatever lane owns it."""
+        return self._job_tracker.num_jobs_total
 
     def _has_outstanding_work(self) -> bool:
-        """Return whether shutdown still has accepted work to drain before children may be killed quickly."""
-        return self._outstanding_job_count() > 0 or self._state.alchemy_forms_in_flight > 0
+        """Return whether shutdown must drain work or wait for an intake attempt to resolve."""
+        return (
+            self._outstanding_job_count() > 0
+            or self._state.capacity_pops_in_flight > 0
+            or self._state.alchemy_forms_in_flight > 0
+            or self._state.text_jobs_in_flight > 0
+        )
 
     def _compute_shutdown_grace(self) -> float:
         """Grace before the force-kill backstop, scaled by outstanding work and hard-capped."""
@@ -155,12 +156,7 @@ class ShutdownManager:
         never prevent the kill that follows.
         """
         try:
-            # Snapshot to plain lists first; the properties return copies, so iterating them is safe
-            # even though the event loop may still be mutating the tracker on another thread.
-            jobs_to_fault = list(self._job_tracker.jobs_pending_inference)
-            jobs_to_fault.extend(info.sdk_api_job_info for info in self._job_tracker.jobs_pending_safety_check)
-            jobs_to_fault.extend(info.sdk_api_job_info for info in self._job_tracker.jobs_being_safety_checked)
-
+            jobs_to_fault = self._job_tracker.shutdown_fault_candidates()
             if not jobs_to_fault:
                 return
 
@@ -171,9 +167,9 @@ class ShutdownManager:
             for job in jobs_to_fault:
                 try:
                     # Shutting down: drain to a terminal fault so the horde reissues promptly; do not requeue.
-                    self._job_tracker.handle_job_fault_now(job, retryable=False)
+                    self._job_tracker.fault_for_shutdown(job)
                 except Exception as fault_error:
-                    logger.error(f"Failed to fault outstanding job {job.id_ or '?'}: {fault_error}")
+                    logger.error(f"Failed to fault outstanding job {job.job_id or '?'}: {fault_error}")
 
             report_deadline = time.monotonic() + _FAULT_REPORT_GRACE_SECONDS
             while time.monotonic() < report_deadline:
@@ -253,17 +249,7 @@ class ShutdownManager:
         if not self._state.shutting_down:
             return False
 
-        if len(self._job_tracker.jobs_pending_submit) > 0:
-            return False
-        if self._job_tracker.safety_backlog_depth > 0:
-            return False
-        if len(self._job_tracker.jobs_in_progress) > 0:
-            return False
-        if len(self._job_tracker.jobs_pending_inference) > 0:
-            return False
-        if self._state.alchemy_forms_in_flight > 0:
-            return False
-        if self._state.text_jobs_in_flight > 0:
+        if self._has_outstanding_work():
             return False
 
         # Every non-inference lane must have accepted its END_PROCESS transition before the control loop
