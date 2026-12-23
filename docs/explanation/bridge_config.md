@@ -206,6 +206,11 @@ request's round trip after every job. Set it to `false` to request the next job
 only after a process is free. See
 [Performance and backpressure](performance_and_backpressure.md#the-standby-job).
 
+In the dashboard, use **Throughput → Request a standby job** to change this worker-wide setting.
+The process preview shows the base job budget before GPU overrides and whether standby can add
+one waiting job. This adds no process. Extra-slow mode and zero-queue presets leave standby
+unchanged. Turn it off if a slow job makes the next job wait too long.
+
 ### Process count
 
 How many inference processes the worker spawns is not a single setting; it is
@@ -331,9 +336,9 @@ horde sends for the whole offer.
 
 A card sized to one inference context (by `max_threads`, or by the VRAM-fit and
 RAM-fit caps on the process count) does not have a spare context to preload the next model,
-so every model switch loads with the card idle. It also does not hold a standby
-job, because the worker does not pop while every inference process holds a job (see
-[the pop gauntlet](performance_and_backpressure.md#the-pop-gauntlet)). On such a
+so every model switch loads with the card idle. A
+[standby job](performance_and_backpressure.md#the-standby-job) can overlap the request with
+the running job, but its model still has to wait for that context. On such a
 card the offer narrowing (the whole-card pop claim and the residency advertising
 bias) is what keeps consecutive jobs on one model.
 

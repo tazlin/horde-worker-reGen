@@ -140,7 +140,10 @@ BUILT_IN_PRESETS: tuple[ConfigPreset, ...] = (
         changes=(
             _change("max_threads", 1, "Large models should run one at a time.", PresetCategory.THROUGHPUT),
             _change(
-                "queue_size", 0, "Avoid aging jobs while a large model holds the card.", PresetCategory.THROUGHPUT
+                "queue_size",
+                0,
+                "Skip preloading. A timed standby job can still wait if enabled.",
+                PresetCategory.THROUGHPUT,
             ),
             _change("max_batch", 1, "Avoid extra activation pressure.", PresetCategory.THROUGHPUT),
             _change("max_power", 64, "Keep request size bounded.", PresetCategory.THROUGHPUT),
@@ -194,7 +197,9 @@ BUILT_IN_PRESETS: tuple[ConfigPreset, ...] = (
         description="Low-pressure SD 1.5-only setup for 8-10 GB VRAM cards.",
         changes=(
             _change("max_threads", 1, "Keep one active sampler.", PresetCategory.THROUGHPUT),
-            _change("queue_size", 0, "Avoid extra resident inference contexts.", PresetCategory.THROUGHPUT),
+            _change(
+                "queue_size", 0, "Avoid extra contexts. Timed standby remains available.", PresetCategory.THROUGHPUT
+            ),
             _change("max_batch", 4, "Bound batch pressure on small VRAM.", PresetCategory.THROUGHPUT),
             _change("max_power", 32, "Cap at roughly 1024 square pixels.", PresetCategory.THROUGHPUT),
             _change("safety_on_gpu", False, "Keep the GPU free for inference.", PresetCategory.SAFETY),

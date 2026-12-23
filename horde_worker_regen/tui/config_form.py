@@ -260,7 +260,7 @@ SECTION_GUIDANCE: dict[str, str] = {
     "processes the worker spawns (roughly queue_size + max_threads per card). The live estimate below "
     "updates as you edit. queue_size is capped to 3 once max_threads >= 2, and "
     "extra_slow_worker (in the Memory & performance section of this tab) forces max_threads to 1 and "
-    "queue_size to 0.",
+    "queue_size to 0. Extra-slow mode leaves the standby setting unchanged.",
     "Memory & performance": "high_performance_mode overrides moderate_performance_mode when both are on, and "
     "each shortens the job timeout (high = 1/3, moderate = 1/2 of the default). extra_slow_worker overrides "
     "both, disables them, and clamps concurrency (max_threads 1, queue_size 0, preload_timeout >= 150).",
@@ -391,11 +391,21 @@ CONFIG_FIELDS: list[ConfigField] = [
         FieldKind.INT,
         "Throughput",
         "queue_size: extra jobs held locally so another can start as soon as a sampler frees. Each slot "
-        "spawns another full inference process.",
+        "adds a process to the plan. Even at zero, a timed standby job is possible when enabled.",
         requires_restart=True,
         minimum=0,
         maximum=4,
         explicit_default=1,
+    ),
+    ConfigField(
+        "standby_job_when_busy",
+        "Request a standby job",
+        FieldKind.BOOL,
+        "Throughput",
+        "When every lane is busy, request one job shortly before a lane frees, even with zero preload slots. "
+        "This can reduce idle time without adding a process. Turn off to avoid waiting behind a slow job. "
+        "Applies per card with separate intake or once across the shared queue.",
+        explicit_default=True,
     ),
     ConfigField(
         "max_batch",
@@ -1983,7 +1993,7 @@ GPU_OVERRIDE_FIELDS: list[ConfigField] = [
         "Models to load",
         FieldKind.STR_LIST,
         "Models",
-        "Models offered by this card. Enter one name or meta command (such as 'top 5') per line. "
+        "Models offered by this card. Enter one literal name per line. Meta commands are ignored here. "
         "Overrides the global list entirely for this card.",
     ),
     ConfigField(
@@ -1991,7 +2001,7 @@ GPU_OVERRIDE_FIELDS: list[ConfigField] = [
         "Models to skip",
         FieldKind.STR_LIST,
         "Models",
-        "Models to exclude from this card's meta selection (one per line).",
+        "Models to exclude from this card. Enter one literal name per line. Meta commands are ignored here.",
     ),
     ConfigField(
         "dynamic_models",
@@ -2531,6 +2541,14 @@ def _entries_include_meta_command(load_entries: Sequence[str]) -> bool:
     return False
 
 
+def _preview_capacity(max_threads: int, queue_size: int, extra_slow_worker: bool) -> tuple[int, int]:
+    if extra_slow_worker:
+        return 1, 0
+    threads = max(1, max_threads)
+    queue = max(0, queue_size)
+    return threads, min(queue, 3) if threads >= 2 else queue
+
+
 def estimate_inference_processes_per_card(
     *,
     max_threads: int,
@@ -2549,10 +2567,7 @@ def estimate_inference_processes_per_card(
     """
     if not serves_image_generation:
         return 1
-    threads = 1 if extra_slow_worker else max(1, max_threads)
-    queue = 0 if extra_slow_worker else max(0, queue_size)
-    if threads >= 2 and queue > 3:
-        queue = 3
+    threads, queue = _preview_capacity(max_threads, queue_size, extra_slow_worker)
     per_card = queue + threads
     single_concrete_model = len(load_entries) == 1 and not _entries_include_meta_command(load_entries)
     if single_concrete_model and threads == 1:
@@ -2568,6 +2583,7 @@ def describe_process_plan(
     serves_image_generation: bool,
     extra_slow_worker: bool,
     device_indices: Sequence[int],
+    standby_job_when_busy: bool = True,
 ) -> str:
     """A one-line, human-readable preview of the inference/safety processes the settings will spawn.
 
@@ -2587,6 +2603,10 @@ def describe_process_plan(
         return "Alchemist-only: 1 inference process + 1 safety process (image generation is off)."
 
     notes: list[str] = []
+    threads, queue = _preview_capacity(max_threads, queue_size, extra_slow_worker)
+    budget = threads + queue
+    notes.append(f"base budget {budget} job{'s' if budget != 1 else ''} per card before overrides")
+    notes.append("up to one extra standby job per intake queue" if standby_job_when_busy else "standby off")
     if extra_slow_worker:
         notes.append("extra-slow clamps concurrency to 1 thread / queue 0")
     elif max_threads >= 2 and queue_size > 3:

@@ -854,6 +854,7 @@ class ConfigEditorView(Vertical):
         with contextlib.suppress(Exception):
             preview.update(
                 describe_process_plan(
+                    standby_job_when_busy=self._bool_widget_value("standby_job_when_busy"),
                     max_threads=max_threads,
                     queue_size=queue_size,
                     load_entries=load_entries,

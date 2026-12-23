@@ -98,6 +98,28 @@ def test_describe_extra_slow_notes_the_clamp() -> None:
     assert "extra-slow clamps" in text
 
 
+def test_standby_toggle_changes_intake_without_changing_processes() -> None:
+    """One process can accept a timed standby job even with extra-slow mode clamping the queue."""
+    field = _BY_KEY["standby_job_when_busy"]
+    assert field.default() is True
+    assert not field.hidden
+    assert field.section == _BY_KEY["queue_size"].section
+    for enabled in (True, False):
+        preview = describe_process_plan(
+            max_threads=4,
+            queue_size=2,
+            load_entries=["top 5"],
+            serves_image_generation=True,
+            extra_slow_worker=True,
+            device_indices=[0],
+            standby_job_when_busy=enabled,
+        )
+        assert "1 inference process" in preview
+        assert "base budget 1 job" in preview
+        assert ("one extra standby job" in preview) is enabled
+        assert ("standby off" in preview) is not enabled
+
+
 def test_optional_int_field_accepts_blank_as_none() -> None:
     """An optional numeric field (gpu_sampling_lease_slots) coerces blank/None to None, not an error."""
     field = _BY_KEY["gpu_sampling_lease_slots"]

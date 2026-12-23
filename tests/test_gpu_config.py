@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from loguru import logger
 from pydantic import ValidationError
 
 from horde_worker_regen.bridge_data.data_model import GpuOverride, reGenBridgeData
@@ -191,6 +192,30 @@ class TestResolveCrossFieldRules:
 
 class TestResolvePerCardSkipList:
     """A card's ``models_to_skip`` removes those models from the card's served models."""
+
+    def test_only_explicit_unresolved_meta_commands_warn_on_driven_cards(self) -> None:
+        """Literal exclusions still apply and inherited global rules do not produce card warnings."""
+        base = _make_base(
+            models_to_skip=["top 8"],
+            gpu_overrides={
+                0: {"queue_size": 1},
+                1: {"models_to_skip": ["all sdxl", "modelA"]},
+                2: {"models_to_load": ["top 5", "modelA"]},
+                3: {"models_to_skip": ["all sdxl"]},
+                4: {"models_to_skip": ["modelA"]},
+            },
+        )
+        messages: list[str] = []
+        sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+        try:
+            configs = resolve_all_effective_gpu_configs(base, [0, 1, 2, 4])
+        finally:
+            logger.remove(sink)
+        assert configs[1].image_models_to_load == ["modelB"]
+        assert configs[2].image_models_to_load == ["modelA"]
+        assert len(messages) == 2
+        assert "gpu_overrides.1.models_to_skip" in messages[0] and "all sdxl" in messages[0]
+        assert "gpu_overrides.2.models_to_load" in messages[1] and "top 5" in messages[1]
 
     def test_a_card_skip_list_removes_the_models_from_that_card_only(self) -> None:
         """The card that skips a model does not serve it, and the other card and the global config still do."""

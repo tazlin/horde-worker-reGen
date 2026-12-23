@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 
 from horde_sdk.worker.dispatch.ai_horde.bridge_data import MetaInstruction
+from loguru import logger
 
 from horde_worker_regen.bridge_data.data_model import (
     GpuOverride,
@@ -171,4 +172,20 @@ def resolve_all_effective_gpu_configs(
     A device with no entry in ``base.gpu_overrides`` inherits the global config wholesale, so the common
     (and single-GPU) case needs no per-card config at all.
     """
-    return {index: resolve_effective_gpu_config(base, base.gpu_overrides.get(index)) for index in device_indices}
+    configs: dict[int, reGenBridgeData] = {}
+    for index in device_indices:
+        override = base.gpu_overrides.get(index)
+        config = resolve_effective_gpu_config(base, override)
+        configs[index] = config
+        if override is None:
+            continue
+        for entries, instructions, key in (
+            (override.image_models_to_skip, config.meta_skip_instructions, "models_to_skip"),
+            (override.image_models_to_load, config.meta_load_instructions, "models_to_load"),
+        ):
+            if entries and instructions:
+                logger.warning(
+                    f"GPU {index} ignores meta commands {instructions!r} in gpu_overrides.{index}.{key}. "
+                    "List individual model names on this card or use meta commands in the global configuration.",
+                )
+    return configs
