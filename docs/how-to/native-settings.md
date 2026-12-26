@@ -45,8 +45,7 @@ reading when Settings opened. Some settings are absent from the report. Use **Re
 from disk** with no edits pending to get a fresh report.
 
 Credentials show only whether a value is configured. Leave a credential blank to keep
-its existing value, or enter a replacement. The practice worker disables credential
-fields entirely.
+its existing value, or enter a replacement. Simulation mode disables credential fields.
 
 **Depends on** takes you to a prerequisite, such as the Civitai token for LoRA.
 The dashboard checks edits after a short pause. Choose a validation message to jump

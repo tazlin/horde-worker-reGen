@@ -172,18 +172,21 @@ sign-in, use the [HTTPS administration server](../reference/cli.md#authenticated
 
 ### Try it without a worker
 
-Practice mode runs the browser dashboard against a synthetic worker, without a GPU, models or an
-API key. Use a separate pair of free ports so the launcher starts a fresh synthetic host:
+Simulation mode runs sample jobs without a GPU, model downloads or an API key.
+The kudos shown are simulated. Use a separate pair of free ports so the launcher starts a fresh synthetic host:
 
 ```bash
 horde-worker-web --process-mode fake --dashboard native --host 127.0.0.1 --port 8100 --host-port 18100
 ```
 
-Open [Home](http://127.0.0.1:8100/native) and choose **Try guided setup**. Practice mode supplies a
-sample account, names and models. **Save and simulate** starts sample jobs. Settings you change last
-until the web server closes and do not affect the simulated jobs. Logs, Diagnostics, Benchmark and
-Settings history need a real worker. For the terminal dashboard's demo, run
-`horde-worker --process-mode fake`.
+Open [Home](http://127.0.0.1:8100/native) and choose **Start simulation** to see sample jobs.
+**Guided setup** uses a sample account, names and models. From there, **Save and start simulation**
+starts the same jobs. All tabs share the temporary settings until the dashboard server closes.
+Changing the settings does not change the simulated workload. Logs, Diagnostics, Benchmark and
+Settings history need a real worker.
+
+For the terminal dashboard, run `horde-worker --process-mode fake`. **Getting started** uses
+temporary settings. **Config** still edits the local configuration file.
 
 The rest of this page describes the terminal dashboard.
 
@@ -266,8 +269,8 @@ Verify it worked: the **Downloads** tab lists your selected models with live pro
 as it finishes, so leave the window open. Once one is done, the Overview shows a job in flight.
 
 To change any of this later, the **Getting started** action stays on the Simple home screen. Existing
-installs with complete config are never sent to the page. The terminal dashboard opens practice setup
-on request for a synthetic worker, with a sample account and temporary settings. This applies
+installs with complete config are never sent to the page. In simulation mode, Getting started
+uses a sample account and temporary settings. This applies
 only to Getting started. The separate Config tab still saves to the local file it displays.
 Setup is unavailable
 for environment configuration (`-e`) or when the connected host cannot confirm the settings file.

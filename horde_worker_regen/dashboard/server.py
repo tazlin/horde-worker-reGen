@@ -62,7 +62,7 @@ HEADERS = {
     ),
 }
 
-_PRACTICE_CONTROL_ACTIONS = frozenset({"pause", "resume", "restart"})
+_SIMULATION_CONTROL_ACTIONS = frozenset({"pause", "resume", "restart"})
 _CHECKED_KEYS = frozenset({"api_key", "alchemist_name", "dreamer_name", "scribe_name"})
 _BUNDLE_NAME = re.compile(r"horde_support_\d{8}_\d{6}\.zip")
 _FORM_APIS: dict[str, Page] = {"setup": Page.SETUP, "config": Page.SETTINGS}
@@ -88,7 +88,7 @@ class Access(enum.Enum):
     NEEDS_FILES = enum.auto()
     """The page works on files beside the worker and the host has not confirmed them."""
     NEEDS_REAL_WORKER = enum.auto()
-    """The page does not have anything to show for the synthetic practice worker."""
+    """The page does not have anything to show for the simulated worker."""
 
 
 _ACCESS_MESSAGES: dict[Access, tuple[int, str]] = {
@@ -100,7 +100,7 @@ _ACCESS_MESSAGES: dict[Access, tuple[int, str]] = {
     ),
     Access.NEEDS_REAL_WORKER: (
         403,
-        "Practice mode does not have anything to show on this page. It needs a real worker.",
+        "This page requires a real worker.",
     ),
 }
 
@@ -141,7 +141,7 @@ class DashboardServer:
         self._controls: NativeDashboardBridge | None = None
         self._restart_session: float | None = None
         self._restart_keys: set[str] = set()
-        self._practice_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._simulation_dir: tempfile.TemporaryDirectory[str] | None = None
         self._setup_stamp: tuple[int, int] | None = None
         self._needs_setup = False
         self._bundles: set[str] = set()
@@ -192,8 +192,8 @@ class DashboardServer:
         finally:
             self.supervisor = None
             self._controls = None
-            if self._practice_dir is not None:
-                self._practice_dir.cleanup()
+            if self._simulation_dir is not None:
+                self._simulation_dir.cleanup()
             # A benchmark started from this dashboard would otherwise outlive the server that owns it.
             await asyncio.to_thread(operations.close)
             supervisor.close()
@@ -241,7 +241,7 @@ class DashboardServer:
 
     @property
     def demo(self) -> bool:
-        """Whether the attached host runs the synthetic practice worker.
+        """Whether the attached host runs the simulated worker.
 
         The mode comes from the host's status, because a launcher may attach to a host that another launch
         started in a different mode.
@@ -250,13 +250,13 @@ class DashboardServer:
         return bool(sup and sup.connected and sup.lifecycle_resolved and sup.mode is WorkerProcessMode.FAKE)
 
     def editable(self) -> bool:
-        """Whether file-backed pages may open, which needs practice mode or a host that confirmed this file."""
+        """Whether file-backed pages may open, which needs simulation mode or a host that confirmed this file."""
         if self.demo:
             return True
         return bool(self.config_path and self.supervisor and self.supervisor.can_edit_config(self.config_path))
 
     def _real_files(self) -> bool:
-        """Whether a tool page may use the real worker's files. Practice mode does not have any."""
+        """Whether a tool page may use the real worker's files. Simulations have no real worker files."""
         return self.editable() and not self.demo
 
     def access(self, page: Page) -> Access:
@@ -267,7 +267,7 @@ class DashboardServer:
         if self.supervisor is None or not self.supervisor.lifecycle_resolved:
             return Access.CONNECTING
         if self.demo:
-            return Access.OPEN if spec.practice else Access.NEEDS_REAL_WORKER
+            return Access.OPEN if spec.supports_simulation else Access.NEEDS_REAL_WORKER
         if spec.needs_files and not self.editable():
             return Access.NEEDS_FILES
         return Access.OPEN
@@ -287,16 +287,15 @@ class DashboardServer:
     def _files(self) -> Path:
         """Return the configuration file that file-backed pages work on.
 
-        Practice mode gets a throwaway file, created on first use and removed with the server, so trying
-        the editor does not change real settings.
+        The simulation uses a temporary file shared by all tabs until the server shuts down.
         """
         if self.demo:
-            if self._practice_dir is None:
-                self._practice_dir = tempfile.TemporaryDirectory(prefix="horde-demo-")
-                (Path(self._practice_dir.name) / "bridgeData.yaml").write_text(
-                    configuration.PRACTICE_CONFIG, encoding="utf-8"
+            if self._simulation_dir is None:
+                self._simulation_dir = tempfile.TemporaryDirectory(prefix="horde-demo-")
+                (Path(self._simulation_dir.name) / "bridgeData.yaml").write_text(
+                    configuration.SIMULATION_CONFIG, encoding="utf-8"
                 )
-            return Path(self._practice_dir.name) / "bridgeData.yaml"
+            return Path(self._simulation_dir.name) / "bridgeData.yaml"
         if self.config_path is None:
             raise web.HTTPForbidden(text=_ACCESS_MESSAGES[Access.NEEDS_FILES][1])
         return self.config_path
@@ -414,7 +413,7 @@ class DashboardServer:
     async def _setup_needed(self, supervisor: AttachedWorkerSupervisor) -> bool | None:
         """Whether a stopped, file-backed worker still needs guided setup.
 
-        None for a running worker, for practice mode and for a host without a confirmed file. The file is
+        None for a running worker, for simulation mode and for a host without a confirmed file. The file is
         re-read only when its size or modification time changes, because every open page polls the state
         that includes this value.
         """
@@ -567,7 +566,7 @@ class DashboardServer:
     async def handle_check(self, request: web.Request) -> web.Response:
         """Check an API key or a worker name against the horde. The result is advice and does not block a save."""
         if self.demo:
-            raise web.HTTPForbidden(text="Practice mode does not contact the horde.")
+            raise web.HTTPForbidden(text="Account checks are unavailable during simulation.")
         self._require(Page.SETUP)
         payload = await _json_object(request)
         key, value = payload.get("key"), payload.get("value")
@@ -656,8 +655,8 @@ class DashboardServer:
         page = Page(request.match_info["page"])
         supervisor = self._require(page)
         payload = await _json_object(request)
-        if self.demo and (page is not Page.CONTROL or payload.get("action") not in _PRACTICE_CONTROL_ACTIONS):
-            raise web.HTTPForbidden(text="Practice mode cannot do this. It needs a real worker.")
+        if self.demo and (page is not Page.CONTROL or payload.get("action") not in _SIMULATION_CONTROL_ACTIONS):
+            raise web.HTTPForbidden(text="This action requires a real worker.")
         with _request_errors():
             result = await asyncio.to_thread(operations.perform, page, supervisor, payload, files=self._real_files())
         return web.json_response(result, headers=HEADERS)

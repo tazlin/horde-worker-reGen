@@ -212,7 +212,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--process-mode",
         choices=("real", "fake"),
         default="real",
-        help="Worker mode. 'fake' runs a synthetic worker for demos.",
+        help="Worker mode. 'fake' runs a simulation with sample jobs.",
     )
     parser.add_argument("--config", type=str, default=None, help="Path to bridgeData.yaml, passed to the dashboard.")
     parser.add_argument(

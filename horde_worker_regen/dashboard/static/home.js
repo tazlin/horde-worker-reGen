@@ -142,8 +142,8 @@ function render(s) {
         headline = "Ready to set up";
         detail = "Choose how this computer will help. It takes a few minutes.";
     } else if (s.demo && s.lifecycle === "stopped") {
-        headline = "Ready to practice";
-        detail = "Start a stream of sample requests, or try guided setup first. It does not need a GPU, downloads or an account.";
+        headline = "Ready to simulate";
+        detail = "Start the simulation to see sample requests. No account or model downloads are required.";
     }
     if ($("#headline").textContent !== headline) $("#headline").textContent = headline;
     $("#detail").textContent = detail;

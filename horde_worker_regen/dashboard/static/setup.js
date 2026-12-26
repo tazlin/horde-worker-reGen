@@ -25,14 +25,18 @@ const stepNames = ["Choose how to help", "Choose what to offer", "Connect your a
 
 function setupField(key, parent, title) {
     const field = model.fields.find((f) => f.key === key);
-    if (setupHelp[key]) field.help = setupHelp[key];
+    if (model.demo && key.endsWith("_name")) field.help = "Choose a different name for each role.";
+    else if (model.demo && key === "text_model") field.help = "No model is downloaded.";
+    else if (model.demo && key === "nsfw") field.help = "This choice is saved locally with the other sample settings.";
+    else if (setupHelp[key]) field.help = setupHelp[key];
     return control(field, $(parent), title);
 }
 function setupForm() {
+    if (model.demo) stepNames[2] = "Name the simulated workers";
     const cpu = model.cpu_only;
     const available = model.keep_images || model.presets.some((p) => p.selectable);
     $("#recommendation").textContent = model.demo
-        ? "Try any combination with sample requests. Practice mode doesn't test your hardware."
+        ? "The simulation uses sample hardware. It cannot measure your computer's performance."
         : cpu
           ? "This installation uses the CPU. Start with image processing. Generating images needs graphics card support."
           : !available
@@ -86,7 +90,7 @@ function setupForm() {
     setupField("max_context_length", "#text-advanced", "Context length");
     setupField("max_length", "#text-advanced", "Longest response");
     setupField("nsfw", "#content", "Accept adult (NSFW) requests");
-    setupField("api_key", "#identity", "Your AI Horde API key");
+    setupField("api_key", "#identity", model.demo ? "Sample account" : "Your AI Horde API key");
     for (const [key, title] of Object.entries({
         dreamer: "Name for your image worker",
         alchemist: "Name for your image processing worker",
@@ -114,12 +118,12 @@ function update() {
     const managed = model.demo || value("text_backend_managed");
     $("#text-model").hidden = $("#model-note").hidden = !managed;
     $("#text-note").textContent = model.demo
-        ? "Practice mode uses a sample model."
+        ? "The simulation uses a sample text model."
         : managed
           ? "The worker downloads the model you choose and the program that runs it."
           : "The worker connects to your existing text service. Check its address in Settings.";
     const m = model.text_models.find((m) => m.name === value("text_model"));
-    $("#model-note").textContent = m
+    $("#model-note").textContent = model.demo ? "" : m
         ? m.footprint_mb
             ? "Measured to need about " + (m.footprint_mb / 1024).toFixed(1) + " GB of memory at " + m.context + " tokens of context."
             : "The memory needed by this model has not been measured yet."

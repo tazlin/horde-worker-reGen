@@ -715,8 +715,10 @@ async def test_cpu_role_choices_review_and_start(tmp_path: Path, monkeypatch: py
     assert not data["nsfw"]
 
 
-async def test_practice_never_saves_real_settings_or_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fake host has isolated practice credentials and cannot rewrite the real file."""
+async def test_simulated_setup_never_saves_real_settings_or_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fake host has sample credentials and cannot rewrite the real file."""
     monkeypatch.chdir(tmp_path)
     app = _make_app(tmp_path, configured=True)
     path = tmp_path / "bridgeData.yaml"
@@ -728,6 +730,8 @@ async def test_practice_never_saves_real_settings_or_history(tmp_path: Path, mon
         await pilot.pause()
         page = app.screen
         assert isinstance(page, GettingStartedScreen)
+        assert "Simulation mode" in _plain(page.query_one("#gs-what-is", Static))
+        assert "public" not in _plain(page.query_one("#gs-dreamer-label", Static))
         assert page.query_one("#gs-api-key", Input).disabled
         assert page.query_one("#gs-name", Input).value == "Demo Images"
         page.query_one("#gs-name", Input).value = "Example"

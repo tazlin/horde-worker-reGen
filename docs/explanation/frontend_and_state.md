@@ -248,17 +248,17 @@ deliberately stopped worker stopped. The host status frame includes the latest f
 error, the supervisor protocol version and, for a real file-backed worker, the absolute path of
 the configuration file. The browser dashboard opens its file-backed pages only for a connected host that reports the
 same version and the same file. Those pages stay closed for an older host, another working
-directory or a worker configured from the environment. A fake worker opens guided setup, Settings and
-Insights in practice mode and leaves the other file-backed pages closed. The file path stays on the host
+directory or a worker configured from the environment. A simulated worker opens guided setup, Settings and
+Insights and leaves the other file-backed pages closed. The file path stays on the host
 connection and is not sent to a browser.
 
-When the attached host reports fake mode, `dashboard/server.py` creates a temporary practice
+When the attached host reports fake mode, `dashboard/server.py` creates a temporary
 configuration on first use and removes it when the server closes. Every tab of that web server
 shares it. `dashboard/configuration.py` supplies sample models and credentials and applies the normal
-revision and validation rules. Practice mode does not check the account or save a durable preference,
+revision and validation rules. Simulation mode does not check the account or save a durable preference,
 and its tool pages accept only the pause, resume and restart commands. The shared start and stop
-controls and the Schedule page also work. The fake worker runs its canned
-workload whatever the practice settings say.
+controls and the Schedule page also work. The simulator runs a fixed workload
+regardless of the saved settings.
 
 Lifecycle changes are cooperative state-machine intents owned by the same thread
 that calls `WorkerSupervisor.tick()`. Stop sends `SHUTDOWN` and returns; later
@@ -375,7 +375,7 @@ Everything lives in the `horde_worker_regen/dashboard/` package:
 
 | Module | Contents |
 |--------|----------|
-| `pages.py` | The page table. Each `PageSpec` holds a page's title, navigation label and section, its one-sentence purpose, its template, whether it needs the worker's files and whether practice mode can show it. Routes, navigation, titles, the quick search and the access rules all read this table. |
+| `pages.py` | The page table. Each `PageSpec` holds a page's title, navigation label and section, its one-sentence purpose, its template, whether it needs the worker's files and whether simulation mode can show it. Routes, navigation, titles, the quick search and the access rules all read this table. |
 | `server.py` | `DashboardServer`: the single `AttachedWorkerSupervisor` for the aiohttp application, the request guard, every route, and template rendering. |
 | `live_state.py` | `NativeDashboardState`, the bounded projection of the worker snapshot that pages poll, and the start, stop, pause and maintenance controls shared by every page. |
 | `configuration.py`, `presets.py` | The setup and settings forms: field descriptions, the preset plans, and revision-checked saves. The terminal dashboard uses the same rules. |
@@ -387,7 +387,7 @@ Everything lives in the `horde_worker_regen/dashboard/` package:
 | `templates/`, `static/` | Jinja templates, and the CSS and JavaScript they load. The assets are not built, and a page does not load anything from another origin. |
 
 **Access.** `DashboardServer.access` returns, per page, whether it can open for the attached host. Home,
-Activity and Help always open. A page whose spec has `needs_files` opens only in practice mode or when
+Activity and Help always open. A page whose spec has `needs_files` opens only in simulation mode or when
 `AttachedWorkerSupervisor.can_edit_config` confirms the host reads this dashboard's file. The other
 pages work from the snapshot, so they open for any resolved host, including a worker configured from
 the environment. A page that cannot open renders `unavailable.html` with the reason, and an API route
@@ -641,8 +641,9 @@ selection, and the terminal also accepts an existing local file.
 
 An attached terminal checks the host's authority over the same file before opening, before reviewing
 and before committing. Environment-based configuration has no setup file. A synthetic terminal
-session uses a temporary practice file, the sample model catalogue and no credential input or
-settings history. The real configuration stays untouched by practice setup.
+session uses a temporary setup file, the sample model catalogue and no credential input or
+settings history. Simulated setup leaves the real configuration untouched. The separate Config
+tab still edits the local file.
 
 The three presets pair a model selection with a feature stance. Each is priced
 against the disk its models will really need: the entries are expanded exactly as

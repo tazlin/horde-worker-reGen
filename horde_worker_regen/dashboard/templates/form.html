@@ -9,12 +9,13 @@
 {% block content %}
 {% if name=='setup' %}
 <section class="stack" id="welcome">
+  {% if demo %}
+  <h1>Set up a simulated worker</h1>
+  <p>Use a sample account and models to review the setup options. The simulation runs the same sample jobs regardless of your choices.</p>
+  {% else %}
   <span class="eyebrow">Welcome to the AI Horde</span>
   <h1>Share your computer’s spare time</h1>
   <p>The AI Horde is a volunteer network. People ask it for images and text, and computers like yours do the work. In return you earn kudos, which move your requests up the queue.</p>
-  {% if demo %}
-  <p>Use a sample account and models. Nothing is downloaded or shared with AI Horde.</p>
-  {% else %}
   <ul class="needs">
     <li><strong>A free AI Horde account.</strong> You need its API key, and setup shows you where to get one.</li>
     <li><strong>Disk space for models.</strong> Setup shows download estimates when sizes are known.</li>
@@ -67,8 +68,8 @@
   </section>
   <section class="step stack">
     {% if demo %}
-    <h2 tabindex="-1">Name your practice workers</h2>
-    <p>Practice mode supplies a sample account. Change the names if you like. Practice mode does not register anything with the AI Horde.</p>
+    <h2 tabindex="-1">Name the simulated workers</h2>
+    <p>These names stay in the temporary settings file. AI Horde never receives them.</p>
     {% else %}
     <h2 tabindex="-1">Connect your account</h2>
     <p>No account yet? <a href="https://aihorde.net/register" rel="noopener noreferrer" target="_blank">Register on the AI Horde ↗</a>. It is free and takes about a minute. Copy the API key it gives you and paste it here.</p>
@@ -129,13 +130,12 @@
   <div class="stack">
     <h2 id="review-title">{{ 'Here is your setup' if name=='setup' else 'Review changes' }}</h2>
     <div id="summary" class="stack"></div>
-    {% if name=='setup' %}
-    {% if demo %}<p class="muted">Save and simulate starts sample jobs and does not download anything.</p>
-    {% else %}<p class="muted">Your worker names are public. The first downloads can take an hour or more. Contributing can increase electricity use, heat and fan noise, and slow down other apps. You can pause new requests or stop the worker from Home. Closing this tab leaves it running.</p>{% endif %}
+    {% if demo %}<p class="muted">Settings last until the dashboard server closes. Saving does not change the sample jobs.</p>
+    {% elif name=='setup' %}<p class="muted">Your worker names are public. The first downloads can take an hour or more. Contributing can increase electricity use, heat and fan noise, and slow down other apps. You can pause new requests or stop the worker from Home. Closing this tab leaves it running.</p>
     {% endif %}
     <div class="error" id="save-error" hidden></div>
     <div class="row">
-      <button id="save" class="primary">{{ 'Save and simulate' if demo and name=='setup' else 'Save and start contributing' if name=='setup' else 'Save changes' }}</button>
+      <button id="save" class="primary">{{ 'Save and start simulation' if demo and name=='setup' else 'Save and start contributing' if name=='setup' else 'Save changes' }}</button>
       {% if name=='setup' %}<button id="later">Save, start later</button>{% endif %}
       {% if name=='settings' %}
       <button id="save-apply" hidden>Save and reload</button>

@@ -683,7 +683,7 @@ class HordeWorkerTUI(App[None]):
         self._gpu_probe_started = False
         self._benchmark_supervisor = BenchmarkSupervisor(config_path=config_path)
         self._config_path = config_path
-        self._practice_setup: tempfile.TemporaryDirectory[str] | None = None
+        self._simulation_setup: tempfile.TemporaryDirectory[str] | None = None
         self._app_state_store = app_state_store if app_state_store is not None else AppStateStore()
         # An attached viewer must never run a second scheduler or save preferences on the viewer machine.
         self._availability = (
@@ -1043,7 +1043,7 @@ class HordeWorkerTUI(App[None]):
     def _should_show_getting_started(self) -> bool:
         """Whether to open Getting started: a real worker whose bridgeData is not yet configured.
 
-        Skipped for the fake/demo worker and for env-var config (both are power-user paths). When the
+        Skipped for the simulated worker and for env-var config (both are power-user paths). When the
         config is already complete, the durable setup-complete flag is set so existing installs are
         never sent to setup.
 
@@ -1091,10 +1091,10 @@ class HordeWorkerTUI(App[None]):
         return True
 
     def on_unmount(self) -> None:
-        """Discard the session's practice file when the terminal dashboard closes."""
-        if self._practice_setup is not None:
-            self._practice_setup.cleanup()
-            self._practice_setup = None
+        """Discard the session's temporary setup file when the terminal dashboard closes."""
+        if self._simulation_setup is not None:
+            self._simulation_setup.cleanup()
+            self._simulation_setup = None
 
     def _setup_allowed(self, *, demo: bool) -> bool:
         """Recheck host identity and write authority before reading, committing or starting."""
@@ -1108,7 +1108,7 @@ class HordeWorkerTUI(App[None]):
 
     def _open_getting_started(self) -> None:
         """Show the Getting started page; fall back to the usual start prompt if it cannot be shown."""
-        from horde_worker_regen.dashboard.configuration import PRACTICE_CONFIG
+        from horde_worker_regen.dashboard.configuration import SIMULATION_CONFIG
 
         demo = self._supervisor.mode is WorkerProcessMode.FAKE
         allowed = partial(self._setup_allowed, demo=demo)
@@ -1118,11 +1118,11 @@ class HordeWorkerTUI(App[None]):
         try:
             path = self._config_path
             if demo:
-                if self._practice_setup is None:
-                    self._practice_setup = tempfile.TemporaryDirectory(prefix="horde-practice-")
-                path = Path(self._practice_setup.name) / "bridgeData.yaml"
+                if self._simulation_setup is None:
+                    self._simulation_setup = tempfile.TemporaryDirectory(prefix="horde-simulation-")
+                path = Path(self._simulation_setup.name) / "bridgeData.yaml"
                 if not path.exists():
-                    path.write_text(PRACTICE_CONFIG, encoding="utf-8")
+                    path.write_text(SIMULATION_CONFIG, encoding="utf-8")
             page = GettingStartedScreen(
                 config_path=path, allow_start=not self._supervisor.is_alive(), allowed=allowed, demo=demo
             )
@@ -1147,7 +1147,7 @@ class HordeWorkerTUI(App[None]):
         if demo:
             if start and not self._supervisor.is_alive():
                 self._supervisor.start()
-            self.notify("Practice setup saved for this dashboard session only.")
+            self.notify("Setup saved until this terminal dashboard closes.")
             return
         with contextlib.suppress(Exception):
             self._app_state_store.set_setup_complete(True)
@@ -1721,6 +1721,8 @@ class HordeWorkerTUI(App[None]):
         # Priority order: the phase badge and any instability signal lead, then the health summary and live
         # vitals, then the slower-moving identity/session counters that shed first.
         parts = [f"[black on {self._badge_colour(report.severity)}] {phase_text} [/]"]
+        if self._supervisor.mode is WorkerProcessMode.FAKE:
+            parts.append("[bold]Simulation[/]")
         if self._supervisor.restart_attempts:
             parts.append(f"[yellow]restarts {self._supervisor.restart_attempts}[/]")
         stall_markup = self._supervisor_stall_markup(self._supervisor.stall_stats)
@@ -1739,7 +1741,8 @@ class HordeWorkerTUI(App[None]):
             parts.append(f"[grey62]done[/] {snapshot.num_jobs_submitted}")
             parts.append(f"[yellow]faulted[/] {snapshot.num_jobs_faulted}" if snapshot.num_jobs_faulted else "")
             parts.append(f"[grey62]worker[/] {self._worker_identity_markup(snapshot)}")
-        parts.append(f"[grey62]mode[/] {self._supervisor.mode.value}")
+        if self._supervisor.mode is not WorkerProcessMode.FAKE:
+            parts.append(f"[grey62]mode[/] {self._supervisor.mode.value}")
 
         parts = [part for part in parts if part]
         self.query_one("#status-bar", Static).update(Text.from_markup(self._fit_status_parts(parts)))
@@ -3004,7 +3007,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--process-mode",
         choices=[mode.value for mode in WorkerProcessMode],
         default=WorkerProcessMode.REAL.value,
-        help="'real' runs the GPU worker. 'fake' runs a synthetic worker for UI demos/tests.",
+        help="'real' runs the GPU worker. 'fake' runs a simulation with sample jobs.",
     )
     parser.add_argument(
         "-e",

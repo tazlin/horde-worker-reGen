@@ -116,7 +116,7 @@ body.rail-open #rail {
 .unavailable #readings {
     opacity: 0.68;
 }
-.practice {
+.simulation {
     display: flex;
     flex-wrap: wrap;
     align-items: center;

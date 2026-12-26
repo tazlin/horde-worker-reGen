@@ -382,10 +382,10 @@ uv run horde-worker-web        # browser dashboard; --no-browser to just serve i
 
 For a synthetic browser session, run
 `uv run --no-sync horde-worker-web --host 127.0.0.1 --port 8100 --host-port 18100 --process-mode fake --dashboard native`.
-Open [Home](http://127.0.0.1:8100/native). The explicit loopback address keeps the demo private even if
+Open [Home](http://127.0.0.1:8100/native). The explicit loopback address keeps the simulation private even if
 your configuration normally exposes the dashboard over the network. Use an unused pair of ports
-to avoid attaching to another worker host. Choose **Try guided setup**, select one or more roles,
-review the sample names and choose **Save and simulate**. Check the draft in **Settings** and the
+to avoid attaching to another worker host. Choose **Guided setup**, select one or more roles,
+review the sample names and choose **Save and start simulation**. Check the draft in **Settings** and the
 simulated job stream on Home. The temporary configuration is shared by tabs until the server closes.
 Real credentials, logs, diagnostics, benchmarks, exports and actual model downloads stay unavailable.
 

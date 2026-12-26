@@ -71,8 +71,8 @@ class PageSpec:
     A page without the flag works from the worker's live readings and opens on any attached host, including
     a worker configured through environment variables.
     """
-    practice: bool = True
-    """Whether the page works with the synthetic practice worker."""
+    supports_simulation: bool = True
+    """Whether the page works with the simulated worker."""
     keywords: str = ""
     """Extra quick-search terms that the title and summary do not contain."""
 
@@ -213,7 +213,7 @@ _SPECS = (
         "What the worker wrote while running, with secrets removed.",
         "tools/logs.html",
         needs_files=True,
-        practice=False,
+        supports_simulation=False,
         keywords="log errors warnings",
     ),
     PageSpec(
@@ -224,7 +224,7 @@ _SPECS = (
         "Problems found in recent worker logs and what to do about each one.",
         "tools/findings.html",
         needs_files=True,
-        practice=False,
+        supports_simulation=False,
         keywords="problems findings troubleshoot",
     ),
     PageSpec(
@@ -235,7 +235,7 @@ _SPECS = (
         "Measure what this computer can sustain and apply the settings that passed.",
         "tools/benchmark.html",
         needs_files=True,
-        practice=False,
+        supports_simulation=False,
         keywords="assessment measure performance test",
     ),
     PageSpec(
@@ -246,7 +246,7 @@ _SPECS = (
         "Compare earlier settings, restore them, or move a profile between workers.",
         "history.html",
         needs_files=True,
-        practice=False,
+        supports_simulation=False,
         keywords="config history restore compare export import profile",
     ),
 )

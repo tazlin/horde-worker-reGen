@@ -107,7 +107,8 @@ class _SetupReview(Screen[str | None]):
             yield Static(Text(self._summary), id="gs-review-summary", classes="horde-card")
             if self._demo:
                 yield Static(
-                    "Practice changes last for this session only. No files are downloaded.", classes="horde-card"
+                    "Setup changes last until this dashboard closes. They do not change the sample jobs.",
+                    classes="horde-card",
                 )
             else:
                 yield Static(
@@ -116,7 +117,9 @@ class _SetupReview(Screen[str | None]):
                     classes="horde-card",
                 )
             if self._allow_start:
-                yield Button("Save and simulate" if self._demo else "Save and start", variant="success", id="gs-start")
+                yield Button(
+                    "Save and start simulation" if self._demo else "Save and start", variant="success", id="gs-start"
+                )
             elif not self._demo:
                 yield Static("The worker is running. Restart it to apply these settings.")
             yield Button("Save, start later" if self._allow_start else "Save changes", id="gs-later")
@@ -243,9 +246,15 @@ class GettingStartedScreen(Screen[bool]):
         """Lay out the explanation, the presets, the fields that must be filled, and the save action."""
         with VerticalScroll(id="gs-page"):
             yield Static("Getting started", classes="horde-hero horde-card-title")
-            yield Static(_WHAT_IS_THE_HORDE, id="gs-what-is", classes="horde-card")
             yield Static(
-                "Practice uses a sample account and temporary settings. No models are downloaded. "
+                "Simulation mode runs sample jobs without downloading models or earning kudos."
+                if self._demo
+                else _WHAT_IS_THE_HORDE,
+                id="gs-what-is",
+                classes="horde-card",
+            )
+            yield Static(
+                "Setup uses a sample account and temporary settings. "
                 "The separate Config tab still edits your local file."
                 if self._demo
                 else _WHAT_IS_NEEDED,
@@ -263,7 +272,10 @@ class GettingStartedScreen(Screen[bool]):
                 yield Static("Processing requests to accept. Select with Space. Captions need an extra model.")
                 yield SelectionList[str](id="gs-forms")
             with Vertical(id="gs-text"):
-                yield Checkbox("Let the worker download and run the text model", id="gs-managed")
+                yield Checkbox(
+                    "Use the sample text model" if self._demo else "Let the worker download and run the text model",
+                    id="gs-managed",
+                )
                 yield Button("Choose text model", id="gs-pick-text")
                 yield Static("Model name or local path", id="gs-text-label")
                 yield Input(id="gs-text-model")
@@ -284,13 +296,19 @@ class GettingStartedScreen(Screen[bool]):
                 yield Button("Choose my own models instead", id="gs-browse", disabled=self._demo)
             yield Static("Your details", classes="horde-card-title")
             with Vertical(classes="horde-card"):
-                yield Static("Image worker name (public and unique on the horde)", id="gs-dreamer-label")
+                yield Static(
+                    "Image worker name" if self._demo else "Image worker name (public and unique on the horde)",
+                    id="gs-dreamer-label",
+                )
                 yield Input(placeholder="Worker name", id="gs-name")
                 yield Static("", id="gs-name-error", classes="gs-error")
                 for role in ("alchemist", "scribe"):
-                    yield Static(f"{role.capitalize()} worker name (public and unique)", id=f"gs-{role}-label")
+                    yield Static(
+                        f"{role.capitalize()} worker name" + ("" if self._demo else " (public and unique)"),
+                        id=f"gs-{role}-label",
+                    )
                     yield Input(placeholder=f"{role.capitalize()} name", id=f"gs-{role}-name")
-                yield Static("Practice account" if self._demo else f"API key (free from {REGISTER_URL})")
+                yield Static("Sample account" if self._demo else f"API key (free from {REGISTER_URL})")
                 yield Input(placeholder="API key", password=True, id="gs-api-key", disabled=self._demo)
                 yield Static("", id="gs-api-key-error", classes="gs-error")
                 with Vertical(id="gs-civitai"):
@@ -381,7 +399,9 @@ class GettingStartedScreen(Screen[bool]):
             self.query_one("#gs-name", Input).value = name
         api_key = _config_str(data, "api_key")
         self._has_saved_key = api_key not in ("", DEFAULT_API_KEY)
-        if self._has_saved_key:
+        if self._demo:
+            self.query_one("#gs-api-key", Input).placeholder = "No API key required"
+        elif self._has_saved_key:
             self.query_one("#gs-api-key", Input).placeholder = "Saved. Leave blank to keep this key."
         with_nsfw = data.get("nsfw") if hasattr(data, "get") else None
         self.query_one("#gs-nsfw", Switch).value = bool(with_nsfw) and api_key not in ("", DEFAULT_API_KEY)
@@ -532,7 +552,7 @@ class GettingStartedScreen(Screen[bool]):
         )
         body = Text.assemble((f"{heading}\n", title_style), (f"{offer}\n", ""))
         if self._demo:
-            body.append("Practice mode does not download anything.", "grey70")
+            body.append("No models are downloaded during simulation.", "grey70")
             return body
         if plan is None:
             body.append("Checking what this needs on disk…", "grey62")
@@ -662,7 +682,7 @@ class GettingStartedScreen(Screen[bool]):
     # endregion
 
     def _review_text(self, data: Mapping[str, Any]) -> str:
-        lines = ["Practice workers use sample names." if self._demo else "Worker names are public."]
+        lines = ["These names stay in the temporary settings file." if self._demo else "Worker names are public."]
         if self._dreamer and self._keep_images:
             lines.append(f"Generate images as {data['dreamer_name']}. Keep current image models and features.")
         elif self._dreamer:

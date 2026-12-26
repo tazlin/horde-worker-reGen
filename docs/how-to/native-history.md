@@ -3,7 +3,7 @@
 Open **Settings history** under **Advanced tools** in the [browser dashboard](use-the-dashboard.md#the-browser-dashboard), or use
 **Earlier settings** on the Settings page. In the terminal choose **Config → Find / history → History**.
 History needs a real worker using a settings file. An attached dashboard must confirm the file
-with its host. Practice mode does not keep version history.
+with its host. Simulation mode does not keep version history.
 
 ## Save a comparison point
 

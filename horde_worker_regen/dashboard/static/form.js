@@ -121,8 +121,8 @@ function control(f, parent, title = f.label, registry = fields) {
     parent.append(wrapper);
     if (model.demo && f.secret) {
         el.disabled = true;
-        el.placeholder = "Disabled in practice mode";
-        help.textContent = "Practice mode does not need your credentials.";
+        el.placeholder = "Disabled during simulation";
+        help.textContent = "The simulation uses sample credentials.";
     }
     if (!model.demo && setup && (f.key === "api_key" || f.key.endsWith("_name")))
         el.onblur = async () => {
@@ -362,7 +362,7 @@ form.onsubmit = async (event) => {
                 );
             }
         }
-        if (result.restart.length && !setup)
+        if (result.restart.length && !setup && !model.demo)
             summary.append(
                 node(
                     "p",
@@ -376,6 +376,11 @@ form.onsubmit = async (event) => {
             $("#save-apply").textContent = result.restart.length ? "Save and restart" : "Save and reload";
             $("#save-apply").onclick = () => save(false, result.restart.length ? "restart" : "reload");
         }
+        if (setup && model.demo) {
+            $("#save").textContent = result.simulating ? "Save changes" : "Save and start simulation";
+            $("#later").hidden = result.simulating;
+        }
+        $("#save").onclick = () => save(setup && !result.simulating);
         $("#save-error").hidden = true;
         review = pending;
         $("#review").showModal();
@@ -427,7 +432,7 @@ async function save(start, action) {
             } else
                 showMessage(
                     model.demo
-                        ? "Practice settings saved for this session."
+                        ? "Settings saved until the dashboard server closes."
                         : result.restart.length
                           ? "Saved. Restart from Worker controls to apply all changes."
                           : "Settings saved."
@@ -454,7 +459,6 @@ async function save(start, action) {
         for (const b of $$("#review button")) b.disabled = false;
     }
 }
-$("#save").onclick = () => save(setup);
 if (setup) $("#later").onclick = () => save(false);
 window.addEventListener("beforeunload", (e) => {
     if (dirty) {

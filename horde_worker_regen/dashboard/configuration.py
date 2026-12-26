@@ -27,7 +27,7 @@ from horde_worker_regen.tui.config_validation import blocks_save, validate_confi
 from horde_worker_regen.tui.model_catalog import ModelInfo, TextModelInfo, friendly_baseline, load_text_models
 
 DEFAULT_API_KEY = "0000000000"
-PRACTICE_CONFIG = (
+SIMULATION_CONFIG = (
     "api_key: demo-only\ndreamer: true\nnsfw: false\ndreamer_name: Demo Images\n"
     "alchemist_name: Demo Processing\nscribe_name: Demo Text\n"
 )
@@ -300,7 +300,7 @@ def describe(path: Path, *, setup: bool, demo: bool = False) -> dict[str, Any]:
                 "offer": presets.PRESETS_BY_KIND[kind].offer,
                 "stance": presets.PRESETS_BY_KIND[kind].stance,
                 "selectable": plan.selectable,
-                "disk": "Practice mode does not download anything." if demo else plan.disk_sentence(),
+                "disk": "No models are downloaded during simulation." if demo else plan.disk_sentence(),
                 "models": plan.model_names,
             }
             for kind, plan in plans.items()
@@ -391,7 +391,7 @@ def _setup_edits(data: Mapping[str, Any], preset_id: object, warnings: list[str]
         raise ValueError("The selected preset is unavailable. Check disk space and try another preset.")
     preset = presets.PRESETS_BY_KIND[kind]
     token = bool(str(data.get("civitai_api_token") or "").strip())
-    if not token:
+    if not token and not demo:
         lora = "LoRA stays off and " if preset.features.get("allow_lora") else ""
         warnings.append(
             f"You have not added a Civitai token, so {lora}any model that needs a Civitai sign-in will not "
@@ -477,7 +477,7 @@ def apply(path: Path, payload: dict[str, Any], *, setup: bool, preview: bool, de
             raise ValueError("Confirm Developer mode before changing this setting.")
         if field.secret and demo:
             if raw:
-                raise ValueError("The demo uses sample credentials. Leave credentials blank.")
+                raise ValueError("The simulation uses sample credentials. Leave credentials blank.")
             continue
         if field.secret and isinstance(raw, str) and not raw.strip():
             continue

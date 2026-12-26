@@ -104,7 +104,7 @@ async def test_network_dashboard(local: tuple[web.Application, Mock, Path], requ
 
 
 async def test_fake_editor_is_disposable(local: tuple[web.Application, Mock, Path]) -> None:
-    """A practice host gets an isolated demo even when the launch directory has a real file."""
+    """A simulated worker gets isolated settings even when the launch directory has a real file."""
     app, host, path = local
     host.mode = WorkerProcessMode.FAKE
     host.can_edit_config.return_value = False
@@ -113,10 +113,15 @@ async def test_fake_editor_is_disposable(local: tuple[web.Application, Mock, Pat
         html = await (await client.get("/native")).text()
         token = html.split('name="csrf" content="')[1].split('"')[0]
         headers = {"Origin": str(client.make_url("/")).rstrip("/"), "X-Horde-CSRF": token}
-        assert "Try guided setup" in html
+        assert "Simulation mode" in html
+        assert "Guided setup" in html
+        welcome = await (await client.get("/native/setup")).text()
+        assert "Set up a simulated worker" in welcome
+        assert "Save and start simulation" in welcome
+        assert "Share your computer" not in welcome
         setup = await (await client.get("/native/api/setup")).json()
         assert setup["demo"] and setup["text_models"]
-        for view in (page for page in TOOL_PAGES if PAGES[page].practice):
+        for view in (page for page in TOOL_PAGES if PAGES[page].supports_simulation):
             assert (await client.get(f"/native/{view}")).status == 200
         for name in ("benchmark", "logs", "diagnostics", "history"):
             assert (await client.get(f"/native/{name}")).status == 403
@@ -131,6 +136,7 @@ async def test_fake_editor_is_disposable(local: tuple[web.Application, Mock, Pat
         )
         result = await client.post("/native/api/setup", headers=headers, json=draft)
         assert result.status == 200, await result.text()
+        assert not any("Civitai" in warning for warning in (await result.json())["warnings"])
         editor = await (await client.get("/native/api/config")).json()
         assert any(f["key"] == "dreamer_name" and f["value"] == "Example volunteer" for f in editor["fields"])
         assert path.read_bytes() == original
