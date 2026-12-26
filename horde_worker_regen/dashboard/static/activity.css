@@ -665,3 +665,12 @@ body.glance .stage {
         -webkit-line-clamp: 1;
     }
 }
+
+/* Compact view retains the operator layout. Standard view leads with requests. */
+body:not(.glance, .technical) #activity :is(.activity-metrics, .process-panel, .core-pipeline, #maintenance-controls, .secondary:not(#recent-section)),
+body.glance #detail-toggle {
+    display: none;
+}
+body:not(.glance, .technical) #activity .jobs-panel {
+    grid-column: 1 / -1;
+}

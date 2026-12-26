@@ -261,6 +261,12 @@ def _walk(url: str, cpu: bool) -> None:
             nav = page.get_by_role("navigation", name="Dashboard")
             nav.get_by_role("link", name="Activity").click()
             page.locator("#view-toggle").wait_for()
+            assert not page.locator(".process-panel").is_visible()
+            page.locator("#detail-toggle").click()
+            assert page.locator(".process-panel").is_visible()
+            page.reload()
+            page.locator(".process-panel").wait_for()
+            page.locator("#detail-toggle").click()
             assert nav.locator('[aria-current="page"]').inner_text() == "Activity"
             page.evaluate("window.scrollTo(0,document.body.scrollHeight)")
             assert nav.bounding_box()["y"] >= 0
@@ -272,10 +278,72 @@ def _walk(url: str, cpu: bool) -> None:
             assert page.url.endswith("?view=overview")
             nav.get_by_role("link", name="Home", exact=True).click()
             page.locator("#start").wait_for()
+            assert not page.locator("#pace").is_visible()
+            page.locator("#performance").check()
+            page.reload()
+            page.locator("#pace").wait_for()
+            page.locator("#preference summary").click()
+            page.locator("#start-activity").check()
+            page.goto(url)
+            page.wait_for_url("**/native?view=overview")
+            nav.get_by_role("link", name="Home", exact=True).click()
+            page.locator("#start").wait_for()
             for view in TOOL_PAGES:
                 response = page.goto(url + "/" + view)
                 assert response and response.ok, view
                 page.locator("#operator").wait_for()
+            page.route(
+                "**/api/state",
+                lambda route: route.fulfill(
+                    json={
+                        "lifecycle": "running",
+                        "worker_running": True,
+                        "connected": True,
+                        "lifecycle_resolved": True,
+                        "headline": "Waiting for requests",
+                        "availability": {
+                            "independent": True,
+                            "start": "22:00",
+                            "end": "07:00",
+                            "clock": "12:15 UTC",
+                            "device": {
+                                "supports_idle": True,
+                                "idle_minutes": 10,
+                                "on_battery": False,
+                                "applications": ["game.exe"],
+                                "reasons": [],
+                            },
+                        },
+                    }
+                ),
+            )
+            page.route("**/api/availability", lambda route: route.fulfill(json={"message": "Sent"}))
+            page.goto(url + "?view=home")
+            page.locator("#break").click()
+            page.keyboard.press("Escape")
+            page.locator("#break").click()
+            with page.expect_request("**/api/availability") as sent:
+                page.get_by_role("button", name="1 hour", exact=True).click()
+            assert sent.value.post_data_json == {"action": "pause_for", "minutes": 60}
+            assert page.locator("#pause").is_disabled()
+            page.goto(url + "/availability")
+            page.keyboard.press("Control+k")
+            page.locator("#lookup").fill("set quiet hours")
+            page.locator("#lookup").press("Enter")
+            page.wait_for_url("**/availability#quiet")
+            assert not page.locator("#palette").is_visible()
+            page.locator("#device-options summary").click()
+            assert page.locator("#device input[name=idle]").input_value() == "10"
+            page.locator("#device input[name=applications]").fill("editor.exe, Editor.exe")
+            with page.expect_request("**/api/availability") as saved:
+                page.locator("#device button").click()
+            assert saved.value.post_data_json == {
+                "action": "device",
+                "idle_minutes": 10,
+                "on_battery": False,
+                "applications": ["editor.exe"],
+            }
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors
         finally:
             chromium.close()

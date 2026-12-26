@@ -402,9 +402,20 @@ authentication. The optional [HTTPS listener](../reference/cli.md#authenticated-
 authenticates the whole browser dashboard and omits the terminal dashboard and its websocket.
 
 **Live state.** Pages poll `GET /native/api/state`. Home and Activity poll it themselves once a
-second, and `shell.js` polls it for every other page. The headline comes from the health report in
-`tui/health.py`, the per-workload completed counters leave out faults, and download progress comes from the
-downloads snapshot. `contribution_summary` picks one next step and drops it when the linked page
+second, and `shell.js` polls it for every other page. Browser Home and Simple in the terminal use
+`tui/health.py:home_status` to explain the same health report. Advanced keeps the detailed report.
+The latest check for work is an attempt across any enabled workload. A fresh empty image offer
+explains a quiet period. Cumulative session time without offers cannot, by itself, establish that
+a worker that just checked for work has stopped asking. Accepted work takes precedence over a quiet
+period until delivery. When the worker is stopping, the remaining count comes from the last snapshot.
+A manual pause is informational. An automatic cooldown after failures can overlap that pause, and
+both have to end before intake resumes.
+
+The per-workload completed counters leave out faults. For the Activity image pipeline,
+`WorkerStateSnapshot.image_jobs_running` removes all outstanding text jobs and image processing
+forms from the combined in-progress count. `image_jobs_waiting` subtracts running image jobs
+from the inclusive pending count. Download progress comes from the downloads snapshot.
+`contribution_summary` links the suggested help topic and drops the link when the page
 cannot open for the attached host. Start, graceful stop, pause and per-role maintenance go to
 `POST /native/api/action`. A command only requests a change, and a later state confirms it. Closing a
 page does not release anything on the worker. Closing the server detaches its observer and ends any benchmark

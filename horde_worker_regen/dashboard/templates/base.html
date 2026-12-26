@@ -15,7 +15,7 @@
 {# A link to a page that cannot open for the attached host is rendered hidden. shell.js reveals it when the host's
    state allows the page, which can change while a tab stays open. #}
 {% macro page_link(spec) -%}
-<a href="{{ spec.path }}" data-page="{{ spec.page.value }}"
+<a href="{{ spec.path }}{{ '?view=home' if spec.page.value == 'home' else '' }}" data-page="{{ spec.page.value }}"
    {%- if not can_open(spec.page) %} hidden{% endif %}
    {%- if spec.page.value == name %} aria-current="page"{% endif %}>{{ spec.nav_label }}</a>
 {%- endmacro %}
@@ -23,7 +23,7 @@
   <a href="#main" class="skip">Skip to content</a>
   <header class="bar">
     <nav aria-label="Dashboard">
-      <a href="/native" class="brand">
+      <a href="/native?view=home" class="brand">
         <svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="currentColor">
           <path d="m16 0 7 4v8l-7 4-7-4V4ZM8 15l7 4v8l-7 4-7-4v-8ZM24 15l7 4v8l-7 4-7-4v-8Z"/>
         </svg>AI Horde <span>Worker</span>
@@ -83,6 +83,7 @@
     <span>AI Horde Worker · {{ "Signed-in administration" if remote else "Open to your network" if network else "Runs on this computer" }}</span>
     <a href="{{ pages['help'].path }}">Help</a>
     {% if not remote %}<details id="preference" {% if demo %}hidden{% endif %}><summary>Which dashboard opens at launch</summary>
+      <label><input type="checkbox" id="start-activity"> Open Activity first in this browser</label>
       <p>This is the browser dashboard. The terminal dashboard shows the same worker in a denser, keyboard-driven layout. Choose which one opens when you launch the worker.</p>
       <div class="row">
         <button data-preference="native">Open this dashboard</button>

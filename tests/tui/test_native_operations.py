@@ -15,6 +15,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     CardSnapshot,
     CurrentDownloadStatus,
     DownloadStatusSnapshot,
+    ProcessSnapshot,
     StatsHistoryBackfill,
     StatsRollupRow,
     StatsSample,
@@ -205,6 +206,29 @@ def test_history_compares_rotations_without_loading_private_fields(host: Mock) -
     assert "private-id" not in html
     with pytest.raises(ValueError):
         operations.view(Page.STATS, host, {**params, "session": "../bridgeData.yaml"}, files=True)
+
+
+def test_home_distinguishes_quiet_demand_from_uncertain_intake(host: Mock) -> None:
+    """An empty reply warrants reassurance, while a long silence alone leaves room for investigation."""
+    snap = host.latest_snapshot
+    snap.processes = [
+        ProcessSnapshot(
+            process_id=0, process_type="INFERENCE", last_process_state="WAITING_FOR_JOB", is_alive=True, is_busy=False
+        )
+    ]
+    snap.seconds_since_last_pop = 700
+    snap.last_pop_no_jobs_available = True
+    report = health.derive(snap, host.status, 0)
+    state = contribution_summary(snap, report, lambda _page: True)
+    assert state["headline"] == health.home_status(report, snap).headline == "Waiting for requests"
+    assert "Quiet spells" in str(state["detail"])
+    assert state["next_step"] is None
+    snap.last_pop_no_jobs_available = False
+    report = health.derive(snap, host.status, 0)
+    state = contribution_summary(snap, report, lambda _page: True)
+    assert "Quiet spells" not in str(state["detail"])
+    assert state["next_step"] == ("See what might be holding up requests", "/native/insights")
+    assert contribution_summary(snap, report, lambda _page: False)["next_step"] is None
 
 
 def test_progress_uses_reported_transfers_and_completed_requests(host: Mock) -> None:

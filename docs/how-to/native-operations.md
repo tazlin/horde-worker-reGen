@@ -12,8 +12,8 @@ they open only when the dashboard runs from the worker's folder on the worker's 
 ## Check what the worker is doing
 
 **Home** shows whether the worker is starting, serving, waiting or paused, and links to the page that
-helps when something needs attention. **Happening now** lists downloads and requests in progress.
-**What you have contributed** breaks this session's work down by kind.
+helps when something needs attention. The status card lists downloads and requests in progress.
+**Your contributions** breaks this session's work down by kind.
 
 - **Statistics** shows completed requests and kudos by kind of work, model, model family and
   processing task. Choose a time window to chart requests, kudos and graphics card use. Each chart
@@ -37,7 +37,7 @@ selected. **Refresh** reloads the page.
 
 ## Compare sessions
 
-Choose **Statistics**, then **Earlier sessions**, or **Compare with earlier sessions** on Home. The
+Choose **Statistics**, then **Earlier sessions**, or **Compare sessions** on Home. The
 page reads the statistics kept on disk when you ask, including rotated files. If the list is
 empty, turn on **Keep statistics on disk** to record future ones.
 
@@ -94,7 +94,7 @@ To hand logs to someone else, use **Make a support bundle** on **Help** instead.
    plan** and read which checks will run and what they need to download.
 2. Stop the worker and wait for its requests to finish. Leave it stopped in every dashboard, and do
    not start a second benchmark while the first is using the graphics card.
-3. Choose **Run the benchmark**. Keep the launcher window open. The benchmark belongs to the web
+3. Choose **Run the benchmark**. Leave the worker application open. The benchmark belongs to the web
    server, so you can close the tab and come back. **Cancel the benchmark** ends it.
 4. Read the result. **Save these settings** applies the settings that passed, while the worker is
    still stopped. **Go back to the last settings that worked** restores the limits saved by an

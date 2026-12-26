@@ -100,7 +100,12 @@
         const processFact = state.processes_total
             ? `${state.processes_alive}/${state.processes_total} processes alive · ${state.processes_busy} busy`
             : "Waiting for the process list";
-        insight.textContent = `${summary} ${processFact}.`;
+        const detailed = document.body.matches(".technical, .glance");
+        const connected = state.connected && state.lifecycle_resolved;
+        insight.textContent = !connected ? summary : detailed || !state.headline
+            ? `${summary} ${processFact}.`
+            : [state.headline, state.detail].filter(Boolean).join(" · ");
+        if (!detailed && connected) attention = ["WARN", "ERROR"].includes(state.severity);
         insight.className = `insight${attention ? " attention" : ""}`;
     };
     const renderJobs = (state) => {
@@ -117,7 +122,7 @@
             row.className = "state-row";
             const stage = document.createElement("span");
             stage.className = "state-label";
-            stage.textContent = humanState(job.stage);
+            stage.textContent = document.body.matches(".technical, .glance") ? humanState(job.stage) : job.stage_label || humanState(job.stage);
             const main = document.createElement("div");
             main.className = "row-main";
             const isText = job.workload === "text_generation";
@@ -126,7 +131,8 @@
             name.title = name.textContent;
             const detail = document.createElement("small");
             detail.textContent = `job ${shortId(job.job_id)}${job.process_id === null ? "" : ` · process ${job.process_id}`}`;
-            main.append(name, detail);
+            main.append(name);
+            if (document.body.matches(".technical, .glance")) main.append(detail);
             addProgress(main, job.progress_percent);
             const meta = document.createElement("span");
             meta.className = "row-meta";
@@ -141,7 +147,7 @@
                     ? counted || (job.stage === "queued" ? "waiting" : "working")
                     : `${Math.round(job.progress_percent)}%`;
             const rateUnit = isText ? "tok/s" : "it/s";
-            const speed = job.iterations_per_second ? ` · ${job.iterations_per_second.toFixed(1)} ${rateUnit}` : "";
+            const speed = document.body.matches(".technical, .glance") && job.iterations_per_second ? ` · ${job.iterations_per_second.toFixed(1)} ${rateUnit}` : "";
             meta.textContent = `${progress}${speed}`;
             row.append(stage, main, meta);
             jobs.appendChild(row);
@@ -283,7 +289,7 @@
             "uptime",
             state.session_start_time
                 ? `up ${formatDuration(state.server_time - state.session_start_time)}`
-                : "not running"
+                : state.worker_running ? "starting" : "not running"
         );
         setText("active", formatNumber(state.jobs_active));
         setText("queued", formatNumber(state.jobs_queued));
@@ -330,12 +336,15 @@
         const pauseButton = byId("pause-button");
         pauseButton.textContent = state.local_paused ? "Resume" : "Pause";
         pauseButton.dataset.action = state.local_paused ? "resume" : "pause";
-        renderMaintenanceControls(state, connected);
+        lifecycleButton.classList.toggle("primary", !state.worker_running);
+        pauseButton.classList.toggle("primary", state.worker_running);
+        pauseButton.hidden = !state.worker_running;
+        renderMaintenanceControls(state, connected && !state.stale && lifecycle === "running");
         lifecycleButton.disabled =
             !connected ||
             Boolean(pendingAction) ||
             ["starting", "restarting", "stopping"].includes(state.lifecycle);
-        pauseButton.disabled = !connected || !state.worker_running || Boolean(pendingAction);
+        pauseButton.disabled = !connected || state.stale || lifecycle !== "running" || Boolean(pendingAction);
 
         state.active_jobs = state.active_jobs || [];
         state.recent_events = state.recent_events || [];
@@ -389,6 +398,7 @@
             });
         }
         const messages = byId("messages");
+        messages.closest("section").hidden = !state.api_messages.length;
         messages.replaceChildren();
         state.api_messages.forEach((message) => {
             const item = document.createElement("li");
@@ -418,8 +428,9 @@
             });
             byId("status-pill").className = "status disconnected";
             setText("status", "disconnected");
+            setText("insight", "Waiting to reconnect. The worker may still be running.");
             const notice = byId("action-notice");
-            notice.textContent = error.message;
+            notice.textContent = "Waiting for the worker to respond.";
             notice.className = "notice error";
         } finally {
             polling = false;
@@ -511,10 +522,31 @@
     byId("view-toggle").addEventListener("click", () => {
         const glance = !document.body.classList.contains("glance");
         setGlance(glance);
+        if (current) {
+            renderInsight(current);
+            renderJobs(current);
+        }
         history.replaceState(null, "", glance ? "/native?view=glance" : "/native?view=overview");
     });
+    const detailToggle = byId("detail-toggle");
+    function setDetails(enabled) {
+        document.body.classList.toggle("technical", enabled);
+        detailToggle.setAttribute("aria-expanded", String(enabled));
+        detailToggle.textContent = enabled ? "Hide technical details" : "Show technical details";
+        if (current) {
+            renderInsight(current);
+            renderJobs(current);
+        }
+    }
+    detailToggle.onclick = () => {
+        setDetails(!document.body.classList.contains("technical"));
+        try {
+            localStorage.setItem("worker-activity-details", document.body.classList.contains("technical") ? "1" : "0");
+        } catch { /* Storage is optional. */ }
+    };
     let savedGlance = false;
     try {
+        setDetails(localStorage.getItem("worker-activity-details") === "1");
         savedGlance = localStorage.getItem("horde-native-glance") === "1";
     } catch (_) {
         /* optional */

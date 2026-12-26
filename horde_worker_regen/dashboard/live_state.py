@@ -384,8 +384,8 @@ def build_native_dashboard_state(supervisor: NativeSupervisor) -> NativeDashboar
         kudos_this_session=snapshot.kudos_this_session,
         gpu_duty_percent=snapshot.gpu_utilization_mean_percent,
         jobs_in_hand=snapshot.jobs_in_hand,
-        jobs_queued=snapshot.jobs_pending_inference,
-        jobs_active=snapshot.jobs_in_progress,
+        jobs_queued=snapshot.image_jobs_waiting,
+        jobs_active=snapshot.image_jobs_running,
         jobs_post_processing=snapshot.jobs_pending_post_processing + snapshot.jobs_being_post_processed,
         jobs_safety=snapshot.jobs_pending_safety_check + snapshot.jobs_being_safety_checked,
         jobs_submitting=snapshot.jobs_pending_submit,
@@ -488,26 +488,16 @@ def _native_horde_workers(snapshot: WorkerStateSnapshot) -> list[NativeHordeWork
     return rows
 
 
-def _next_step(snapshot: WorkerStateSnapshot, report: health.HealthReport) -> tuple[str, Page, str] | None:
-    """Choose the one page most likely to help, as a link label, the page and an optional query string."""
-    downloads = snapshot.downloads
-    phase = health.WorkerPhase
-    if report.phase in (phase.MAINTENANCE, phase.PAUSED):
-        return ("See why the worker is not taking requests", Page.CONTROL, "")
-    if report.phase in (phase.DEGRADED, phase.UNRESPONSIVE, phase.DISCONNECTED):
-        return ("See what went wrong", Page.DIAGNOSTICS, "")
-    if downloads and (downloads.paused or downloads.failures or downloads.error_message):
-        return ("Check the interrupted downloads", Page.DOWNLOADS, "")
-    if report.phase in (phase.READY, phase.IDLE) and not snapshot.jobs_in_hand:
-        if snapshot.last_pop_no_jobs_available and snapshot.config.dreamer:
-            return ("Review the models you offer", Page.SETTINGS, "?key=models_to_load")
-        if report.phase is phase.IDLE:
-            return ("See what might be holding up requests", Page.INSIGHTS, "")
-    return None
+_HOME_LINKS = {
+    health.HomeHelp.CONTROLS: ("Review worker controls", Page.CONTROL),
+    health.HomeHelp.DIAGNOSTICS: ("View diagnostics", Page.DIAGNOSTICS),
+    health.HomeHelp.DOWNLOADS: ("Check the interrupted downloads", Page.DOWNLOADS),
+    health.HomeHelp.INSIGHTS: ("See what might be holding up requests", Page.INSIGHTS),
+}
 
 
 def contribution_summary(
-    snapshot: WorkerStateSnapshot,
+    snapshot: WorkerStateSnapshot | None,
     report: health.HealthReport,
     can_open: Callable[[Page], bool],
 ) -> dict[str, object]:
@@ -519,28 +509,37 @@ def contribution_summary(
         can_open: Whether this dashboard may open a page for the attached host. The next step is left out
             when its page cannot be opened.
     """
+    status = health.home_status(report, snapshot)
+    step = _HOME_LINKS[status.help_topic] if status.help_topic else None
+    result: dict[str, object] = {
+        "headline": status.headline,
+        "detail": status.detail,
+        "phase": report.phase.value,
+        "severity": report.severity.name,
+        "next_step": (step[0], PAGES[step[1]].path) if step is not None and can_open(step[1]) else None,
+    }
+    if snapshot is None:
+        return result
     config = snapshot.config
     downloads = snapshot.downloads
-    step = _next_step(snapshot, report)
-    next_step = (step[0], PAGES[step[1]].path + step[2]) if step is not None and can_open(step[1]) else None
-
-    result: dict[str, object] = {
-        "completed": sum(row.completed for row in snapshot.workload_totals.values()),
-        "next_step": next_step,
-        "seconds_since_request": snapshot.seconds_since_last_pop,
-        "contributions": [
-            {"label": WORKLOAD_LABELS.get(kind, kind.value), "completed": row.completed, "kudos": row.kudos}
-            for kind, row in snapshot.workload_totals.items()
-        ],
-        "model_count": config.num_models if config.dreamer else None,
-        "text_starting": config.scribe and not snapshot.text_backend_ready,
-        "download_queue": len(downloads.pending) if downloads else 0,
-        "checks": [
-            {"name": check.name, "detail": check.detail}
-            for check in report.checks
-            if check.status >= health.HealthStatus.WARN
-        ][:3],
-    }
+    result.update(
+        {
+            "completed": sum(row.completed for row in snapshot.workload_totals.values()),
+            "seconds_since_request": snapshot.seconds_since_last_pop,
+            "contributions": [
+                {"label": WORKLOAD_LABELS.get(kind, kind.value), "completed": row.completed, "kudos": row.kudos}
+                for kind, row in snapshot.workload_totals.items()
+            ],
+            "model_count": config.num_models if config.dreamer else None,
+            "text_starting": config.scribe and not snapshot.text_backend_ready,
+            "download_queue": len(downloads.pending) if downloads else 0,
+            "checks": [
+                {"name": check.name, "detail": check.detail}
+                for check in report.checks
+                if check.status >= health.HealthStatus.WARN
+            ][:3],
+        }
+    )
     if downloads:
         active = downloads.active or ([downloads.current] if downloads.current else [])
         result["transfers"] = [

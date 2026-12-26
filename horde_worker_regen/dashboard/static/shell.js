@@ -2,6 +2,20 @@
 // The frame shared by every page: the side panel, the quick search, connection status and the commands
 // that are still waiting for the worker to confirm them.
 (() => {
+    const landing = $("#start-activity");
+    if (landing) {
+        try {
+            landing.checked = localStorage.getItem("worker-start-page") === "activity";
+        } catch { landing.disabled = true; }
+        landing.onchange = () => {
+            try {
+                localStorage.setItem("worker-start-page", landing.checked ? "activity" : "home");
+            } catch {
+                landing.checked = !landing.checked;
+                showMessage("This browser could not save your start page.", true);
+            }
+        };
+    }
     const rail = $("#rail"),
         menuToggle = $("#menu-toggle"),
         advanced = $("#advanced-tools");
@@ -48,10 +62,27 @@
     function search() {
         const query = lookup.value.toLowerCase().trim().split(/\s+/);
         const open = openable();
+        // Focus the relevant controls. Searching or pressing Enter never issues a worker command.
+        const commands = [
+            { page: "control", label: "Start, pause, resume or stop the worker", target: "run-worker" },
+            { page: "availability", label: "Take a timed break", target: "timer" },
+            { page: "availability", label: "Set quiet hours", target: "quiet" },
+            { page: "availability", label: "Limit simultaneous image requests", target: "capacity" },
+        ];
         const entries = pages
             .filter((p) => open.has(p.page))
-            .map((p) => ({ ...p, detail: p.summary }))
-            .concat(open.has("settings") ? settings : []);
+            .map((p) => ({ ...p, detail: p.summary }));
+        if (query[0]) {
+            for (const command of commands) {
+                const page = pages.find((p) => p.page === command.page);
+                if (page && open.has(page.page))
+                    entries.push({ ...command, detail: "Open controls · " + page.label, href: page.href + "#" + command.target });
+            }
+        }
+        if (open.has("settings")) entries.push(...settings);
+        const exact = query.join(" ");
+        const match = (item) => Number(item.label.toLowerCase() === exact);
+        if (exact) entries.sort((a, b) => match(b) - match(a));
         results.replaceChildren();
         for (const item of entries
             .filter((x) =>
@@ -61,7 +92,8 @@
             )
             .slice(0, 40)) {
             const link = document.createElement("a");
-            link.href = item.href || "/native/settings?key=" + encodeURIComponent(item.key);
+            link.href = item.page === "home" ? "/native?view=home" : item.href || "/native/settings?key=" + encodeURIComponent(item.key);
+            link.onclick = () => dialog.close();
             link.textContent = item.label;
             const detail = document.createElement("small");
             detail.textContent = item.detail || "Setting · " + item.section;
@@ -154,12 +186,11 @@
             restarted ? "Reopen dashboard" : offline ? "Reconnecting" : stale ? "Not updating · " + age + "s" : "Connected"
         );
         connection.title = offline
-            ? "Waiting for the worker. Check that the launcher window is still open."
+            ? "Waiting for the worker. It may still be running."
             : state.reading_age == null
               ? "Connected · worker " + state.lifecycle
               : "Latest reading is " + age + " seconds old";
         document.body.classList.toggle("unavailable", unavailable);
-        for (const item of $$("[data-availability]")) item.hidden = !state?.availability;
         if (!offline) {
             const open = openable();
             for (const element of $$("[data-page]")) element.hidden = !open.has(element.dataset.page);
@@ -167,14 +198,13 @@
             $("#demo").hidden = !state.demo;
         }
         const a = state?.availability;
-        message(
-            pause,
-            a?.until
-                ? "Taking a break until " + new Date(a.until * 1000).toLocaleTimeString()
-                : a?.start
-                  ? "Quiet hours " + a.start + "–" + a.end
-                  : ""
-        );
+        const quiet = a?.start
+            ? (a.skipped ? "Skipped this time · " : "") + "Quiet hours " + a.start + "–" + a.end + " (worker time)"
+            : "";
+        const active = state?.worker_running && a?.owned && a.reason;
+        const summary = active || (a?.until ? "Break ends " + new Date(a.until * 1000).toLocaleString() : quiet);
+        const explainedOnHome = active && state.local_paused && document.body.dataset.view === "home";
+        message(pause, a?.error || (explainedOnHome ? "" : summary));
         const keys = state?.pending_restart || [];
         message(
             restart,

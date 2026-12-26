@@ -11,31 +11,47 @@
   <div class="card stack">
     <div class="row between"><h2 id="intake">Checking the worker…</h2><span id="host-clock" class="muted"></span></div>
     <p id="window" role="status"></p>
-    <div class="row"><button id="clear-window" hidden>Cancel the schedule</button><a href="{{ pages['control'].path }}">Worker controls</a></div>
+    <p id="schedule-error" role="alert" hidden></p>
+    <div class="row"><button id="clear-legacy" hidden>Clear schedule</button><button id="clear-break" hidden>End timed break</button><button id="clear-quiet" hidden>Remove quiet hours</button><a href="{{ pages['control'].path }}">Worker controls</a></div>
   </div>
   <div class="grid">
     <form class="card stack" id="timer">
       <h2>Take a break</h2>
-      <p>The worker finishes its current requests, stops taking new ones, and starts taking them again by itself when the time is up.</p>
+      <p>Pause new requests while current work finishes. A new break replaces the previous timer. Quiet hours still apply.</p>
       <label>Minutes<input name="minutes" type="number" min="1" max="1440" value="60" required></label>
       <button class="primary" disabled>Pause for 1 hour</button>
     </form>
     <form class="card stack" id="quiet">
       <h2>Quiet hours every day</h2>
-      <p>The worker pauses between these times each day, by the clock of the computer it runs on. The end may be after midnight.</p>
+      <p>Pause daily by the worker computer’s clock. The end may be after midnight.</p>
       <div class="row"><label>Pause at<input type="time" name="start" value="22:00" required></label>
       <label>Resume at<input type="time" name="end" value="07:00" required></label></div>
       <button disabled>Set quiet hours</button>
     </form>
   </div>
-  <p class="muted">A new break or schedule replaces the one before it, and pressing Pause or Resume yourself cancels it. The schedule survives closing this tab and is cleared when the worker's launcher exits. It does not start a stopped worker and does not change maintenance mode on the horde.</p>
+  <p class="muted">Both pauses survive closing this tab. A break ends when the host exits. <span id="persistence"></span> Pause or Resume cancels the timer. Resume skips the current quiet period. The schedule never starts a stopped worker or changes Horde maintenance.</p>
+  <details class="card" id="device-options" hidden>
+    <summary>Automatic pauses for this computer</summary>
+    <form class="stack" id="device">
+      <p>Choose when to pause new requests. Current requests finish first. The worker resumes when all pause conditions clear.</p>
+      <label id="idle-rule">Wait until this Windows session has been idle for this many minutes (0 turns this off)
+        <input type="number" name="idle" min="0" max="1440" required value="0"></label>
+      <label><input type="checkbox" name="battery"> Pause on battery power</label>
+      <label>Pause while any of these applications are running
+        <input type="text" name="applications" placeholder="game.exe, editor.exe" maxlength="1220">
+        <small>Up to 12 executable names, separated by commas. Leave empty to turn off. Other dashboard operators can see your chosen names.</small>
+      </label>
+      <p class="muted">Only selected checks run. If a check is unavailable, the worker pauses. Resume skips current conditions until they clear.</p>
+      <button disabled>Save automatic pauses</button>
+    </form>
+  </details>
   <form class="card stack" id="capacity">
     <h2>Image jobs at the same time</h2>
     <p id="capacity-status">Start a worker that generates images to see its limit.</p>
-    <label>How much of this computer to use<select name="profile">
-      <option value="background">Light · one image job at a time</option>
-      <option value="balanced">Balanced · half of the available slots, rounded up</option>
-      <option value="dedicated">Everything · all available slots</option>
+    <label>Limit for this session<select name="profile">
+      <option value="background">One image job at a time</option>
+      <option value="balanced">Half the available slots, rounded up</option>
+      <option value="dedicated">All available slots</option>
       <option value="custom">A number I choose</option>
     </select></label>
     <label id="custom-limit" hidden>Image jobs at the same time<input name="threads" type="number" min="1" value="1" required></label>

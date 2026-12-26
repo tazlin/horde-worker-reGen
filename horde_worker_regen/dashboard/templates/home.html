@@ -6,47 +6,68 @@
   <section class="card hero">
     <div class="orbit" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="stack">
-      <div class="eyebrow" id="phase">Connecting</div>
       <h2 id="headline" role="status">Checking your worker…</h2>
       <div id="detail"></div>
-      <div id="guidance" class="muted"></div>
       <a id="next-step" hidden></a>
       <div class="row">
         <button id="start" class="primary" hidden>Start contributing</button>
         <button id="pause" class="primary" hidden>Pause</button>
+        <button id="break" aria-haspopup="dialog" hidden>Timed break…</button>
         <button id="stop" hidden>Stop worker</button>
         <a id="setup" class="button primary" href="{{ pages['setup'].path }}" hidden>Set up your worker</a>
-        <a data-availability href="{{ pages['availability'].path }}" hidden>Take a timed break</a>
       </div>
       <div id="waiting" role="status" hidden></div>
+      <small id="effects" hidden>Pause blocks new requests. Stop also frees resources once accepted requests finish.</small>
+      <div id="work" class="stack" hidden>
+        <div id="jobs" class="stack" tabindex="0" role="region" aria-label="Requests in progress"></div>
+        <div id="transfers" class="stack" tabindex="0" role="region" aria-label="Downloads in progress"></div>
+        <div class="row">
+          <a href="{{ pages['activity'].path }}">View activity</a>
+          <a href="{{ pages['downloads'].path }}" data-page="downloads">Downloads</a>
+        </div>
+      </div>
     </div>
   </section>
+  <dialog id="break-options" aria-labelledby="break-title">
+    <form method="dialog" class="stack">
+      <h2 id="break-title">Take a break</h2>
+      <p>Current requests will finish. Your worker will resume automatically when no other pause rules apply.</p>
+      <div class="row">
+        <button value="15">15 minutes</button>
+        <button value="60">1 hour</button>
+        <button value="240">4 hours</button>
+      </div>
+      <div class="row between">
+        <a href="{{ pages['availability'].path }}">Custom time or quiet hours</a>
+        <button value="" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <p id="background" class="muted" hidden>Closing this tab leaves the worker running. If you opened a terminal to start the worker, leave it open.</p>
   <p class="notice" id="first-success" role="status" hidden>Your first request this session is complete. Thank you for contributing!</p>
-  <section class="notice" id="attention" hidden></section>
+  <details class="card" id="attention" hidden><summary>Technical details</summary><div id="checks"></div></details>
+  <div class="row between">
+    <h2>This session</h2>
+    <label><input id="performance" type="checkbox"> Show performance</label>
+  </div>
   <div class="grid metrics">
     <section class="card"><span>Requests completed</span><strong id="completed">—</strong></section>
-    <section class="card"><span>Kudos earned</span><strong id="earned">—</strong></section>
-    <section class="card"><span>Kudos per hour</span><strong id="pace">—</strong></section>
+    <section class="card"><span>Kudos earned</span><strong id="earned">—</strong><small>Credits for helping others on AI Horde</small></section>
+    <section class="card" id="rate" hidden><span>Kudos per hour while working</span><strong id="pace">—</strong></section>
+    <section class="card" id="usage" hidden><span>GPU duty</span><strong id="duty">—</strong></section>
   </div>
-  <section class="card stack" id="work" hidden>
-    <div class="row between"><h2>Happening now</h2><a href="{{ pages['downloads'].path }}" data-page="downloads">All downloads</a></div>
-    <div id="transfers" class="stack"></div><div id="jobs" class="stack"></div>
-  </section>
   <div class="grid">
-    <section class="card stack"><h2>What you have contributed</h2>
+    <section class="card stack"><h2>Your contributions</h2>
       <div class="stack" id="roles"></div>
-      <a data-real hidden href="{{ pages['stats'].path }}?history=1">Compare with earlier sessions →</a>
+      <a href="{{ pages['settings'].path }}" data-page="settings">Change what you offer</a>
+      <a data-real hidden href="{{ pages['stats'].path }}?history=1">Compare sessions</a>
     </section>
-    <section class="card stack"><h2>Recently</h2>
+    <section class="card stack"><h2>Recent activity</h2>
       <div id="events" class="stack muted"></div>
-      <a href="{{ pages['activity'].path }}">See everything in progress →</a>
-    </section>
-    <section class="card stack"><h2>Good to know</h2>
-      <p>You can close this tab. The worker keeps running until you stop it or close the launcher window.</p>
-      <p><strong>Pause</strong> stops new requests. <strong>Stop worker</strong> also frees your graphics card.</p>
       <div class="row">
-        <a href="{{ pages['settings'].path }}" data-page="settings">Change what you offer</a>
-        <a href="{{ pages['help'].path }}">More help</a>
+        <a href="{{ pages['activity'].path }}">All activity</a>
+        <a href="{{ pages['availability'].path }}" data-page="availability">Schedule</a>
+        <a href="{{ pages['help'].path }}">Help</a>
       </div>
     </section>
   </div>

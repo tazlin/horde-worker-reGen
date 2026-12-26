@@ -241,3 +241,9 @@ footer details {
         transition: none !important;
     }
 }
+
+:is(#run-worker, #timer, #quiet, #capacity):target {
+    scroll-margin-top: 8rem;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}

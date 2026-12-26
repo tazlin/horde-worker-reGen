@@ -19,22 +19,30 @@ function sentence(text) {
     p.textContent = text;
     return p;
 }
-// A second line under the headline, for the states a newcomer would otherwise read as a fault.
-function explain(s) {
-    if (s.downloads_paused) return "Downloads are paused. Resume them on the Downloads page when you are ready.";
-    if (s.downloads_failed) return "Some files did not download. The Downloads page shows why.";
-    if (s.text_starting)
-        return "The text service is loading its model. It takes requests as soon as the model is ready.";
-    if (s.download_queue || s.transfers?.length)
-        return "Each model serves requests as soon as its download finishes. You can close this tab and check back later.";
-    if (["idle", "ready"].includes(s.phase) && !s.jobs_in_hand && !s.checks?.length) {
-        const age = s.seconds_since_request;
-        const when =
-            age == null ? "Waiting for the first matching request." : "Last request received " + duration(age) + " ago.";
-        return when + " Demand comes and goes, so a quiet spell is normal.";
-    }
-    if (!s.completed && s.phase === "serving") return "Your first contribution counts once its result is delivered.";
-    return "";
+const preference = "worker-show-performance";
+const performanceToggle = $("#performance");
+function showPerformance() {
+    $("#rate").hidden = $("#usage").hidden = !performanceToggle.checked;
+}
+try {
+    performanceToggle.checked = localStorage.getItem(preference) === "1";
+} catch { /* Storage is optional. */ }
+showPerformance();
+performanceToggle.onchange = () => {
+    showPerformance();
+    try {
+        localStorage.setItem(preference, performanceToggle.checked ? "1" : "0");
+    } catch { /* Keep the choice for this visit. */ }
+};
+const breaks = $("#break-options");
+function disconnect() {
+    $(".hero").classList.remove("active");
+    $(".hero").dataset.severity = "";
+    $("#effects").hidden = $("#next-step").hidden = $("#background").hidden = $("#first-success").hidden = true;
+    if ($("#headline").textContent !== "Waiting to reconnect…") $("#headline").textContent = "Waiting to reconnect…";
+    $("#detail").textContent = "Your worker may still be running. These are the last figures we received.";
+    for (const b of $$("button", $(".hero"))) b.disabled = true;
+    if (breaks.open) breaks.close("");
 }
 function progress(name, value) {
     const label = document.createElement("label"),
@@ -60,6 +68,14 @@ function render(s) {
         first = false;
         // A brand-new worker opens straight into guided setup. A visitor who navigated here on purpose,
         // which the query string shows, stays on Home.
+        if (!needsSetup && !location.search && !location.hash) {
+            try {
+                if (localStorage.getItem("worker-start-page") === "activity") {
+                    location.replace("/native?view=overview");
+                    return;
+                }
+            } catch { /* Storage is optional. */ }
+        }
         if (needsSetup && !location.search) {
             location.replace("/native/setup");
             return;
@@ -73,6 +89,7 @@ function render(s) {
                 start: running,
                 stop: !running && s.lifecycle === "stopped",
                 pause: s.local_paused || !running,
+                timed: s.local_paused || !running || !!s.availability?.error,
                 resume: (!s.local_paused && s.snapshot_timestamp) || !running,
             }[pending])
     ) {
@@ -82,32 +99,42 @@ function render(s) {
     const waiting = $("#waiting");
     const notice =
         pending && Date.now() - pendingAt > 20000
-            ? "Still waiting for the worker to confirm. Keep the launcher window open. Reloading this page checks again without sending the request twice."
+            ? "Still waiting for the worker to confirm. Reloading this page checks again without sending the request twice."
             : "";
     waiting.hidden = !notice;
     if (waiting.textContent !== notice) waiting.textContent = notice;
     const disabled = !online || !!pending || ["starting", "stopping", "restarting"].includes(s.lifecycle);
     for (const button of $$("button", $(".hero"))) button.disabled = disabled;
+    if (running && s.stale) $("#pause").disabled = $("#break").disabled = true;
     $("#start").hidden = running || needsSetup;
     $("#stop").hidden = $("#pause").hidden = !running;
     $("#setup").hidden = !needsSetup;
     // A break only means something to a worker that is taking requests.
-    if (!running) $("[data-availability]").hidden = true;
-    $("#pause").textContent = s.local_paused ? "Resume" : "Pause";
+    $("#effects").hidden = $("#background").hidden = !running || !online || s.lifecycle !== "running";
+    const schedule = s.availability;
+    const scheduled = s.local_paused && schedule?.owned && schedule.active;
+    let effect = "Pause blocks new requests. Stop also frees resources once accepted requests finish.";
+    if (scheduled && schedule.reason)
+        effect = schedule.reason + " Resume skips current pauses. Future rules stay in place.";
+    else if (s.local_paused)
+        effect = "Resume lifts your local pause. Other limits still apply.";
+    $("#effects").textContent = effect;
+    $("#break").hidden = !running || s.stale || !s.availability?.independent || s.local_paused || s.effective_maintenance;
+    if (breaks.open && (disabled || $("#break").hidden)) breaks.close("");
+    $("#pause").textContent = scheduled ? "Resume now" : s.local_paused ? "Resume" : "Pause";
     $("#pause").dataset.action = s.local_paused ? "resume" : "pause";
     $("#identity").textContent = s.worker_name || "Your worker";
     $("#uptime").textContent = s.session_start_time
         ? "Running since " + new Date(s.session_start_time * 1000).toLocaleTimeString()
         : "";
-    $(".hero").classList.toggle("active", online && running && !s.effective_maintenance && !s.local_paused);
+    $(".hero").classList.toggle("active", online && running && !s.stale && s.phase === "serving" && !s.local_paused);
     $(".hero").dataset.severity = online ? s.severity || "" : "WARN";
-    $("#phase").textContent = online ? s.phase : "Not connected";
     const launching = online && pending === "start" && !running;
     let headline = s.headline,
         detail = s.detail;
     if (!online) {
         headline = "Connecting to your worker…";
-        detail = "Check that the launcher window is still open.";
+        detail = "Your worker may still be running.";
     } else if (launching) {
         headline = s.demo ? "Starting the simulation…" : "Starting your worker…";
         detail = s.demo ? "Preparing sample requests." : "The first start downloads models, which can take a while.";
@@ -120,13 +147,18 @@ function render(s) {
     }
     if ($("#headline").textContent !== headline) $("#headline").textContent = headline;
     $("#detail").textContent = detail;
-    $("#first-success").hidden = s.completed !== 1;
-    $("#guidance").textContent = online && running ? explain(s) : "";
+    $("#first-success").hidden = !online || s.demo || s.completed !== 1;
+    $("#duty").textContent = s.gpu_duty_percent == null ? "—" : number(s.gpu_duty_percent) + "%";
     const next = $("#next-step");
     next.hidden = !s.next_step || !online || s.demo;
     if (!next.hidden) [next.textContent, next.href] = s.next_step;
-    $("#attention").hidden = !online || !s.checks?.length;
-    $("#attention").replaceChildren(...(s.checks || []).map((c) => sentence(c.name + " · " + c.detail)));
+    const attention = $("#attention");
+    attention.hidden = !online || !s.checks?.length;
+    const issue = !attention.hidden && s.severity === "ERROR";
+    if (issue && attention.dataset.issue !== "true") attention.open = true;
+    attention.dataset.issue = String(issue);
+    $("#attention summary").textContent = issue ? "What needs attention" : "Technical details";
+    $("#checks").replaceChildren(...(s.checks || []).map((c) => sentence(c.name + " · " + c.detail)));
     const roles = (s.contributions || []).map((r) =>
         sentence(r.label + " · " + number(r.completed) + " completed · " + number(r.kudos) + " kudos")
     );
@@ -146,7 +178,7 @@ function render(s) {
         transfers.push(
             sentence(s.download_queue + (s.download_queue === 1 ? " more file is" : " more files are") + " waiting to download.")
         );
-    if (s.text_starting && !s.local_paused) transfers.push(progress("Loading the text model", null));
+    if (s.text_starting && running && !s.local_paused && s.lifecycle === "running") transfers.push(progress("Loading the text model", null));
     if (s.downloads_paused) transfers.unshift(sentence("Downloads are paused."));
     if (s.downloads_failed) transfers.push(sentence("Some files did not download. The Downloads page shows why."));
     $("#transfers").replaceChildren(...transfers);
@@ -157,31 +189,37 @@ function render(s) {
     });
     $("#events").replaceChildren(...(events.length ? events : ["What your worker does will be listed here."]));
 }
-for (const button of $$("button", $(".hero")))
-    button.onclick = async () => {
-        pending = button.dataset.action || button.id;
-        pendingAt = Date.now();
-        for (const b of $$("button", $(".hero"))) b.disabled = true;
-        try {
-            const result = await api("/native/api/action", { action: pending });
-            if (!result.accepted) pending = "";
-            showMessage(result.message, !result.accepted);
-        } catch (e) {
-            pending = "";
-            showMessage(e.message, true);
-        }
-    };
+async function requestAction(action, minutes) {
+    pending = action;
+    pendingAt = Date.now();
+    for (const b of $$("button", $(".hero"))) b.disabled = true;
+    try {
+        const result = minutes
+            ? await api("/native/api/availability", { action: "pause_for", minutes })
+            : await api("/native/api/action", { action });
+        if (result.accepted === false) pending = "";
+        showMessage(result.message, result.accepted === false);
+    } catch (e) {
+        pending = "";
+        showMessage(e.message, true);
+    }
+}
+for (const button of $$("#start, #stop, #pause"))
+    button.onclick = () => requestAction(button.dataset.action || button.id);
+$("#break").onclick = () => {
+    breaks.returnValue = "";
+    breaks.showModal();
+};
+breaks.onclose = () => {
+    if (breaks.returnValue && !$("#break").disabled && !$("#break").hidden)
+        requestAction("timed", Number(breaks.returnValue));
+};
 async function refresh() {
     try {
         render(await api("/native/api/state"));
     } catch (e) {
         window.dispatchEvent(new CustomEvent("worker-disconnected"));
-        $("#phase").textContent = "Not connected";
-        $("#guidance").textContent = "";
-        $("#next-step").hidden = true;
-        $("#headline").textContent = "Waiting to reconnect…";
-        $("#detail").textContent = "Check that the launcher window is still open. The figures below are the last ones received.";
-        for (const b of $$("button", $(".hero"))) b.disabled = true;
+        disconnect();
     }
     setTimeout(refresh, document.hidden ? 5000 : 1000);
 }

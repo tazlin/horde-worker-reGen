@@ -1,6 +1,63 @@
-.home .omit,
-.home #guidance:empty {
+body[data-view="home"] main {
+    padding-top: 16px;
+}
+.home .hero {
+    padding: clamp(18px, 3vw, 32px);
+    gap: 4%;
+}
+.home .hero > .stack {
+    flex: 1;
+    gap: 12px;
+}
+.home .hero h2 {
+    font-size: clamp(1.6rem, 3vw, 2.25rem);
+}
+.home .orbit {
+    width: 102px;
+    height: 102px;
+}
+.home #work {
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+    gap: 6px;
+}
+.home #jobs:empty,
+.home #transfers:empty {
     display: none;
+}
+.home #jobs,
+.home #transfers {
+    max-height: 13rem;
+    overflow: auto;
+}
+.home #break-options {
+    max-width: min(94vw, 28rem);
+}
+.home .metrics {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+}
+.home .metrics .card {
+    padding: 16px 20px;
+}
+.home .metrics small {
+    font-size: 0.825rem;
+}
+@media (max-width: 700px) {
+    .home .metrics .card {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+        gap: 4px 12px;
+    }
+    .home .metrics small {
+        grid-column: 1 / -1;
+    }
+}
+.home #background {
+    font-size: 0.92rem;
+}
+.home .hero[data-severity="ERROR"] .orbit,
+.home .hero[data-severity="WARN"] .orbit {
+    color: var(--alert);
 }
 .home #waiting {
     font-size: 0.92rem;

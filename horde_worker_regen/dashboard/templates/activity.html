@@ -12,14 +12,15 @@
         <p class="subline"><span id="identity">Waiting for the worker's first status update…</span><span class="identity-separator"> · </span><span id="uptime">—</span></p>
       </div>
       <div class="header-actions">
+        <button class="quiet" id="detail-toggle" aria-expanded="false">Show technical details</button>
         <button class="quiet" id="view-toggle" aria-pressed="false">Compact view</button>
         <div class="status disconnected" id="status-pill"><span class="dot"></span><strong id="status">Connecting</strong></div>
       </div>
     </header>
 
     <div class="controls" aria-label="Worker controls">
+      <button id="pause-button" hidden disabled>Pause</button>
       <button class="primary" id="lifecycle-button" disabled>Start contributing</button>
-      <button id="pause-button" disabled>Pause</button>
       <span id="maintenance-controls"><button class="warn" id="maintenance-button" disabled>Turn maintenance on</button></span>
     </div>
     <p id="action-notice" aria-live="polite"></p>
@@ -66,7 +67,7 @@
         <div class="row-list" id="processes"><p class="empty">Waiting for process state.</p></div>
       </section>
       <section class="card secondary" id="alchemy-section" hidden>
-        <h2>Alchemy</h2>
+        <h2>Image processing</h2>
         <div class="facts">
           <div class="fact"><span class="label">Pending</span><b id="alchemy-pending">0</b></div>
           <div class="fact"><span class="label">Active</span><b id="alchemy-active">0</b></div>
@@ -92,7 +93,7 @@
         <h2>Active models</h2>
         <div class="models" id="models"><span class="detail">No active models.</span></div>
       </section>
-      <section class="card wide secondary">
+      <section class="card wide" hidden>
         <h2>Horde messages</h2>
         <ul class="messages" id="messages"></ul>
       </section>

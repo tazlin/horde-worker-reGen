@@ -449,12 +449,8 @@ class DashboardServer:
         report = health.derive(
             snap, sup.status, time.time() - snap.timestamp if snap else None, fatal_error=sup.last_fatal_error
         )
-        state.update(
-            headline=report.headline, detail=report.detail, phase=report.phase.value, severity=report.severity.name
-        )
-        if snap:
-            state.update(contribution_summary(snap, report, self.can_open))
-        elif sup.last_fatal_error and self.can_open(Page.SETTINGS):
+        state.update(contribution_summary(snap, report, self.can_open))
+        if report.phase is health.WorkerPhase.CRASHED and sup.last_fatal_error and self.can_open(Page.SETTINGS):
             state["next_step"] = ("Check your worker names and API key", PAGES[Page.SETTINGS].path + "?key=api_key")
         return web.json_response(state, headers={"Cache-Control": "no-store"})
 

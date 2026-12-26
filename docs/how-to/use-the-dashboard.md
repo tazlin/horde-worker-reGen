@@ -69,10 +69,10 @@ image settings** selected to keep a saved model list and its features. Choosing 
 
 | Page | What it is for |
 |------|----------------|
-| **Home** | Whether the worker is running, what it is doing now, what it has earned, and the three everyday controls: **Start contributing**, **Pause** and **Stop worker**. When something is wrong, Home shows the problem and links to the page that helps. |
-| **Activity** | Every request in progress and every worker process. **Compact view** fits the same information on a phone screen. |
+| **Home** | Start or stop contributing, pause new requests, or take a **Timed break** for 15 minutes, 1 hour or 4 hours. Follow the current work and see your contributions this session. **Show performance** adds kudos per hour and GPU duty. |
+| **Activity** | Follow requests and recent events. **Show technical details** adds process, performance and maintenance controls. **Compact view** fits a dense monitor on a small screen. |
 | **Settings** | Every option, starting with the few that matter most. See [Edit settings in the browser](#edit-settings-in-the-browser). |
-| **Controls** | Everything Home's buttons do, plus restart, starting the worker automatically at launch, holding requests while models download, and maintenance mode on the horde. |
+| **Controls** | Start, pause, resume and stop, plus restart, starting the worker automatically at launch, holding requests while models download, and maintenance mode on the horde. |
 | **Schedule** | A timed break, daily quiet hours, and a limit on simultaneous image jobs. See [below](#schedule-a-break-or-limit-image-jobs). |
 | **Downloads** | The files being fetched, with pause, a speed limit and the download order. |
 | **Help** | Plain answers to common questions, a glossary, and a button that makes a [support bundle](#ask-for-help). |
@@ -82,7 +82,12 @@ Insights, Logs, Diagnostics, Benchmark and Settings history. [The advanced tools
 covers them. The section starts closed and stays as you leave it.
 
 **Find** (Ctrl+K, or Cmd+K on a Mac) jumps to any page or setting by name or by what it does. On a
-narrow screen, **More** opens the side panel.
+narrow screen, **More** opens the side panel. Search for “timed break”, “quiet hours” or “limit
+simultaneous image requests” to jump to the matching controls. Opening a result makes no changes.
+
+Home and Activity remember their detail settings in this browser. To start on Activity, choose
+**Open Activity first in this browser** under **Which dashboard opens at launch**. Guided setup still
+comes first on a new worker. Choosing **Home** always opens Home.
 
 The dot beside **Connected** turns red when the dashboard loses the worker. The page then
 shows a notice, and the figures on screen are the last ones received. Closing the tab does not stop the worker.
@@ -956,8 +961,8 @@ never silent.
 
 ### Activity and the compact view
 
-**Activity**, at `/native?view=overview`, is the browser dashboard's detailed view of current work. It
-shows worker identity and uptime, lifecycle and maintenance state, pipeline depth, session job and
+**Activity**, at `/native?view=overview`, starts with current requests and recent events.
+Choose **Show technical details** for maintenance state, pipeline depth, session job and
 kudos totals, GPU duty, active models, recent horde messages, each active job's stage and progress,
 and each process's liveness, model, VRAM and heartbeat. Alchemy totals appear when alchemy is enabled.
 Its **At a glance** sentence leads with whatever best explains what the worker is doing now. A scribe
@@ -965,7 +970,8 @@ worker adds a **Text generation** section (backend readiness, model, in flight, 
 token rate). Its generations appear in **Active work** with the unit they are counted in, and the
 text backend's row shows how many requests are being generated and how many are waiting.
 
-Activity has the same controls as Home, plus maintenance mode. **Pause** stops this worker taking new
+The browser remembers your choice of detail level.
+Start, stop and pause are available in either view. Use Home or Schedule for a timed break. **Pause** stops this worker taking new
 work and applies only on this computer. **Maintenance** changes the worker's advertised state on the
 horde. They are independent. Each enabled role is a separate worker on the horde, so with more than
 one role on there is one maintenance button per worker plus an all-workers pair, and the Session card
@@ -975,7 +981,7 @@ lists the held workers when only some are held.
 states together on one screen. On a phone the metrics form a 2×2 grid, the pipeline stays on one row,
 and jobs and processes use compact cards that become a two-column matrix as the inventory grows. The
 choice is remembered in that browser, and `/native?view=glance` opens it directly, which suits a
-home-screen shortcut. **Full view** restores every Activity panel.
+home-screen shortcut. **Full view** returns to your previous detail setting.
 
 Refreshing or closing the page does not restart the worker or reset session statistics. On an
 ordinary network bind its controls are unauthenticated, and the terminal dashboard is still at `/`

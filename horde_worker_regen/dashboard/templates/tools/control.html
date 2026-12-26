@@ -3,7 +3,7 @@
 {% set follow = "on" %}
 {% block readings %}
 {% set stopped = data.status in ("stopped", "crashed") %}
-<section class="card stack">
+<section class="card stack" id="run-worker">
   <h2>Run the worker</h2>
   <div class="row">
     {% if stopped %}
@@ -42,7 +42,7 @@
   <h2>Maintenance mode on the horde</h2>
   <p>Maintenance mode is a flag stored on the AI Horde for each of your worker names. While it is on, the horde does not send that worker any requests. Pause is separate and exists only on this computer. {{ "It is on for at least one of your workers." if data.maintenance else "It is off." }}</p>
   <div class="row">{{ command("maintenance_on", "Turn maintenance on", not data.running) }}{{ command("maintenance_off", "Turn maintenance off", not data.running) }}</div>
-  <p class="muted">These buttons apply to every worker name at once. <a href="/native?view=overview">Activity</a> has a button for each name.</p>
+  <p class="muted">These buttons apply to every worker name at once. <a href="/native?view=overview">Activity</a> has a button for each name under <strong>Show technical details</strong> or in Compact view.</p>
 </section>
 {% endif %}
 {% endblock %}
