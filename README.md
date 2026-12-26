@@ -45,6 +45,10 @@ The `.exe` creates a Start Menu shortcut by default (a desktop one is offered un
 installers ask before creating any shortcut. The `.exe` also drops a browser-readable `_Start_Here.html`
 in the install folder that explains what to run and what every other file is for.
 
+On Windows, use the **AI Horde Worker** shortcut to open the local dashboard without keeping a terminal
+window open. Right-click the worker icon beside the clock to reopen the dashboard, take a break or
+choose **Stop worker & exit**. Re-run the installer to refresh an older shortcut.
+
 The [Getting started guide](docs/tutorials/getting-started.md) has screenshots and answers
 common first-run questions.
 

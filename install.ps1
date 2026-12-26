@@ -75,10 +75,14 @@ function Read-LaunchChoice([string]$Prompt) {
     }
 }
 
-function New-Shortcut([string]$LinkPath, [string]$TargetPath, [string]$WorkingDir) {
+function New-Shortcut([string]$LinkPath, [string]$TargetPath, [string]$WorkingDir, [string]$Arguments) {
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($LinkPath)
     $shortcut.TargetPath = $TargetPath
+    if ($Arguments) {
+        $shortcut.Arguments = $Arguments
+        $shortcut.WindowStyle = 7
+    }
     $shortcut.WorkingDirectory = $WorkingDir
     $shortcut.Description = "AI Horde Worker dashboard"
     $shortcut.Save()
@@ -235,6 +239,13 @@ Write-Host "not lost. Set `$env:HORDE_WORKER_DATA_DIR before installing to put i
 # them without asking (for unattended installs); HORDE_WORKER_NO_SHORTCUTS skips entirely. Per-user only,
 # best-effort.
 $launcher = Join-Path $InstallDir "horde-worker.cmd"
+$desktopScript = Join-Path $InstallDir "horde-worker-desktop.ps1"
+$desktopLauncher = $launcher
+$desktopArguments = ""
+if (Test-Path -LiteralPath $desktopScript) {
+    $desktopLauncher = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $desktopArguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $desktopScript + '"'
+}
 $madeShortcut = $false
 $wantShortcuts = $false
 if (Get-Option "HORDE_WORKER_NO_SHORTCUTS" "") {
@@ -249,7 +260,7 @@ if ($wantShortcuts) {
     foreach ($shortcutDir in @([Environment]::GetFolderPath("Programs"), [Environment]::GetFolderPath("Desktop"))) {
         if (-not $shortcutDir) { continue }
         try {
-            New-Shortcut -LinkPath (Join-Path $shortcutDir "AI Horde Worker.lnk") -TargetPath $launcher -WorkingDir $InstallDir
+            New-Shortcut -LinkPath (Join-Path $shortcutDir "AI Horde Worker.lnk") -TargetPath $desktopLauncher -WorkingDir $InstallDir -Arguments $desktopArguments
             $madeShortcut = $true
         } catch {
             Write-Host "Note: could not create a shortcut in $shortcutDir ($($_.Exception.Message))."
@@ -274,7 +285,11 @@ if (Get-Option "HORDE_WORKER_NO_LAUNCH" "") {
     switch ($choice) {
         "web" {
             Write-Host "Opening the worker dashboard in your browser now..."
-            Start-Process -FilePath $launcher -WorkingDirectory $InstallDir
+            if ($desktopArguments) {
+                Start-Process -FilePath $desktopLauncher -ArgumentList $desktopArguments -WorkingDirectory $InstallDir -WindowStyle Hidden
+            } else {
+                Start-Process -FilePath $launcher -WorkingDirectory $InstallDir
+            }
         }
         "terminal" {
             Write-Host "Starting the in-terminal UI..."

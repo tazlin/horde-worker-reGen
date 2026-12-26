@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import socket
 import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import textual_serve.server
@@ -44,6 +47,92 @@ def test_served_command_attaches_to_host() -> None:
     assert command.startswith(f'"{sys.executable}" -m horde_worker_regen.tui.app ')
     assert "--attach 127.0.0.1:7717" in command
     assert "--process-mode fake" in command
+
+
+async def test_desktop_shortcut_reopens_bound_dashboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second shortcut must open the live server, never start another or stop a running worker."""
+    server = web._build_server(
+        "ignored",
+        host="127.0.0.1",
+        port=8000,
+        title="Test",
+        host_address=("127.0.0.1", 0),
+        session_processes=web._DashboardSessionProcesses(),
+        dashboard="native",
+    )
+    marker = Path("bin") / f"desktop-{'e' * 32}.ready"
+    marker.parent.mkdir(exist_ok=True)
+    monkeypatch.setenv("HORDE_WORKER_DESKTOP", "e" * 32)
+    monkeypatch.setattr(web, "_is_graphical_environment", lambda: True)
+    monkeypatch.setattr(web, "_query_host_status", lambda addr: {"worker_running": True})
+    opened = []
+    monkeypatch.setattr(web, "_open_dashboard", lambda url, **kwargs: opened.append(url) or True)
+    monkeypatch.setattr(web, "_spawn_host", lambda *args: pytest.fail("existing launcher must be reused"))
+    async with TestServer(await server._make_app()) as live:
+        await asyncio.to_thread(web.main, ["--port", str(live.port)])
+        assert opened == [f"http://127.0.0.1:{live.port}/open"]
+        assert marker.read_text() == "opened"
+
+
+async def test_desktop_first_start_waits_for_host_and_provides_a_manual_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If no browser can open, leave the started server available and give the user the working address."""
+    server = web._build_server(
+        "ignored",
+        host="127.0.0.1",
+        port=8000,
+        title="Test",
+        host_address=("127.0.0.1", 0),
+        session_processes=web._DashboardSessionProcesses(),
+        dashboard="native",
+    )
+    marker = Path("desktop.ready")
+    statuses = iter([None, {"worker_running": False}])
+    monkeypatch.setattr(web, "_query_host_status", lambda addr: next(statuses))
+    monkeypatch.setattr(web, "_open_dashboard", lambda url, **kwargs: False)
+    monkeypatch.setattr(server, "request_threadsafe_exit", lambda: pytest.fail("server should stay up"))
+    async with TestServer(await server._make_app()) as live:
+        assert live.port is not None
+        await asyncio.to_thread(
+            web._desktop_wait, marker, "127.0.0.1", live.port, ("127.0.0.1", 0), threading.Event(), server
+        )
+        assert f"http://127.0.0.1:{live.port}/open" in marker.read_text()
+        assert not marker.with_suffix(".tmp").exists()
+
+
+def test_desktop_shortcut_refuses_hidden_network_exposure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A desktop shortcut must never hide a warning about unauthenticated network access."""
+    marker = Path("bin") / f"desktop-{'a' * 32}.ready"
+    marker.parent.mkdir(exist_ok=True)
+    monkeypatch.setenv("HORDE_WORKER_DESKTOP", "a" * 32)
+    monkeypatch.setattr(web, "_spawn_host", lambda *args: pytest.fail("unexpected network server"))
+    web.main(["--host", "0.0.0.0"])
+    assert marker.read_text() == "console"
+
+
+def test_desktop_timeout_reports_an_action_before_stopping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed start must never look like a successful exit with code zero."""
+    marker = Path("desktop.ready")
+    monkeypatch.setattr(web, "_HOST_WATCH_STARTUP_GRACE_SECONDS", 0)
+    server = Mock()
+    web._desktop_wait(marker, "127.0.0.1", 0, ("127.0.0.1", 0), threading.Event(), server)
+    assert "open AI Horde Worker again" in marker.read_text()
+    server.request_threadsafe_exit.assert_called_once()
+
+
+@pytest.mark.parametrize("greeting_id", ["ours", "competing", None])
+def test_launcher_shutdown_only_asks_its_own_host(greeting_id: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launcher losing a bind race cannot shut down the winner, even if its own child is still exiting."""
+    child = Mock()
+    child.poll.return_value = None
+    client, host = socket.socketpair()
+    with client, host:
+        host.settimeout(1)
+        monkeypatch.setattr(web.socket, "create_connection", lambda *args, **kwargs: client)
+        sp.send_frame(host, sp.hello_message(greeting_id))
+        web._shutdown_host(child, ("127.0.0.1", 0), "ours")
+        assert sp.recv_frame(host) == (sp.lifecycle_message(sp.LIFECYCLE_SHUTDOWN) if greeting_id == "ours" else None)
+        child.wait.assert_called_once()
+        child.terminate.assert_not_called()
 
 
 def test_local_auto_start_runs_once_on_launch_and_never_when_switching_views() -> None:

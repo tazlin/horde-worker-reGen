@@ -544,7 +544,14 @@ sparkline. The existing multi-column grids and sticky hero remain unchanged at d
 
 The host's lifetime is decoupled from the launcher that started it. `tui/web.py`
 spawns a host only when one is not already listening, and on a *clean* exit it
-sends `LIFECYCLE_SHUTDOWN` so the host drains and stops the worker. Two cases
+sends `LIFECYCLE_SHUTDOWN` so the host drains and stops the worker. The launcher passes a unique
+identifier in `HORDE_WORKER_HOST_LAUNCH_ID` to the child. The host removes it from the environment
+and includes it as an optional `launch_id` in the socket's `hello` frame. The launcher's automatic
+shutdown only sends the command when its child is still alive and the greeting matches. This
+prevents a competing launch that lost the socket race from stopping the winner. The identifier
+does not authenticate clients. Explicit operator shutdown with `--stop` still works for a detached host.
+
+Two cases
 break that tidy ownership: a launcher that is *hard*-killed (the window's close
 button or `taskkill`) skips that shutdown and orphans the host, and a host
 started directly (`horde-worker-host`) has no launcher to stop it at all. In both,

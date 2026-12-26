@@ -121,7 +121,7 @@ function Invoke-SmokeTest {
     if ($install.ExitCode -ne 0) { throw "Silent install failed (exit $($install.ExitCode)); see $log" }
 
     $expected = @(
-        'horde-worker.cmd', 'runtime.cmd', 'update-runtime.cmd',
+        'horde-worker.cmd', 'horde-worker-desktop.ps1', 'runtime.cmd', 'update-runtime.cmd',
         'bridgeData.yaml', 'detect-backend.ps1',
         'INSTALL_NOTICE.txt', 'THIRD-PARTY-NOTICES.md',
         'bootstrap.py', 'worker_bootstrap\cli.py',
@@ -130,6 +130,8 @@ function Invoke-SmokeTest {
     foreach ($item in $expected) {
         if (-not (Test-Path (Join-Path $target $item))) { throw "Expected installed item missing: $item" }
     }
+    $state = Get-Content -LiteralPath (Join-Path $target '.horde_worker_regen\state.json') -Raw | ConvertFrom-Json
+    if ($state.browser_dashboard -ne 'native') { throw 'A new install must open guided setup in the browser.' }
     $backend = (Get-Content (Join-Path $target 'bin\backend') -Raw).Trim()
     Write-Note "Install OK. Persisted backend = '$backend'"
     $knownBackends = @('cu126', 'cu128', 'cu130', 'cu132', 'cpu', 'rocm', 'rocm-windows', 'rocm-gfx110x', 'rocm-gfx1151', 'rocm-gfx120x')

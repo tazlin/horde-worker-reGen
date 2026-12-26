@@ -95,10 +95,9 @@
 <h2>How to run it</h2>
 
 <div class="run-card">
-  <p class="big">Double-click <code>horde-worker.cmd</code> in this folder.</p>
+  <p class="big">Open <strong>AI Horde Worker</strong> from your Start Menu.</p>
   <p class="muted">
-    If you let the installer create an <strong>AI Horde Worker</strong> Start Menu (or desktop) shortcut,
-    you can click that instead and never open this folder at all.
+    If you skipped shortcuts, double-click <code>horde-worker.cmd</code> in this folder and keep its terminal window open.
   </p>
 </div>
 
@@ -116,8 +115,8 @@
 
 <p>
   When you click <strong>Start</strong>, your chosen models download and the worker begins earning kudos.
-  The window you launched from <em>is</em> the worker: closing it stops the worker. Closing only the browser
-  tab is fine, the worker keeps running and you can reopen the dashboard.
+  Closing the browser leaves the worker running. Right-click the worker icon beside the clock to
+  reopen the dashboard, take a break, or choose <strong>Stop worker &amp; exit</strong>.
 </p>
 
 <p class="muted">
@@ -148,7 +147,9 @@
     <h3>Run the worker</h3>
     <dl>
       <dt><code>horde-worker</code></dt>
-      <dd>The main launcher. Opens the browser dashboard. This is the one to use.</dd>
+      <dd>Opens the dashboard with a console for diagnostics and command-line options.</dd>
+      <dt><code>horde-worker-desktop.ps1</code></dt>
+      <dd>The Windows shortcuts use this to open the local dashboard without a terminal.</dd>
       <dt><code>horde-bridge</code></dt>
       <dd>Runs the worker directly with no dashboard, using your <code>bridgeData.yaml</code>. For advanced/headless setups.</dd>
       <dt><code>preload-models</code></dt>

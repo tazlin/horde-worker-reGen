@@ -19,7 +19,14 @@ For update steps, see [Update the worker](../how-to/update-the-worker.md). For t
 when it seeds a fresh `bridgeData.yaml`, and only if `.horde_worker_regen/state.json` does not exist
 yet. An upgrade does not reach that code, because its config already exists. An operator who deletes
 the config to start over keeps their state file, and with it the dashboard they chose. Seeding does not
-replace saved state.
+replace saved state. The Windows graphical installer creates the configuration itself before
+Python starts. Its `SeedBrowserDashboard` hook applies the same default only when the installer
+actually creates `bridgeData.yaml` and no state file exists. The desktop shortcut starts the
+bootstrap without interactive prompts after checking that the installer recorded consent.
+It holds an exclusive handle on `bin/desktop-start.lock` while starting, even if the user hides
+the progress window. A second shortcut launch reports setup in progress. The handle is released
+when the dashboard responds or the launcher exits. An empty lock file left behind does not block
+the next launch.
 
 ## Managed overlay contract
 

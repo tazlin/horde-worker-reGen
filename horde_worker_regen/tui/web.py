@@ -31,9 +31,11 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Mapping
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from string import Template
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 import psutil
 from ruamel.yaml.error import YAMLError
@@ -994,7 +996,7 @@ def _announce_dashboard_port(address: tuple[str, int], web_port: int) -> None:
         print(f"Could not update the worker host's dashboard port ({announce_error}).", file=sys.stderr)
 
 
-def _spawn_host(host_port: int, web_port: int, args: argparse.Namespace) -> subprocess.Popen[bytes]:
+def _spawn_host(host_port: int, web_port: int, args: argparse.Namespace, launch_id: str) -> subprocess.Popen[bytes]:
     """Launch the worker host as a child process, forwarding the worker options."""
     command = [
         sys.executable,
@@ -1019,16 +1021,22 @@ def _spawn_host(host_port: int, web_port: int, args: argparse.Namespace) -> subp
         command += ["-n", args.worker_name]
     if args.directml is not None:
         command += ["--directml", str(args.directml)]
-    return subprocess.Popen(command)
+    return subprocess.Popen(command, env={**os.environ, sp.HOST_LAUNCH_ID_ENV: launch_id})
 
 
-def _shutdown_host(process: subprocess.Popen[bytes], address: tuple[str, int]) -> None:
+def _shutdown_host(process: subprocess.Popen[bytes], address: tuple[str, int], launch_id: str) -> None:
     """Ask the host to stop the worker and exit cleanly, falling back to termination if it overruns."""
+    if process.poll() is not None:
+        return
     try:
         with socket.create_connection(address, timeout=2.0) as sock:
-            sp.send_frame(sock, sp.lifecycle_message(sp.LIFECYCLE_SHUTDOWN))
-    except OSError:
-        pass
+            # Another launcher may have won the bind while this child was still starting.
+            # The Windows virtualenv redirector can also give Popen and Python different PIDs.
+            hello = sp.recv_frame(sock)
+            if hello and hello.get("type") == sp.MSG_HELLO and hello.get("launch_id") == launch_id:
+                sp.send_frame(sock, sp.lifecycle_message(sp.LIFECYCLE_SHUTDOWN))
+    except (OSError, ValueError) as error:
+        print(f"Could not contact the launched worker host for shutdown ({error}).", file=sys.stderr)
     try:
         process.wait(timeout=_HOST_SHUTDOWN_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -1249,11 +1257,61 @@ def _open_app_window(url: str) -> bool:
     return True
 
 
-def _open_dashboard(url: str, *, app_window: bool) -> None:
+def _open_dashboard(url: str, *, app_window: bool) -> bool:
     """Open *url* as an app window when requested and possible, otherwise in the default browser."""
     if app_window and _open_app_window(url):
-        return
-    webbrowser.open(url)
+        return True
+    return webbrowser.open(url)
+
+
+def _desktop_reply(marker: Path, message: str) -> None:
+    """Close only this shortcut's progress dialog, publishing the complete answer in one rename."""
+    staging = marker.with_suffix(".tmp")
+    staging.write_text(message, encoding="ascii")
+    staging.replace(marker)
+
+
+def _desktop_open(marker: Path, host: str, port: int) -> bool:
+    """Open an existing local dashboard only after verifying its preference redirect."""
+    connection = HTTPConnection(host, port, timeout=1)
+    try:
+        connection.request("HEAD", "/open")
+        response = connection.getresponse()
+        if response.status != 302 or response.getheader("Location") not in ("/native", "/"):
+            return False
+    except (OSError, HTTPException):
+        return False
+    finally:
+        connection.close()
+    authority = f"[{host}]" if ":" in host else host
+    url = f"http://{authority}:{port}/open"
+    opened = _open_dashboard(url, app_window=True)
+    _desktop_reply(marker, "opened" if opened else f"Open {url} in your browser to see your worker.")
+    return True
+
+
+def _desktop_wait(
+    marker: Path, host: str, port: int, address: tuple[str, int], stop: threading.Event, server: _DashboardServer
+) -> None:
+    """Keep startup visible until both host and dashboard are ready, including on slower first launches."""
+    # Leave time to report a failure before the host watcher ends the server.
+    deadline = time.monotonic() + _HOST_WATCH_STARTUP_GRACE_SECONDS - 5
+    opened = False
+    try:
+        while time.monotonic() < deadline and not stop.wait(0.25):
+            if _query_host_status(address) is not None and _desktop_open(marker, host, port):
+                opened = True
+                return
+    finally:
+        if not opened and not stop.is_set():
+            try:
+                _desktop_reply(
+                    marker,
+                    "The worker did not connect to the dashboard in time. Wait a moment, then open AI Horde Worker "
+                    "again. If this continues, run horde-worker.cmd from a terminal for startup details.",
+                )
+            finally:
+                server.request_threadsafe_exit()
 
 
 def _preferred_dashboard() -> str:
@@ -1323,6 +1381,14 @@ def main(argv: list[str] | None = None) -> None:
         web_host = _resolve_host(args.host, dashboard_config)
         web_port = _resolve_port(args.port, dashboard_config)
     remote_exposed = admin is None and not _is_loopback(web_host)
+    desktop_id = os.environ.pop("HORDE_WORKER_DESKTOP", "")
+    desktop = None
+    if len(desktop_id) == 32 and all(c in "0123456789abcdef" for c in desktop_id):
+        desktop = Path("bin") / f"desktop-{desktop_id}.ready"
+        if remote_exposed or admin is not None:
+            # Never hide the console warning on a network-facing launch.
+            _desktop_reply(desktop, "console")
+            return
 
     # A loopback-only web dashboard is useless on a machine with no browser, so on a headless box fall
     # back to the in-terminal TUI (or, with no terminal either, point the user at the right mode).
@@ -1347,6 +1413,11 @@ def main(argv: list[str] | None = None) -> None:
 
     host_port = _resolve_host_port(args.host_port)
     host_address = ("127.0.0.1", host_port)
+    if desktop is not None and _host_running((web_host, web_port)):
+        if _query_host_status(host_address) is not None and _desktop_open(desktop, web_host, web_port):
+            return
+        _desktop_reply(desktop, f"The dashboard port ({web_port}) is busy. Close the other app and try again.")
+        return
 
     config_path = None
     if args.process_mode == "real" and not args.load_config_from_env_vars:
@@ -1369,18 +1440,26 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     args.host_auto_start = _host_auto_start(args, local=not remote_exposed)
-    host_process = None if _host_running(host_address) else _spawn_host(host_port, web_port, args)
+    launch_id = uuid4().hex
+    host_process = None if _host_running(host_address) else _spawn_host(host_port, web_port, args, launch_id)
     if host_process is None and admin is None:
         _announce_dashboard_port(host_address, web_port)
 
-    if not args.no_browser:
+    watch_stop = threading.Event()
+    if desktop is not None:
+        threading.Thread(
+            target=_desktop_wait,
+            args=(desktop, web_host, web_port, host_address, watch_stop, server),
+            name="desktop-open",
+            daemon=True,
+        ).start()
+    elif not args.no_browser:
         _schedule_dashboard_open(web_host, web_port, app_window=not args.browser, dashboard=args.dashboard)
 
     # Follow the host to the grave: if it exits on its own (notably the tray's "Stop worker && exit"),
     # this launcher must not linger as an orphaned console serving a dead host. The watcher requests a normal
     # server unwind and owns a bounded, session-only reap fallback, so it is bound to this launcher's lifetime:
     # once serve() returns the launcher is unwinding on its own terms and the watcher must not fire later.
-    watch_stop = threading.Event()
     watcher = threading.Thread(
         target=_watch_host_liveness,
         args=(host_address, lambda: _wind_down_launcher(server, session_processes)),
@@ -1395,7 +1474,7 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         watch_stop.set()
         if host_process is not None:
-            _shutdown_host(host_process, host_address)
+            _shutdown_host(host_process, host_address, launch_id)
         watcher.join(timeout=_HOST_WATCH_STOP_JOIN_SECONDS)
 
 

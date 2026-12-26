@@ -9,6 +9,12 @@ import pytest
 from worker_bootstrap import consent
 
 
+def test_desktop_does_not_prompt_even_if_nul_reports_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows redirected handles can report True for isatty() despite having no user."""
+    monkeypatch.setenv("HORDE_WORKER_DESKTOP", "f" * 32)
+    assert not consent.is_interactive()
+
+
 @pytest.fixture
 def notice(tmp_path: Path) -> Path:
     """A bundled notice file on disk."""

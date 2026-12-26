@@ -95,16 +95,18 @@ Source: "{#StageDir}\detect-backend.ps1"; Flags: dontcopy
 Source: "{#StageDir}\release-versions.txt"; Flags: dontcopy skipifsourcedoesntexist
 ; Seed bridgeData.yaml from the template on a fresh install only, and never remove it on uninstall, so a
 ; user's API key and worker name survive reinstalls and upgrades (matches install.ps1).
-Source: "{#StageDir}\bridgeData_template.yaml"; DestDir: "{app}"; DestName: "bridgeData.yaml"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#StageDir}\bridgeData_template.yaml"; DestDir: "{app}"; DestName: "bridgeData.yaml"; Flags: onlyifdoesntexist uninsneveruninstall; AfterInstall: SeedBrowserDashboard
 
 [Icons]
-Name: "{autoprograms}\AI Horde Worker"; Filename: "{app}\horde-worker.cmd"; WorkingDir: "{app}"; Comment: "AI Horde Worker dashboard"; Tasks: startmenuicon
-Name: "{autodesktop}\AI Horde Worker"; Filename: "{app}\horde-worker.cmd"; WorkingDir: "{app}"; Comment: "AI Horde Worker dashboard"; Tasks: desktopicon
+#define DesktopLauncher "{sys}\WindowsPowerShell\v1.0\powershell.exe"
+#define DesktopArguments "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File """"{app}\horde-worker-desktop.ps1"""""
+Name: "{autoprograms}\AI Horde Worker"; Filename: "{#DesktopLauncher}"; Parameters: "{#DesktopArguments}"; WorkingDir: "{app}"; Comment: "AI Horde Worker dashboard"; Tasks: startmenuicon; Flags: runminimized
+Name: "{autodesktop}\AI Horde Worker"; Filename: "{#DesktopLauncher}"; Parameters: "{#DesktopArguments}"; WorkingDir: "{app}"; Comment: "AI Horde Worker dashboard"; Tasks: desktopicon; Flags: runminimized
 
 [Run]
 ; Open the dashboard right after install (a checkbox on the Finished page). First launch builds the
 ; environment and then opens the browser wizard; the user keeps clicking from there.
-Filename: "{app}\horde-worker.cmd"; WorkingDir: "{app}"; Description: "Launch AI Horde Worker"; Flags: postinstall nowait skipifsilent shellexec
+Filename: "{#DesktopLauncher}"; Parameters: "{#DesktopArguments}"; WorkingDir: "{app}"; Description: "Launch AI Horde Worker"; Flags: postinstall nowait skipifsilent runhidden
 
 [UninstallDelete]
 ; These are generated after install (not tracked by the installer), so remove them explicitly. bridgeData.yaml
@@ -137,6 +139,21 @@ var
 const
   VersionDefaultLabel = 'Latest stable (recommended)';
   ReleaseAssetName = 'horde-worker-reGen.zip';
+
+// The wizard copies the template before bootstrap sees it, so config_seed.seed_config
+// cannot tell a fresh install from an upgrade. Run only when we just created the config.
+procedure SeedBrowserDashboard();
+var
+  StateDir, StatePath: String;
+begin
+  StateDir := ExpandConstant('{app}\.horde_worker_regen');
+  StatePath := StateDir + '\state.json';
+  if FileExists(StatePath) then
+    exit;
+  ForceDirectories(StateDir);
+  if not SaveStringToFile(StatePath, '{"schema_version":2,"browser_dashboard":"native"}' + #13#10, False) then
+    Log('Could not save the browser dashboard preference.');
+end;
 
 // Read the release version list from the file baked into the installer at build time
 // (packaging/fetch-releases.ps1 writes it into the stage before ISCC runs). Each line is a

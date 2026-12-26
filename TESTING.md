@@ -424,6 +424,10 @@ The Chromium test skips if the browser is unavailable. The slow HTTPS listener t
 CLI to generate a temporary certificate and skips if that command is unavailable. The browser dashboard
 ships inside the worker package, so the server does not need a browser installation or an asset build.
 
+On a fresh Windows installer build, launch the desktop shortcut, check that setup opens without
+a console, close the tab and reopen it from the tray. On a disposable test host, verify that
+**Stop worker** keeps the dashboard available and **Stop worker & exit** closes the host.
+
 A new install opens the browser dashboard, so guided setup is the first thing a new volunteer sees.
 After changing it, watch someone who has never run a worker go through it with test credentials.
 They should be able to say what they are about to contribute, set it up without a shell or a YAML

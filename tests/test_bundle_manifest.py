@@ -46,6 +46,19 @@ def test_bootstrap_entry_point_is_bundled() -> None:
     assert "bootstrap.py" in _manifest_entries()
 
 
+def test_windows_shortcuts_and_fresh_config_open_the_browser() -> None:
+    """The wizard creates bridgeData.yaml before Python can seed a dashboard preference."""
+    launcher = "horde-worker-desktop.ps1"
+    assert launcher in _manifest_entries()
+    assert launcher in (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+    installer = (REPO_ROOT / "packaging/inno/HordeWorker.iss").read_text(encoding="utf-8")
+    assert launcher in installer
+    config = next(line for line in installer.splitlines() if 'DestName: "bridgeData.yaml"' in line)
+    assert "onlyifdoesntexist" in config and "AfterInstall: SeedBrowserDashboard" in config
+    assert "if FileExists(StatePath) then" in installer
+    assert '"browser_dashboard":"native"' in installer
+
+
 def test_bootstrap_package_is_staged_by_workflows() -> None:
     """Both staging scripts must copy the separately-bundled worker_bootstrap/ package.
 

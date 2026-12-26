@@ -19,8 +19,9 @@ CI staging directory), so there is no second copy of the install logic to keep i
   supported AMD Windows cards to `rocm-windows`, and offers a CPU-only path (or cancels) for unsupported
   AMD-on-Windows. It writes the result to `bin\backend`, which the deferred first-launch
   bootstrap reads so the correct PyTorch build is installed.
-- Does **not** build the Python environment itself: first launch of `horde-worker.cmd` does that (and opens
-  the browser wizard), exactly like every other install path.
+- Defers building the Python environment to first launch. The Windows shortcuts and post-install
+  checkbox use `horde-worker-desktop.ps1`, which opens a progress dialog and starts `runtime.cmd`
+  in a hidden window. The same bootstrap powers `horde-worker.cmd` for console use.
 - Seeds `bridgeData.yaml` from the template (only if absent) and never deletes it on uninstall.
 - Creates Start Menu and (optional) Desktop shortcuts, and a real uninstaller that removes the generated
   `.venv` and `bin` but preserves `bridgeData.yaml` and the model cache (which lives outside the install dir).

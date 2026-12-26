@@ -23,6 +23,16 @@ when it finishes. A **Start Menu** shortcut is created by default (untick it to 
 shortcut is offered as an unticked checkbox. The install folder also gets a browser-rendering
 **`_Start_Here.html`** that explains what to run and what every file is for.
 
+The **AI Horde Worker** shortcut opens a small progress window while software downloads. Closing
+that window lets setup continue. After setup, use the shortcut again or the
+[tray icon](use-the-dashboard.md#the-tray-icon-windows) to reopen the dashboard. The shortcut
+offers to open a console for older releases and network-facing dashboards. For startup diagnostics,
+run `horde-worker.cmd` in a terminal in the install folder.
+
+An in-place update preserves existing launch scripts and shortcuts. To replace an older console
+shortcut, run the current installer over the same directory and select the shortcut again.
+The shortcut runs unattended, so use `update.cmd` to check for updates interactively.
+
 If Windows SmartScreen shows "Windows protected your PC", the installer is not code-signed yet. Click
 **More info**, then **Run anyway**.
 

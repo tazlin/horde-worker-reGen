@@ -70,6 +70,7 @@ class WorkerHost:
         dashboard_port: int = 8000,
         auto_start: bool = False,
         admin_dashboard: str | None = None,
+        launch_id: str | None = None,
         control_interval: float = 0.25,
     ) -> None:
         """Store the (unstarted) supervisor and the address to bind; does not bind until :meth:`serve_forever`."""
@@ -78,6 +79,7 @@ class WorkerHost:
         self._port = port
         self._dashboard_port = dashboard_port
         self._admin_dashboard = admin_dashboard
+        self._launch_id = launch_id
         self._control_interval = control_interval
         self._availability = Availability.load(AppStateStore() if supervisor.mode is WorkerProcessMode.REAL else None)
 
@@ -220,7 +222,7 @@ class WorkerHost:
         """
         client.settimeout(_CLIENT_SOCKET_TIMEOUT_SECONDS)
         try:
-            sp.send_frame(client, sp.hello_message())
+            sp.send_frame(client, sp.hello_message(self._launch_id))
         except OSError:
             client.close()
             return
@@ -503,6 +505,7 @@ def main(argv: list[str] | None = None) -> None:
         dashboard_port=args.dashboard_port,
         auto_start=args.auto_start,
         admin_dashboard=args.admin_dashboard,
+        launch_id=os.environ.pop(sp.HOST_LAUNCH_ID_ENV, None),
     )
     try:
         host.serve_forever()

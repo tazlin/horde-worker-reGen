@@ -32,6 +32,9 @@ def consent_env_var() -> str | None:
 
 def is_interactive() -> bool:
     """Return True only when we can meaningfully prompt: both stdin and stdout are real terminals."""
+    # Windows reports NUL as a tty. A hidden desktop launch cannot answer even the update prompt.
+    if os.environ.get("HORDE_WORKER_DESKTOP"):
+        return False
     return bool(sys.stdin) and sys.stdin.isatty() and sys.stdout.isatty()
 
 

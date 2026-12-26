@@ -29,6 +29,8 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
 
 DEFAULT_HOST_ADDRESS = "127.0.0.1"
 DEFAULT_HOST_PORT = 7717
+HOST_LAUNCH_ID_ENV = "HORDE_WORKER_HOST_LAUNCH_ID"
+"""Identifies the web launcher that spawned this host. Local ownership hint, never a credential."""
 ATTACH_ENV_VAR = "HORDE_WORKER_ATTACH"
 """``host:port`` of a running worker host; set by the web launcher so the served TUI attaches."""
 
@@ -106,9 +108,12 @@ def send_frame(sock: socket.socket, message: dict[str, Any]) -> None:
 # region message builders
 
 
-def hello_message() -> dict[str, Any]:
-    """The host's greeting, carrying the protocol version the client checks on connect."""
-    return {"type": MSG_HELLO, "protocol_version": SUPERVISOR_PROTOCOL_VERSION}
+def hello_message(launch_id: str | None = None) -> dict[str, Any]:
+    """Greet a viewer with the protocol version and, when available, the owning launch ID."""
+    message: dict[str, Any] = {"type": MSG_HELLO, "protocol_version": SUPERVISOR_PROTOCOL_VERSION}
+    if launch_id:
+        message["launch_id"] = launch_id
+    return message
 
 
 def snapshot_message(snapshot: WorkerStateSnapshot) -> dict[str, Any]:

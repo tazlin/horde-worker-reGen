@@ -42,6 +42,7 @@ horde-bridge.cmd
 horde-bridge.sh
 horde-bridge-rocm.sh
 horde-worker.cmd
+horde-worker-desktop.ps1
 horde-worker.sh
 preload-models.cmd
 preload-models.sh

@@ -806,6 +806,7 @@ stop the worker, and it is also why "is it still running?" is a fair question.
 | You close | In this mode | The worker |
 |-----------|--------------|------------|
 | The browser tab | browser (default) | Keeps running on the host. Reopen to reconnect. |
+| The Windows shortcut's setup progress window | browser | Setup continues in the background. |
 | The launcher window, cleanly | browser (default) | Stops. The launcher tells the host to drain and exit. |
 | The launcher window, hard-killed | browser (default) | Keeps running, now orphaned. Use the tray icon or `--stop`. |
 | The terminal, or `Ctrl+C` | `--terminal` / `--headless` | Stops. |
@@ -828,12 +829,15 @@ stop the worker, and it is also why "is it still running?" is a fair question.
 
 ### The tray icon (Windows)
 
-The worker host shows a system-tray icon while it runs, so a worker is never invisible even after the
-browser and the launcher window are gone. The line at the top of its menu says whether the worker is
-running. The menu offers:
+The Windows installer shortcut opens a local dashboard without a terminal. Right-click the worker
+icon beside the clock to see the worker status. Windows may put the icon under **Show hidden icons**.
+The menu offers these actions when they apply:
 
 - **Open dashboard**: reopen the browser dashboard attached to this worker, reusing a running web
   server if there is one.
+- **Pause for 1 hour** finishes accepted requests and takes a timed break. **Resume** ends the pause.
+- **Stop worker** finishes accepted requests and releases worker resources. The host stays available.
+  **Start worker** becomes available after the worker has run at least once on this host.
 - **Stop worker & exit**: drain in-flight jobs, then stop the worker and host cleanly. A still-running
   launcher notices the host going away and closes its own dashboard sessions. Your browser and its
   other tabs are left alone.
