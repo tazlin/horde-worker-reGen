@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock
@@ -35,6 +36,49 @@ def test_tool_pages_match_their_views_and_commands() -> None:
     assert set(TOOL_PAGES) == set(operations._VIEWS)
     commanded = {page for page, _action in operations._COMMANDS} | {Page.BENCHMARK}
     assert commanded == {spec.page for spec in PAGES.values() if spec.has_commands}
+
+
+def test_browser_tasks_have_terminal_destinations() -> None:
+    """Require a terminal path for new browser pages and registered commands, alongside workflow tests."""
+    from horde_worker_regen.tui.app import HordeWorkerTUI as Terminal
+
+    guide = Path(__file__).resolve().parents[2] / "docs" / "reference" / "dashboard-parity.md"
+    rows = re.findall(r"^\| `([a-z]+)` \| ([^|]+) \|", guide.read_text(encoding="utf-8"), re.MULTILINE)
+    assert {page for page, destination in rows if destination.strip()} == set(Page)
+    controls = {
+        "start": Terminal.action_start_stop_worker,
+        "stop": Terminal.action_start_stop_worker,
+        "pause": Terminal.action_toggle_pause,
+        "resume": Terminal.action_toggle_pause,
+        "maintenance_on": Terminal.action_toggle_server_maintenance,
+        "maintenance_off": Terminal.action_toggle_server_maintenance,
+    }
+    assert set(controls) == set(live_state.NativeDashboardAction)
+    controls.update(
+        {
+            "auto_on": Terminal.action_toggle_autostart,
+            "auto_off": Terminal.action_toggle_autostart,
+            "restart": Terminal.action_restart_worker,
+            "reload": Terminal.action_reload_config,
+            "download_only": Terminal.on_downloads_view_downloads_only_hold_requested,
+            "go_live": Terminal.on_downloads_view_go_live_requested,
+        }
+    )
+    downloads = {
+        "choices": Terminal.on_downloads_view_download_picker_requested,
+        "fetch": Terminal.on_downloads_view_download_picker_requested,
+        "pause": Terminal.action_toggle_download_pause,
+        "resume": Terminal.action_toggle_download_pause,
+        "rate": Terminal.on_downloads_view_rate_limit_requested,
+        "policy": Terminal.on_downloads_view_priority_policy_toggle_requested,
+    }
+    mapped = {
+        Page.CONTROL: controls,
+        Page.DOWNLOADS: downloads,
+        Page.STATS: dict.fromkeys(("export_on", "export_off"), Terminal.on_stats_view_export_toggled),
+    }
+    for page, action in operations._COMMANDS:
+        assert page in mapped and callable(mapped[page].get(action)), (page, action)
 
 
 def test_every_request_stage_has_plain_wording() -> None:

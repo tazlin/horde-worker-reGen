@@ -19,6 +19,7 @@ as needed.
     - [install](how-to/install.md)
     - [configure for your GPU](how-to/configure-for-your-gpu.md)
     - [use the dashboard](how-to/use-the-dashboard.md)
+    - [find the same task in the terminal dashboard](reference/dashboard-parity.md)
     - [edit settings in the browser dashboard and recover drafts](how-to/native-settings.md)
     - [schedule quiet hours and limit image jobs](how-to/use-the-dashboard.md#schedule-a-break-or-limit-image-jobs)
     - [use the browser dashboard's advanced tools](how-to/native-operations.md)

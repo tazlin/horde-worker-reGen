@@ -424,6 +424,11 @@ The Chromium test skips if the browser is unavailable. The slow HTTPS listener t
 CLI to generate a temporary certificate and skips if that command is unavailable. The browser dashboard
 ships inside the worker package, so the server does not need a browser installation or an asset build.
 
+For every changed browser task, check its [terminal equivalent](docs/reference/dashboard-parity.md)
+using the same permissions. Complete it with the keyboard, including the path back from a failed
+action. The inventory test in `tests/tui/test_dashboard_pages.py` checks registrations. Exercise
+new options on existing pages in both the Textual and browser tests.
+
 On a fresh Windows installer build, launch the desktop shortcut, check that setup opens without
 a console, close the tab and reopen it from the tray. On a disposable test host, verify that
 **Stop worker** keeps the dashboard available and **Stop worker & exit** closes the host.

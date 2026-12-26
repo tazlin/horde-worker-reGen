@@ -20,6 +20,12 @@ than duplicating it here.
 > missing while reading is corrected in that change, or reported in the change description when it
 > cannot be.
 
+## Dashboard parity
+
+The terminal dashboard must support every user task the native browser dashboard offers.
+Include the TUI path and tests in the same change as each native feature. Aim for the reverse
+where possible. See the [dashboard parity map](docs/reference/dashboard-parity.md).
+
 ## What this is
 
 **Horde Worker reGen** is the local GPU worker for the [AI Horde](https://aihorde.net/): it pops jobs
