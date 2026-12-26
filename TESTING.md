@@ -378,6 +378,58 @@ uv run horde-worker-web        # browser dashboard; --no-browser to just serve i
 
 [Use the dashboard](docs/how-to/use-the-dashboard.md) lists the tabs and what each should show.
 
+### Native dashboard
+
+For a synthetic browser session, run
+`uv run --no-sync horde-worker-web --host 127.0.0.1 --port 8100 --host-port 18100 --process-mode fake --dashboard native`.
+Open [Home](http://127.0.0.1:8100/native). The explicit loopback address keeps the demo private even if
+your configuration normally exposes the dashboard over the network. Use an unused pair of ports
+to avoid attaching to another worker host. Choose **Try guided setup**, select one or more roles,
+review the sample names and choose **Save and simulate**. Check the draft in **Settings** and the
+simulated job stream on Home. The temporary configuration is shared by tabs until the server closes.
+Real credentials, logs, diagnostics, benchmarks, exports and actual model downloads stay unavailable.
+
+Use Ctrl+K or Cmd+K to open **Schedule**. Pause for a minute, check the banner on
+**Activity** and choose **Cancel the schedule**. Apply **Light** and verify the live limit drops to one.
+In Settings, check that favorites and the configuration key toggle survive a refresh.
+
+To try guided setup, Settings and Tools without editing your own configuration, run this from the
+checkout in PowerShell. The host starts with the worker stopped. Choose **Save, start later**
+to avoid launching one. Press Ctrl+C to exit. The temporary folder retains any credentials you enter,
+so use test values.
+
+```powershell
+$python = (Resolve-Path .venv/Scripts/python.exe).Path
+$demo = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+Copy-Item bridgeData_template.yaml (Join-Path $demo.FullName bridgeData.yaml)
+Push-Location $demo.FullName
+try {
+    & $python -m horde_worker_regen.tui.web --host 127.0.0.1 --port 8101 --host-port 18101 --dashboard native --no-browser
+} finally {
+    Pop-Location
+}
+```
+
+Visit [guided setup](http://127.0.0.1:8101/native/setup) after the host connects.
+The browser workflow test
+uses an isolated file and a test host to exercise the full setup journey. Install the development
+dependencies and the Chromium headless shell before running it.
+
+```bash
+uv run playwright install chromium --only-shell
+uv run pytest -vv -m "slow or not slow" tests/tui/test_native_browser.py tests/tui/test_native_operations.py tests/tui/test_dashboard_pages.py tests/tui/test_dashboard_configuration.py tests/tui/test_admin_server.py
+```
+
+The Chromium test skips if the browser is unavailable. The slow HTTPS listener test uses the OpenSSL
+CLI to generate a temporary certificate and skips if that command is unavailable. The browser dashboard
+ships inside the worker package, so the server does not need a browser installation or an asset build.
+
+A new install opens the browser dashboard, so guided setup is the first thing a new volunteer sees.
+After changing it, watch someone who has never run a worker go through it with test credentials.
+They should be able to say what they are about to contribute, set it up without a shell or a YAML
+edit, recover from a wrong key or name, tell waiting from downloading, and start, pause and resume
+the worker. Do not record their keys.
+
 ## Run a live worker in maintenance mode
 
 A worker in maintenance mode only receives requests made with the owner's API key, so you can control

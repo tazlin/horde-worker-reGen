@@ -3,7 +3,13 @@
 Serving custom models requires the `customizer` role. Request it on
 [Discord](https://discord.gg/3DxrhksKzn).
 
-With the role, the easiest path is the dashboard **Config** tab:
+In the native browser dashboard, open **Settings**, choose the **Models** category, then **Add custom model**.
+Enter a unique public name, the checkpoint baseline and the file path on the worker.
+Leave **Offer this model** selected to include it in the model list. Choose **Add to form**
+to stage the definition alongside your other unsaved edits. **Review changes** shows the
+proposed definition and model list before you save. Restart the worker to use the new model.
+
+In the Textual dashboard use the **Config** tab.
 
 1. Open **Config → Models**.
 2. Use **Add custom model...** in the Custom models section.

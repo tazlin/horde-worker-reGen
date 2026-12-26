@@ -48,6 +48,16 @@ in the install folder that explains what to run and what every other file is for
 The [Getting started guide](docs/tutorials/getting-started.md) has screenshots and answers
 common first-run questions.
 
+### Two dashboards
+
+A new install opens the **browser dashboard**, which has ordinary pages with buttons and plain wording, and a
+[guided setup](docs/how-to/use-the-dashboard.md#guided-setup) for image generation, image processing
+and text generation. The **terminal dashboard** shows the same worker in a denser, keyboard-driven
+layout. Switch between them at any time, and choose which one opens at launch at the foot of any
+browser dashboard page. An install from before the browser dashboard existed keeps opening the
+terminal dashboard until you change it. `--terminal` draws the terminal
+dashboard in the terminal, and `--headless` runs the worker without a dashboard.
+
 ## Will it run on my machine?
 
 8 GB or more of VRAM is recommended. CPU-only installs work but are too slow to serve real jobs for image generation, but can be used as alchemists.

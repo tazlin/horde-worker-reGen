@@ -4,7 +4,7 @@
     - [Two ways to run the worker](#two-ways-to-run-the-worker)
     - [The supervisor channel](#the-supervisor-channel)
     - [Terminal, served, and attached modes](#terminal-served-and-attached-modes)
-    - [The native overview companion](#the-native-overview-companion)
+    - [The browser dashboard](#the-browser-dashboard)
     - [Worker-owned stats history](#worker-owned-stats-history)
     - [The Getting started page](#the-getting-started-page)
     - [Worker identity preflight](#worker-identity-preflight)
@@ -242,6 +242,24 @@ implementations behind a common `SupervisorLike` interface:
   localhost socket, reflects its streamed snapshots, and forwards commands. Used
   in served/browser mode.
 
+When a local launcher opens a browser, the new host handles a saved auto-start request once,
+after it owns the socket and setup is complete. Reopening a tab or switching interfaces leaves a
+deliberately stopped worker stopped. The host status frame includes the latest fatal configuration
+error, the supervisor protocol version and, for a real file-backed worker, the absolute path of
+the configuration file. The browser dashboard opens its file-backed pages only for a connected host that reports the
+same version and the same file. Those pages stay closed for an older host, another working
+directory or a worker configured from the environment. A fake worker opens guided setup, Settings and
+Insights in practice mode and leaves the other file-backed pages closed. The file path stays on the host
+connection and is not sent to a browser.
+
+When the attached host reports fake mode, `dashboard/server.py` creates a temporary practice
+configuration on first use and removes it when the server closes. Every tab of that web server
+shares it. `dashboard/configuration.py` supplies sample models and credentials and applies the normal
+revision and validation rules. Practice mode does not check the account or save a durable preference,
+and its tool pages accept only the pause, resume and restart commands. The shared start and stop
+controls and the Schedule page also work. The fake worker runs its canned
+workload whatever the practice settings say.
+
 Lifecycle changes are cooperative state-machine intents owned by the same thread
 that calls `WorkerSupervisor.tick()`. Stop sends `SHUTDOWN` and returns; later
 ticks keep draining progress until the old PID exits or the 150-second outer
@@ -333,8 +351,8 @@ appends `--remote-exposed`, and the app stamps that as a Screen class so the sty
 withholds the fields tagged `secret` in the config catalog. Withholding happens in CSS,
 matching how the experience levels gate their fields, so the widget stays mounted with
 its loaded value and a save from such a session writes the real key back instead of
-blanking it. The measure is narrow on purpose: it stops a visitor reading or replacing
-the credentials, and nothing else about an unauthenticated control surface.
+blanking it. This only hides fields in the Textual editor. Native Settings lets any visitor
+replace credentials and never fills in saved values.
 
 That middleware also repairs the page's own addressing. textual-serve builds every URL it
 emits (the session websocket above all) from its `public_url`, which defaults to the bind
@@ -344,41 +362,106 @@ screen indefinitely. `_rewrite_page_origin` therefore swaps that origin, per req
 scheme and host the request actually arrived on. It runs only for a wildcard bind, so an
 explicitly addressed server (or a deliberate `public_url` behind a reverse proxy) is left alone.
 
-### The native overview companion
+### The browser dashboard
 
-The served dashboard also exposes `/native`, a deliberately small semantic HTML companion to the full
-terminal dashboard at `/`. It is not a second configuration UI. It shows a narrow projection of worker
-identity, lifecycle, pipeline depth, session totals, kudos, GPU duty, active models, alchemy totals, recent
-Horde messages, active work-ledger progress, and a compact process inventory. The process projection carries
-only state, liveness, current model/job, sampling progress, speed, VRAM, and heartbeat freshness. The page
-offers only start, graceful stop, local pause/resume, and explicit Horde maintenance on/off actions. Local
-pause and Horde maintenance remain separate controls because they are different supervisor states; the
-client never guesses which one to change from the aggregate maintenance indicator.
+The standard server mounts the browser dashboard under `/native`, beside the terminal dashboard at
+`/`. The two are peers. Both attach to the same worker host, and each works without the other. `/open`
+redirects to the dashboard named by the saved `browser_dashboard` choice, which the launcher and the
+tray both use. A direct URL opens a dashboard without changing that choice. The browser dashboard is called
+*native* in the code, because its pages are native HTML where the terminal dashboard is a terminal drawn
+in a canvas. The URL, the `--dashboard native` flag and the module names still use that word.
 
-`tui/native_dashboard.py` owns the adapter and page routes. The aiohttp server creates one
-`AttachedWorkerSupervisor` for the adapter's lifetime, rather than one connection per poll or browser tab.
-Browsers poll `GET /native/api/state` for the projected JSON state and send strict JSON actions to
-`POST /native/api/action`; they never connect to the length-prefixed localhost supervisor socket or receive
-the full `SupervisorSnapshot`. Closing the native page has no effect on the worker, and stopping the web
-server merely detaches this observer. The implementation is one packaged HTML file with plain CSS and
-JavaScript, so it adds no browser framework, asset pipeline, or duplicated component system.
+Everything lives in the `horde_worker_regen/dashboard/` package:
 
-The page's persisted **Glance view** is also only presentation: it uses the same response and DOM, removes
+| Module | Contents |
+|--------|----------|
+| `pages.py` | The page table. Each `PageSpec` holds a page's title, navigation label and section, its one-sentence purpose, its template, whether it needs the worker's files and whether practice mode can show it. Routes, navigation, titles, the quick search and the access rules all read this table. |
+| `server.py` | `DashboardServer`: the single `AttachedWorkerSupervisor` for the aiohttp application, the request guard, every route, and template rendering. |
+| `live_state.py` | `NativeDashboardState`, the bounded projection of the worker snapshot that pages poll, and the start, stop, pause and maintenance controls shared by every page. |
+| `configuration.py`, `presets.py` | The setup and settings forms: field descriptions, the preset plans, and revision-checked saves. The terminal dashboard uses the same rules. |
+| `operations.py` | The tool pages. `view` builds one page's values, and `perform` runs one operator command from the `_COMMANDS` table. |
+| `assessment_controls.py` | The benchmark choices and explanations shared with the terminal dashboard. |
+| `history.py` | Settings history and portable profiles. |
+| `wording.py` | Plain wording for identifiers. Sizes, durations and process states use `tui/formatters.py`, so both dashboards word them alike. |
+| `admin.py` | The optional authenticated HTTPS listener. |
+| `templates/`, `static/` | Jinja templates, and the CSS and JavaScript they load. The assets are not built, and a page does not load anything from another origin. |
+
+**Access.** `DashboardServer.access` returns, per page, whether it can open for the attached host. Home,
+Activity and Help always open. A page whose spec has `needs_files` opens only in practice mode or when
+`AttachedWorkerSupervisor.can_edit_config` confirms the host reads this dashboard's file. The other
+pages work from the snapshot, so they open for any resolved host, including a worker configured from
+the environment. A page that cannot open renders `unavailable.html` with the reason, and an API route
+returns 403 or 503 in plain text. `GET /native/api/state` lists the pages that can open, and `shell.js`
+shows and hides links to match, since that can change while a tab stays open.
+
+**The request guard.** A loopback listener accepts only requests addressed to the listener's port on a local
+name. A network listener accepts its configured host or the destination IP of the connection, and a
+wildcard bind accepts the destination IP. Every write needs a matching `Origin`, the server's CSRF
+token in a header, and a JSON body. Standard network listeners serve both dashboards without
+authentication. The optional [HTTPS listener](../reference/cli.md#authenticated-native-administration)
+authenticates the whole browser dashboard and omits the terminal dashboard and its websocket.
+
+**Live state.** Pages poll `GET /native/api/state`. Home and Activity poll it themselves once a
+second, and `shell.js` polls it for every other page. The headline comes from the health report in
+`tui/health.py`, the per-workload completed counters leave out faults, and download progress comes from the
+downloads snapshot. `contribution_summary` picks one next step and drops it when the linked page
+cannot open for the attached host. Start, graceful stop, pause and per-role maintenance go to
+`POST /native/api/action`. A command only requests a change, and a later state confirms it. Closing a
+page does not release anything on the worker. Closing the server detaches its observer and ends any benchmark
+started from it. The launcher still shuts down a host it owns on a clean exit.
+
+**Forms.** `GET /native/api/setup` and `GET /native/api/config` return field descriptions, saved
+non-secret values and whether each credential is present. Their POST handlers preview or commit a
+partial edit against a file revision. See [save rules](bridge_config.md#config-tab-save-checks-and-presets).
+The settings categories come from `config_form.CONFIG_SUBTABS`, with Multi-GPU and Dashboard added.
+`form.js` contains the controls, the review step and saving for both pages. `setup.js` contains guided
+setup's three steps and their wording, and `settings.js` contains the editor's categories, search and draft.
+`settings.js` keeps one control per field mounted across category switches, search and detail levels.
+A field's last saved value drives its Undo, the category's edit count and the pending-changes view.
+Model lists and hardware presets load on demand.
+
+**Tool pages.** Each has a template under `templates/tools/`, built on `_layout.html`. The
+layout separates controls, which keep their state, from readings, which `operations.js` replaces on a
+timer by fetching the page again and swapping that one region. The browser does not receive the worker
+socket or the whole snapshot.
+
+**Restart reminders.** The web process remembers, for the current worker session, which saved keys
+take effect only after a restart. The reminders are lost when the web process restarts. Comparisons
+with live values use only the settings reported by the worker snapshot.
+
+**Schedule.** A `MSG_AVAILABILITY` frame holds an `AvailabilityRequest` for the worker host. The host ticks
+`Availability` and publishes its status through the attach channel. A schedule lives in host memory.
+See [the schedule page](../how-to/use-the-dashboard.md#schedule-a-break-or-limit-image-jobs).
+`_build_worker_state_snapshot` supplies `WorkerConfigSummary.max_threads_ceiling` for live
+`SET_CONCURRENCY` commands. The mock worker applies the limit, reports local pause, and reports
+per-workload totals.
+
+**Settings history.** `dashboard/history.py` limits [settings profiles](../how-to/native-history.md)
+to validated switches, numeric values and catalogued choices. A successful save from the browser
+records both versions in a bounded, locked journal, merging consecutive duplicates.
+`POST /native/api/history` compares against the current file revision and routes the chosen changes
+through the editor's checks.
+
+**Support bundle.** `POST /native/api/support-bundle` builds the same redacted bundle as the terminal
+dashboard's Logs tab, in the server's working directory. `GET /native/api/support-bundle/{name}` sends
+a bundle that this server process created and refuses every other name.
+
+**Activity** at `/native?view=overview` shares `base.html` with every other page. `activity.html` adds
+the live panels, `activity.css` lays them out, and `activity.js` polls the state and sends per-role
+actions with the shared CSRF token. `/native` and `/native/` open Home, which sends a worker that
+still needs setup to guided setup.
+The page's persisted **Compact view** (`body.glance` in the styles) also changes only the presentation. It uses the same response and DOM, removes
 secondary session/model/message panels, and compacts the headline, pipeline, active-work, and process panels
 into one visual viewport. On a phone it becomes a fixed dynamic-viewport application shell: compact app bar,
 three-control dock, 2×2 metric grid, five-stage pipeline, and compact multi-line cards for every active job
 and process. Each live panel uses one column for a single entry and a two-column matrix for larger inventories.
 JavaScript publishes each matrix's row count as a CSS variable, and the remaining viewport height is divided
-between the job and process panels in proportion to those rows. The document and live panels do not scroll,
-so every entry stays visible simultaneously. Safe-area insets keep the shell clear of notches and home
+between the job and process panels in proportion to those rows. Very short screens can scroll to
+keep room for the controls. Safe-area insets keep the shell clear of notches and home
 indicators, and a short-height rule sheds ornamental text before shrinking the live data. A short derived
 sentence calls out the most actionable current posture
 (disconnect, maintenance, self-throttle, an offline process, queued work, or the busiest active stage)
 without creating a second health-rule engine.
-
-The native endpoints have the same network boundary as the served terminal. They expose less information
-and fewer controls, but they add no authentication: anyone who can reach a non-loopback bind can still use
-their lifecycle and maintenance actions, while `/` on that same port remains the complete operator surface.
 
 On Windows the two process roles deliberately retain different asyncio capabilities. The served parent uses
 Python's default proactor loop because textual-serve launches one terminal subprocess per browser session.
@@ -509,14 +592,14 @@ best-effort and Windows-centric, so neither can wedge startup.
 ## The Getting started page
 
 When `bridgeData.yaml` is unconfigured
-([`is_setup_incomplete`][horde_worker_regen.tui.wizard.is_setup_incomplete]), the
+([`is_setup_incomplete`][horde_worker_regen.dashboard.configuration.is_setup_incomplete]), the
 TUI opens the Getting started page
 ([`GettingStartedScreen`][horde_worker_regen.tui.wizard.GettingStartedScreen]). It
-is the whole setup surface: it explains what the horde is and why a worker needs a
-name, a key and models on disk, then collects those inline, so the Config tab is
-where a working worker is refined rather than where setup happens. It stays
-reachable from the Simple home afterwards, because the presets and the
-explanations keep their value once a worker runs.
+asks for one name per enabled role. The native wizard also lets a volunteer choose roles,
+processing tasks and a managed text model. Both use enabled-role checks and the image presets in
+`dashboard/presets.py`. A fresh setup starts with adult requests off. LoRA stays off without a
+Civitai token. For an existing installation, running guided setup again can replace the current image
+selection. The editor is the place to change individual settings.
 
 The three presets pair a model selection with a feature stance. Each is priced
 against the disk its models will really need: the entries are expanded exactly as
@@ -762,6 +845,9 @@ The store lives in a grouped working-directory folder
 registry](resilience_and_recovery.md). Reads never raise (a missing or corrupt
 file yields fresh state, so it cannot block startup) and writes are atomic. The
 module is dependency-light so it can be imported early in startup and by the TUI.
+Each targeted update holds a file lock from read through atomic replacement so browser and
+terminal sessions can change independent preferences concurrently. The `browser_dashboard`
+choice is independent of the experience level. See [browser launch options](../reference/cli.md#horde-worker-web-served-dashboard-host-control).
 
 ## Assessment controls and application
 

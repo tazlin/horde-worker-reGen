@@ -6,28 +6,167 @@ terminal, from the same command. It is optional: on a server, in a container, or
 
 In brief:
 
-- `horde-worker.cmd` (Windows) or `./horde-worker.sh` opens the dashboard in a browser and leaves the
-  worker running when you close the tab. `--terminal` draws it in the terminal instead, and
-  `--headless` runs the worker with no UI at all.
-- A worker whose `bridgeData.yaml` is not filled in gets a setup page on first launch, so you never
+- `horde-worker.cmd` (Windows) or `./horde-worker.sh` opens a dashboard in a browser and leaves the
+  worker running when you close the tab. `--terminal` draws the terminal dashboard in the terminal
+  instead, and `--headless` runs the worker without a UI.
+- There are two dashboards for the same worker. The **browser dashboard** is made of ordinary pages
+  with buttons and plain wording, and a new install opens it. The **terminal dashboard** is denser
+  and driven from the keyboard. [Choose between them](#two-dashboards-one-worker) at any time.
+- A worker whose `bridgeData.yaml` is not filled in gets guided setup on first launch, so you do not
   have to hand-edit YAML to start.
-- `F3` starts and stops the worker, `?` lists every key, and `Ctrl+P` searches every tab and command.
-- The dashboard opens in its **Simple** level. Advanced and Developer add detail to the same tabs.
-- Binding the dashboard to anything other than loopback hands full control of your worker to anyone
+- In the terminal dashboard, `F3` starts and stops the worker, `?` lists every key, and `Ctrl+P`
+  searches every tab and command. It opens in its **Simple** level, and Advanced and Developer add
+  detail to the same tabs.
+- Using `--host` to bind outside loopback hands full control of your worker to anyone
   who can reach the port. Read [what a network-bound dashboard exposes](#what-a-network-bound-dashboard-exposes)
   before you do it.
+
+## Two dashboards, one worker
+
+Both dashboards attach to the same background worker, so switching does not restart the worker or
+reset session statistics.
+
+| | Browser dashboard | Terminal dashboard |
+|---|---|---|
+| Address | `http://127.0.0.1:8000/native` | `http://127.0.0.1:8000/`, or `--terminal` |
+| Suits | A first worker, a phone, anyone who prefers buttons and plain pages | Operators who want everything on one dense screen and work from the keyboard |
+| First run | Guided setup in three steps | The Getting started page |
+| Covered in | [The browser dashboard](#the-browser-dashboard) | Every section from [Set up a new worker](#set-up-a-new-worker) down |
+
+To switch for one visit, choose **Terminal dashboard** in the browser dashboard's side panel, or the
+**Switch to the browser dashboard** bar above the terminal dashboard. To change which one opens when
+you launch the worker, open **Which dashboard opens at launch** at the foot of any browser dashboard
+page. `--dashboard native` or `--dashboard textual` on the launcher command overrides the choice for
+one launch.
+
+A new install opens the browser dashboard. An install made before that choice existed keeps opening
+the terminal dashboard until you change it.
+
+## The browser dashboard
+
+### Guided setup
+
+A new worker opens straight into guided setup. It has three steps:
+
+1. **Choose how to help.** Generate images, process images, generate text, or a combination. Starting
+   with one is the safer choice. An installation without graphics card support can process images or
+   run a text model. Generating images and text on the same card is experimental.
+2. **Choose what to offer.** For images, pick a preset. Each one shows the download size and the
+   free space on the models drive, and a preset that does not fit cannot be chosen. For image
+   processing, tick the kinds of request to accept. For text, pick a model from the list. Adult
+   (NSFW) requests stay off unless you turn them on.
+3. **Connect your account.** Paste your [AI Horde API key](https://aihorde.net/register) and give
+   each kind of work a separate public name.
+
+**Review** shows the result in plain sentences. **Save and start contributing** starts the worker and
+its downloads. **Save, start later** only writes the settings.
+
+Guided setup can run again later from **Settings**, while the worker is stopped. Choosing an image
+preset there replaces the image models the worker offers.
+
+### Day to day
+
+| Page | What it is for |
+|------|----------------|
+| **Home** | Whether the worker is running, what it is doing now, what it has earned, and the three everyday controls: **Start contributing**, **Pause** and **Stop worker**. When something is wrong, Home shows the problem and links to the page that helps. |
+| **Activity** | Every request in progress and every worker process. **Compact view** fits the same information on a phone screen. |
+| **Settings** | Every option, starting with the few that matter most. See [Edit settings in the browser](#edit-settings-in-the-browser). |
+| **Controls** | Everything Home's buttons do, plus restart, starting the worker automatically at launch, holding requests while models download, and maintenance mode on the horde. |
+| **Schedule** | A timed break, daily quiet hours, and a limit on simultaneous image jobs. See [below](#schedule-a-break-or-limit-image-jobs). |
+| **Downloads** | The files being fetched, with pause, a speed limit and the download order. |
+| **Help** | Plain answers to common questions, a glossary, and a button that makes a [support bundle](#ask-for-help). |
+
+The pages under **Advanced tools** are for looking deeper: Statistics, Graphics cards, Processes,
+Insights, Logs, Diagnostics, Benchmark and Settings history. [The advanced tools guide](native-operations.md)
+covers them. The section starts closed and stays as you leave it.
+
+**Find** (Ctrl+K, or Cmd+K on a Mac) jumps to any page or setting by name or by what it does. On a
+narrow screen, **More** opens the side panel.
+
+The dot beside **Connected** turns red when the dashboard loses the worker. The page then
+shows a notice, and the figures on screen are the last ones received. Closing the tab does not stop the worker.
+
+### Schedule a break or limit image jobs
+
+Open **Schedule**. Pause new work for 1 to 1,440 minutes, or set quiet hours that repeat every day by
+the clock of the computer the worker runs on. Quiet hours may end after midnight.
+
+A new break or schedule replaces the one before it, and pressing Pause or Resume yourself cancels it.
+The schedule survives closing the browser and is cleared when the worker's launcher exits. It only
+resumes a worker that it paused. It does not start a stopped worker, and it does not change
+maintenance mode on the horde.
+
+For a running image worker, **Light** runs one image job at a time, **Balanced** uses half the
+available slots rounded up, **Everything** uses all of them, and **A number I choose** sets a limit
+within that range. The limit lasts until the worker restarts or re-reads its settings. It does not
+limit power use and does not detect whether someone is using the computer.
+
+### Edit settings in the browser
+
+**Settings** opens on **Essentials**. Choose a category on the left, or with the **Category** selector
+on a phone. The categories match the terminal dashboard's Config tabs. **Find a setting** searches
+every category by label, description and YAML key. If a match is hidden, raise **Detail level**.
+**Show configuration keys** puts the YAML key under each label. Nested keys use dotted paths such as
+`model_pool.seats`, and a path can be searched even while keys are hidden. Open **Models** to choose
+image models or add a custom model.
+
+Edits stay in the form as you move between categories. **Show changes** gathers the pending edits
+from every category. **Undo** restores one setting, and **Discard changes** restores them all.
+**Hardware presets** puts its selections into the same draft for review.
+
+For a per-card change, choose the **Advanced** detail level, open **Multi-GPU** and choose **Edit
+per-card settings**. Pick a card and a setting, then **Set override** or **Use global value**.
+
+**Review changes** lists what will be saved and which settings need a restart. Restart from
+**Controls**. If the file changed while you were editing, the page shows the conflicting changes
+before it lets you save. **Reload from disk** is offered when you do not have pending edits.
+
+[The settings guide](native-settings.md) covers favorites, live values and draft recovery.
+[Settings history](native-history.md) compares earlier versions, restores selected settings and moves
+a profile between workers.
+
+### Ask for help
+
+**Help** has a **Make a support bundle** button. It writes one zip file beside the worker with the
+recent logs and a summary of the computer, with your API key and tokens removed, and offers it as a
+download. Attach it when you ask for help in
+[#local-workers on the AI Horde Discord](https://discord.com/channels/781145214752129095/1076124012305993768).
+
+### Which pages open where
+
+Home, Activity, Controls, Schedule, Downloads, Statistics, Graphics cards, Processes and Help work
+from the worker's live readings, so they open for any worker the dashboard is attached to.
+
+Settings, guided setup, Insights, Logs, Diagnostics, Benchmark and Settings history read or write
+files beside the worker. They open only when the worker's launcher confirms it uses the same
+`bridgeData.yaml` as the dashboard. A worker configured through environment variables does not
+have such a file, so those pages show a message that they are unavailable. Their links are hidden.
+
+On a network bind, open `http://<worker-machine>:<dashboard-port>/native` yourself. To require a
+sign-in, use the [HTTPS administration server](../reference/cli.md#authenticated-native-administration).
+
+### Try it without a worker
+
+Practice mode runs the browser dashboard against a synthetic worker, without a GPU, models or an
+API key. Use a separate pair of free ports so the launcher starts a fresh synthetic host:
+
+```bash
+horde-worker-web --process-mode fake --dashboard native --host 127.0.0.1 --port 8100 --host-port 18100
+```
+
+Open [Home](http://127.0.0.1:8100/native) and choose **Try guided setup**. Practice mode supplies a
+sample account, names and models. **Save and simulate** starts sample jobs. Settings you change last
+until the web server closes and do not affect the simulated jobs. Logs, Diagnostics, Benchmark and
+Settings history need a real worker. For the terminal dashboard's demo, run
+`horde-worker --process-mode fake`.
+
+The rest of this page describes the terminal dashboard.
 
 ## Before you start
 
 You need the worker installed ([install](install.md)) and, to earn kudos, an
-[AI Horde](https://aihorde.net/) API key. Models are not required up front: the setup page picks them
-and downloads them for you.
-
-To try the whole interface with no GPU, no models, and no API key, run a synthetic worker:
-
-```bash
-horde-worker --process-mode fake
-```
+[AI Horde](https://aihorde.net/) API key. You do not need to download models first, because
+setup selects and downloads them for you.
 
 ## Launch it
 
@@ -72,15 +211,15 @@ Pick one of three presets. Each is a model selection plus a stance on which kind
 | Preset | Models | Accepts |
 |--------|--------|---------|
 | **Essentials** | The single most-requested model. Smallest download. | Post-processing (upscaling, face fixing). No LoRA, no ControlNet. |
-| **Recommended** | The most-requested models your card can hold. | Post-processing and LoRA work. LoRA files download as jobs ask for them. |
-| **Showcase** | Adds larger SDXL models. Largest download. | Post-processing, LoRA, and ControlNet. |
+| **Recommended** | The most-requested models your card can hold. | Post-processing and, with a Civitai token, LoRA work. LoRA files download as jobs ask for them. |
+| **Showcase** | Adds larger SDXL models. Largest download. | Post-processing, ControlNet and, with a Civitai token, LoRA. |
 
 Each preset states what it downloads and how much room is left where models are kept. A preset that
 does not fit stays visible but cannot be chosen, and says how much more space it needs. **Choose my own
 models instead** opens the same model picker the Config tab uses.
 
-The LoRA presets also ask for an optional **Civitai token**. Some Civitai downloads refuse anonymous
-requests, and a token from a free account gets those. Leaving the field empty never removes a token you
+The LoRA presets also ask for an optional **Civitai token**. Without it, setup leaves LoRA off.
+Add a token and enable LoRA in Config when you want to take these jobs. Leaving the field empty does not remove a token you
 already have.
 
 Saving writes only the settings this page owns and leaves the rest of `bridgeData.yaml` alone. Press
@@ -187,6 +326,7 @@ high-contrast setups) and a spacing density for the Advanced and Developer surfa
 | **Downloads** | How far along are the model downloads? Pause, resume, or cap the bandwidth here. |
 | **Control** | Start, stop, pause, restart, auto-start on launch, and horde-side maintenance. |
 | **Logs** | What did the worker write? Tail any log with level and substring filters. |
+| **Diagnostics** | What problems do the worker logs reveal, and what can I do about them? |
 | [**Config**](#config) | Everything in `bridgeData.yaml`, as a form. |
 | [**Insights**](#insights) | What should I change, given what this worker has measured? |
 | [**Benchmark**](#benchmark) | What can this machine actually sustain? |
@@ -728,58 +868,52 @@ and launch without `--host`.
 
 ### What a network-bound dashboard exposes
 
-**There is no authentication and no encryption.** Anyone who can reach the port can start and stop your
+**The standard HTTP listener does not use authentication or encryption.** Anyone who can reach the port can start and stop your
 worker, change every setting, and read your logs. Bind the network only on a network you trust, and
 never expose the port to the internet.
 
-When the bind is not loopback, the dashboard withholds the **API key** and **Civitai token** fields
-from the config editor, so a visitor can neither read nor replace your credentials. That is the only
-protection it adds. It does not cover:
-
-- The keys themselves, which stay in `bridgeData.yaml` on the worker machine.
-- Anything already written to the logs, which the Logs tab shows in full.
-- The **Getting started** page's key fields on a worker that is not yet configured. They are masked as
-  you type but not withheld, because withholding them would block first-run setup.
+Both dashboards are served on a network bind: the terminal dashboard at `/` and the browser dashboard
+at `/native`. They do not show a saved API key or token. The browser dashboard's Settings page and guided
+setup still accept a new one, and so does the terminal dashboard's Getting started page, and a key
+typed into either travels over HTTP in plain text. The terminal dashboard's Config tab withholds the
+credential fields altogether. Logs can contain other sensitive details.
 
 The launcher prints this same summary whenever it binds a non-loopback address, so the exposure is
 never silent.
 
-### The lightweight `/native` page
+### Activity and the compact view
 
-`http://<worker-machine>:<dashboard-port>/native` is a browser-native status page built from ordinary
-responsive HTML rather than the terminal canvas, which makes it the practical quick-check surface on a
-phone. It shows worker identity and uptime, lifecycle and maintenance state, pipeline depth, session
-job and kudos totals, GPU duty, active models, recent horde messages, active-job stage and progress,
-per-process liveness, model, VRAM and heartbeat state, and alchemy totals when enabled. Its **At a
-glance** sentence leads with whatever best explains what the worker is doing now. A scribe worker adds
-a **Text generation** section (backend readiness, model, in flight, completed and faulted, token rate),
-its generations appear in **Active work** with the unit they count, and the text backend's own row
-carries how many requests it is producing and how many are waiting for it.
+**Activity**, at `/native?view=overview`, is the browser dashboard's detailed view of current work. It
+shows worker identity and uptime, lifecycle and maintenance state, pipeline depth, session job and
+kudos totals, GPU duty, active models, recent horde messages, each active job's stage and progress,
+and each process's liveness, model, VRAM and heartbeat. Alchemy totals appear when alchemy is enabled.
+Its **At a glance** sentence leads with whatever best explains what the worker is doing now. A scribe
+worker adds a **Text generation** section (backend readiness, model, in flight, completed and faulted,
+token rate). Its generations appear in **Active work** with the unit they are counted in, and the
+text backend's row shows how many requests are being generated and how many are waiting.
 
-Its controls are deliberately few: start, graceful stop, local pause/resume, and horde maintenance.
-**Pause** stops this worker from accepting new work locally; **Horde maintenance** changes the worker's
-advertised state at the horde. They are independent. Each enabled role is a separate worker on the horde,
-so with more than one role on there is one maintenance button per worker plus an all-workers pair, and
-the Session card names the workers held when only some are. The **Full terminal dashboard** link goes
-to everything else.
+Activity has the same controls as Home, plus maintenance mode. **Pause** stops this worker taking new
+work and applies only on this computer. **Maintenance** changes the worker's advertised state on the
+horde. They are independent. Each enabled role is a separate worker on the horde, so with more than
+one role on there is one maintenance button per worker plus an all-workers pair, and the Session card
+lists the held workers when only some are held.
 
-**Glance view** keeps lifecycle controls, four headline metrics, the pipeline, active jobs, and all
-process states in one viewport. On a phone the page itself does not scroll: metrics form a 2×2 grid,
-the pipeline stays on one row, and jobs and processes use compact cards that become a two-column matrix
-as the inventory grows. The preference is remembered in that browser, and `/native?view=glance`
-requests it directly for a home-screen shortcut.
+**Compact view** keeps the controls, four headline metrics, the pipeline, active jobs and all process
+states together on one screen. On a phone the metrics form a 2×2 grid, the pipeline stays on one row,
+and jobs and processes use compact cards that become a two-column matrix as the inventory grows. The
+choice is remembered in that browser, and `/native?view=glance` opens it directly, which suits a
+home-screen shortcut. **Full view** restores every Activity panel.
 
-The page polls the same host the full browser dashboard uses, so refreshing or closing it neither
-restarts the worker nor resets session statistics. It omits config, credentials, logs, and snapshot
-internals, but it is not an authentication boundary: its controls are unauthenticated, and the full
-dashboard is still at `/` on the same port. The trusted-network rule above applies to both.
+Refreshing or closing the page does not restart the worker or reset session statistics. On an
+ordinary network bind its controls are unauthenticated, and the terminal dashboard is still at `/`
+on the same port. The trusted-network rule above applies to both.
 
 ### On a phone
 
 Bind the network as above, then open `http://<worker-machine>:<dashboard-port>` on the device (port
-8000 unless you configured another). Prefer [`/native`](#the-lightweight-native-page) for a
-conventional mobile overview and the core controls; use the terminal view when you need the full
-dashboard.
+8000 unless you configured another). The [browser dashboard](#the-browser-dashboard) at `/native` is built for a phone screen, and its
+[compact view](#activity-and-the-compact-view) fits live work on one screen. The terminal dashboard
+also adapts to a phone, as described below.
 
 Three things adapt on their own:
 

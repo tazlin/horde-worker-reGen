@@ -51,11 +51,20 @@ your own machine.
 
 ## Step 3: Work through Getting started
 
+A new install opens the browser dashboard, which starts with guided setup. Choose how to help, check
+what each choice downloads, then paste your key and give each kind of work a public name. Choose
+**Review**, then **Save and start contributing**, and follow the downloads on **Home**.
+[The browser dashboard guide](../how-to/use-the-dashboard.md#the-browser-dashboard) covers every
+step.
+
+The steps below describe the terminal dashboard, which an older install opens and which you can
+[switch to](../how-to/use-the-dashboard.md#two-dashboards-one-worker) at any time.
+
 The dashboard greets you with the **Getting started** page. It explains what the horde is and what a
 worker needs, and asks for:
 
 1. **What this computer will offer.** Three presets are shown: Essentials (one model, smallest
-   download), Recommended (the models your card can hold, and LoRA work), and Showcase (SDXL models and
+   download), Recommended (the models your card can hold, and optional LoRA work with a Civitai token), and Showcase (SDXL models and
    ControlNet requests as well). Each says what it will download and how much room you have; a preset
    that will not fit says so and cannot be chosen. Recommended is a good first answer, and you can come
    back and change it.

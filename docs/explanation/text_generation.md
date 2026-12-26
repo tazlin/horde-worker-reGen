@@ -453,14 +453,9 @@ headline figure states.
   backend serves means restarting the backend; the worker will notice when the generation it is waiting
   on fails and re-run its readiness gate, but nothing coordinates the two. Which *kind* of backend is
   attached is likewise fixed for the run.
-- **The config editor has no scribe fields.** Text generation reaches the dashboard's surfaces: a text
-  panel in the Advanced Overview, in-flight generations in the work ledger and on the Simple home, text
-  postures in the health checklist, a per-workload split on Stats, and the backend's own section on the
-  native page. What is still missing is the editor page, so `scribe` and everything under it are edited
-  in `bridgeData.yaml` by hand.
-- **Activity feeds do not include text events.** Finished text jobs reach the Simple ticker through the
-  recent-jobs list, so the feed is built from what finished rather than from events the worker emitted at
-  the transitions themselves.
+- **Setup and reporting.** Choose a downloadable model in native guided setup. For an external
+  backend or your own model file use the Textual Config tab's Text page or the native Settings
+  editor. Both activity feeds show text requests from the worker's event ring.
 - **Turning `scribe` on mid-run does not start a worker-run backend.** The flow itself follows the live
   configuration, so enabling the role by hot reload begins serving against a backend you run yourself
   (`text_backend_managed: false`) with no restart. The supervisor that launches a managed backend is
