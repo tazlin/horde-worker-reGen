@@ -13,6 +13,14 @@ For update steps, see [Update the worker](../how-to/update-the-worker.md). For t
 | Git checkout | Git | Leave source unchanged and synchronize dependencies. |
 | Extracted zip | Operator | Synchronize dependencies after the operator replaces source. |
 
+## Initial dashboard choice
+
+`worker_bootstrap.config_seed.seed_config` writes the browser dashboard as the saved dashboard choice
+when it seeds a fresh `bridgeData.yaml`, and only if `.horde_worker_regen/state.json` does not exist
+yet. An upgrade does not reach that code, because its config already exists. An operator who deletes
+the config to start over keeps their state file, and with it the dashboard they chose. Seeding does not
+replace saved state.
+
 ## Managed overlay contract
 
 The release overlay preserves `bridgeData.yaml`, `.venv`, `bin/`, `logs/`, launcher shims, and the sibling

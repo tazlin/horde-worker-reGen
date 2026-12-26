@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import sys
 from pathlib import Path
 
 _CPU_TOKEN = "cpu"
@@ -20,6 +21,9 @@ def seed_config(*, template: Path, target: Path, backend_token: str | None = Non
     user config, so it is a default rather than an override. The image model list is left as the template
     has it; the runtime coerces it away in CPU mode.
 
+    A fresh install also starts on the browser dashboard, because its guided setup does not need the
+    terminal dashboard's keyboard shortcuts. See ``_seed_browser_preference`` for when that choice is written.
+
     Returns:
         True if a new config file was created, False if one already existed or the template was missing.
     """
@@ -28,7 +32,26 @@ def seed_config(*, template: Path, target: Path, backend_token: str | None = Non
     shutil.copyfile(template, target)
     if backend_token == _CPU_TOKEN:
         _enable_alchemist_only(target)
+    _seed_browser_preference(target.parent)
     return True
+
+
+def _seed_browser_preference(root: Path) -> None:
+    """Choose the browser dashboard for a new install, leaving any existing preference alone.
+
+    The choice is written only when the app state file does not exist yet. An operator who deleted only
+    their config therefore keeps the dashboard they already use. Seeding runs before the package is
+    installed, so this writes the state file with the standard library alone.
+    """
+    state = root / ".horde_worker_regen" / "state.json"
+    try:
+        state.parent.mkdir(exist_ok=True)
+        with state.open("x", encoding="utf-8") as handle:
+            handle.write('{"schema_version":2,"browser_dashboard":"native"}\n')
+    except FileExistsError:
+        return
+    except OSError as error:
+        print(f"Could not save the dashboard choice, so the terminal dashboard opens. {error}", file=sys.stderr)
 
 
 def _enable_alchemist_only(target: Path) -> None:

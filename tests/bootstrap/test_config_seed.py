@@ -59,3 +59,23 @@ def test_gpu_install_leaves_roles(tmp_path: Path) -> None:
 
     assert config_seed.seed_config(template=template, target=target, backend_token="cu132") is True
     assert target.read_text(encoding="utf-8") == "dreamer: true\nalchemist: false\n"
+
+
+def test_browser_preference_seeds_only_on_a_fresh_install(tmp_path: Path) -> None:
+    """A new install starts on the browser dashboard, and an existing app state is never rewritten."""
+    from horde_worker_regen.app_state import AppStateStore
+
+    template = tmp_path / "template.yaml"
+    target = tmp_path / "bridgeData.yaml"
+    state = AppStateStore(tmp_path / ".horde_worker_regen" / "state.json")
+    template.write_text("dreamer: true\n", encoding="utf-8")
+    assert config_seed.seed_config(template=template, target=target)
+    assert state.load().browser_dashboard == "native"
+    assert not state.load().needs_experience_introduction
+    state.set_browser_dashboard("textual")
+    target.unlink()
+    assert config_seed.seed_config(template=template, target=target)
+    assert state.load().browser_dashboard == "textual"
+    state.path.unlink()
+    assert not config_seed.seed_config(template=template, target=target)
+    assert not state.path.exists()
