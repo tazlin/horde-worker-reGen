@@ -2147,7 +2147,13 @@ whole-card jobs have one LoRA from a small shared pool. The pattern places a LoR
 and the reverse, and two LoRA jobs in a row with the same LoRA and with different ones. The SDXL jobs do not
 have a LoRA.
 
-Any of the three runs standalone through `horde-benchmark soak`, which is the before/after vehicle for a change
+A fourth mix, **`scripted`**, takes its jobs and their order from a JSON file. Use it for a defect that appears only
+when certain jobs follow one another. It serves them in a fixed, repeating order, as `whole_card_streak` does, so the
+order likewise does not move past a job whose model or feature is withheld. For example, a file with three jobs of a whole-card
+model, one SDXL job and five more whole-card jobs shows what a single break costs. The
+[CLI reference](../reference/cli.md#the-sequence-file-of-the-scripted-mix) gives that file in full.
+
+Any of the four mixes runs standalone through `horde-benchmark soak`, which is the before/after vehicle for a change
 like these: it sustains one mix for a fixed period against the operator's own throughput settings, exports
 stats, and prints the duty attribution for the session it just wrote. It never talks to the horde, so two
 arms differ only in the setting under test rather than in the traffic they happened to be offered. See

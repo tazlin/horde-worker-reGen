@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopRequest, LorasPayloadEntry, TIPayloadEntry
 
@@ -21,8 +24,10 @@ from horde_worker_regen.benchmark.soak import (
     WHOLE_CARD_STREAK_SIZES,
     build_lora_storm_soak_scenario,
     build_production_replay_soak_scenario,
+    build_scripted_soak_scenario,
     build_soak_scenario,
     build_whole_card_streak_soak_scenario,
+    load_soak_sequence_file,
 )
 from horde_worker_regen.harness import HarnessConfig
 from horde_worker_regen.process_management.simulation._canned_scenarios import (
@@ -640,3 +645,61 @@ class TestWholeCardStreakMix:
         """A shared pool too small for the pattern fails fast."""
         with pytest.raises(ValueError, match=f"at least {WHOLE_CARD_STREAK_MIN_SHARED_LORAS} shared"):
             build_whole_card_streak_soak_scenario(soak_seconds=60.0, shared_lora_references=["only", "two"])
+
+
+class TestScriptedMix:
+    """The `scripted` mix serves the jobs of a JSON file in the file's order."""
+
+    def test_serves_the_file_in_order_and_repeats(self, tmp_path: Path) -> None:
+        """Each element is served `count` times in a row, and the order starts again when it ends."""
+        sequence_file = tmp_path / "sequence.json"
+        sequence_file.write_text(
+            json.dumps(
+                [
+                    {"model": "A", "count": 3},
+                    {"model": "B", "lora_names": ["101"], "lora_is_version": True},
+                    {"model": "A", "count": 2},
+                ],
+            ),
+            encoding="utf-8",
+        )
+
+        scenario = build_scripted_soak_scenario(soak_seconds=60.0, sequence_file=sequence_file)
+
+        assert scenario.name == "scripted"
+        assert scenario.soak_seconds == 60.0
+        assert scenario.soak_order is SoakDrawOrder.SEQUENCE
+        templates, _ = scenario.to_soak_templates()
+        source = SequencedJobSource(templates)
+        served = [source.next_pop_response() for _ in range(12)]
+        assert [response.model for response in served] == ["A", "A", "A", "B", "A", "A"] * 2
+        loras = [[(entry.name, entry.is_version) for entry in job.payload.loras or []] for job in served]
+        assert loras == [[], [], [], [("101", True)], [], []] * 2
+
+    def test_every_spec_field_is_read_from_the_file(self, tmp_path: Path) -> None:
+        """A spec written out in full is read back unchanged, so the file covers every field of the model."""
+        spec = CannedImageJobSpec(
+            model="A",
+            width=832,
+            height=1216,
+            steps=8,
+            cfg_scale=1.0,
+            n_iter=2,
+            hires_fix=True,
+            sampler_name="er_sde",
+            scheduler="simple",
+            lora_names=["101"],
+            post_processing=["GFPGAN"],
+            count=4,
+        )
+        sequence_file = tmp_path / "sequence.json"
+        sequence_file.write_text(json.dumps([spec.model_dump()]), encoding="utf-8")
+
+        assert load_soak_sequence_file(sequence_file) == [spec]
+
+    def test_a_byte_order_mark_is_accepted(self, tmp_path: Path) -> None:
+        """A UTF-8 file with a byte order mark, as some Windows editors write it, is read like any other."""
+        sequence_file = tmp_path / "sequence.json"
+        sequence_file.write_text('[{"model": "A"}]', encoding="utf-8-sig")
+
+        assert load_soak_sequence_file(sequence_file) == [CannedImageJobSpec(model="A")]

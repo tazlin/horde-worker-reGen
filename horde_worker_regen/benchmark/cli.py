@@ -127,6 +127,14 @@ def _add_soak_parser(subparsers: argparse._SubParsersAction) -> None:
         choices=SOAK_MIXES,
         help=f"The mix of jobs to run (default: {SOAK_MIXES[0]}, modelled on measured production traffic).",
     )
+    soak.add_argument(
+        "--sequence-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="A JSON file that lists the jobs of the scripted mix in serving order. The order repeats until the "
+        "run ends. Required with --mix scripted and refused with any other mix.",
+    )
     soak.add_argument("--minutes", type=float, default=20.0, help="How long to run the mix (default: 20).")
     soak.add_argument(
         "--process-mode",
@@ -163,7 +171,8 @@ def _add_soak_parser(subparsers: argparse._SubParsersAction) -> None:
         "--no-loras",
         action="store_true",
         help="Remove every LoRA and textual-inversion reference from the mix. In real mode, pass this "
-        "unless you give --shared-lora and --unique-lora.",
+        "unless you give --shared-lora and --unique-lora. The scripted mix does not need it, because its LoRA "
+        "references come from the sequence file.",
     )
     soak.add_argument(
         "--shared-lora",
@@ -171,7 +180,7 @@ def _add_soak_parser(subparsers: argparse._SubParsersAction) -> None:
         default=[],
         metavar="REFERENCE",
         help="A downloadable LoRA reference for the pool the mix reuses across jobs, so later uses come "
-        "from the cache. Repeatable. Give at least 3.",
+        "from the cache. Repeatable. Give at least 3. The scripted mix does not use this pool.",
     )
     soak.add_argument(
         "--unique-lora",
@@ -179,12 +188,12 @@ def _add_soak_parser(subparsers: argparse._SubParsersAction) -> None:
         default=[],
         metavar="REFERENCE",
         help="A downloadable LoRA reference for the pool the mix uses once each, so each use is a "
-        "download. Repeatable. Give at least 8. The whole_card_streak mix does not use this pool.",
+        "download. Repeatable. Give at least 8. The whole_card_streak and scripted mixes do not use this pool.",
     )
     soak.add_argument(
         "--lora-is-version",
         action="store_true",
-        help="Treat every --shared-lora and --unique-lora reference as a CivitAI version id. A version id "
+        help="Treat every LoRA reference in the mix as a CivitAI version id. A version id "
         "identifies one file, so two runs use the same weights. Without this flag a numeric reference is a "
         "CivitAI model id and resolves to its latest version.",
     )
@@ -1382,6 +1391,7 @@ def _run_soak(args: argparse.Namespace) -> int:
     """Run one sustained-traffic soak mix and score it from the stats export it wrote."""
     from horde_worker_regen.benchmark.gate_driver import _parse_overrides
     from horde_worker_regen.benchmark.soak import (
+        SEQUENCE_FILE_MIXES,
         SHARED_LORA_POOL_ONLY_MIXES,
         build_soak_mix_scenario,
         operator_throughput_overrides,
@@ -1400,6 +1410,7 @@ def _run_soak(args: argparse.Namespace) -> int:
             unique_lora_references=args.unique_lora or None,
             include_auxiliary_references=not args.no_loras,
             lora_is_version=args.lora_is_version,
+            sequence_file=args.sequence_file,
         )
     except (argparse.ArgumentTypeError, ValueError) as error:
         logger.error(str(error))
@@ -1418,11 +1429,17 @@ def _run_soak(args: argparse.Namespace) -> int:
             )
     bridge_overrides.update(cli_overrides)
 
+    reads_sequence_file = args.mix in SEQUENCE_FILE_MIXES
+    if reads_sequence_file and (args.shared_lora or args.unique_lora):
+        logger.warning(
+            f"The {args.mix} mix takes its LoRA references from the sequence file, so --shared-lora and "
+            "--unique-lora are ignored.",
+        )
     uses_unique_pool = args.mix not in SHARED_LORA_POOL_ONLY_MIXES
     if not uses_unique_pool and args.unique_lora:
         logger.warning(f"The {args.mix} mix uses the shared LoRA pool only, so --unique-lora is ignored.")
     pools_supplied = bool(args.shared_lora) and (bool(args.unique_lora) or not uses_unique_pool)
-    if args.process_mode == "real" and not args.no_loras and not pools_supplied:
+    if args.process_mode == "real" and not args.no_loras and not pools_supplied and not reads_sequence_file:
         pool_flags = "--shared-lora/--unique-lora" if uses_unique_pool else "--shared-lora"
         logger.warning(
             f"The {args.mix} mix includes LoRA references, but they were not supplied, so its LoRA-bearing "
@@ -1482,6 +1499,12 @@ def _run_soak(args: argparse.Namespace) -> int:
         "elapsed_seconds": result.elapsed_seconds,
         "exit_reason": result.exit_reason,
     }
+    if args.sequence_file is not None:
+        manifest["sequence_file"] = str(args.sequence_file.resolve())
+        manifest["sequence"] = [
+            {"model": spec.model, "count": spec.count, "lora_count": len(spec.lora_names)}
+            for spec in scenario.image_jobs
+        ]
 
     session = _soak_stats_session(stats_dir, known_session_ids)
     if session is None:

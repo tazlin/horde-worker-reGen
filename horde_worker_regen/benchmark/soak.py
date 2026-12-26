@@ -15,15 +15,17 @@ the first half (see ``LevelCriteria.min_its_retention``).
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 from horde_sdk.generation_parameters.alchemy.consts import (
     KNOWN_CLIP_BLIP_TYPES,
     KNOWN_FACEFIXERS,
     KNOWN_UPSCALERS,
 )
+from pydantic import ValidationError
 
 from horde_worker_regen.benchmark.enums import BenchTier
 from horde_worker_regen.benchmark.ladder import (
@@ -530,14 +532,99 @@ def build_whole_card_streak_soak_scenario(
     )
 
 
-SoakMix = Literal["production_replay", "lora_storm", "whole_card_streak"]
+def _parse_sequence_element(element: object, *, position: int, sequence_file: Path) -> CannedImageJobSpec:
+    """Validate one element of a sequence file as a job spec.
+
+    The spec model ignores unknown fields and accepts any integer count. Both are refused here, because a
+    misspelled field would run a different job from the one written in the file, and a count below 1 cannot be
+    a run length.
+
+    Args:
+        element: The decoded JSON value.
+        position: The element's place in the array, counting from 1, for the error message.
+        sequence_file: The file being read, for the error message.
+
+    Raises:
+        ValueError: If the element is not a valid job spec, has an unknown field, or has a count below 1.
+    """
+    where = f"element {position} (counting from 1) of the sequence file {sequence_file}"
+    try:
+        spec = CannedImageJobSpec.model_validate(element)
+    except ValidationError as error:
+        problems = ", ".join(
+            f"{'.'.join(str(part) for part in detail['loc']) or 'the element'}: {detail['msg']}"
+            for detail in error.errors()
+        )
+        raise ValueError(f"{where} is not a valid job: {problems}") from error
+    if isinstance(element, dict):
+        unknown_fields = sorted(set(element) - set(CannedImageJobSpec.model_fields))
+        if unknown_fields:
+            raise ValueError(
+                f"{where} has unknown fields: {', '.join(unknown_fields)}. "
+                f"The fields are {', '.join(CannedImageJobSpec.model_fields)}.",
+            )
+    if spec.count < 1:
+        raise ValueError(f"{where} has count {spec.count}, and the count must be at least 1")
+    return spec
+
+
+def load_soak_sequence_file(sequence_file: Path) -> list[CannedImageJobSpec]:
+    """Parse a sequence file into job specs, in the order they are listed.
+
+    The file is a JSON array, and each element is one :class:`CannedImageJobSpec`. The order repeats when it
+    ends, and an element's ``count`` is how many times in a row it is served.
+
+    Raises:
+        ValueError: If the file cannot be read, is not a JSON array, is empty, or has an invalid element.
+    """
+    try:
+        decoded: object = json.loads(sequence_file.read_bytes())
+    except OSError as error:
+        raise ValueError(f"the sequence file {sequence_file} could not be read: {error}") from error
+    except ValueError as error:
+        raise ValueError(f"the sequence file {sequence_file} is not valid JSON: {error}") from error
+    if not isinstance(decoded, list):
+        raise ValueError(f"the sequence file {sequence_file} must be a JSON array of jobs")
+    if not decoded:
+        raise ValueError(f"the sequence file {sequence_file} is an empty array, and it must list at least one job")
+    return [
+        _parse_sequence_element(element, position=position, sequence_file=sequence_file)
+        for position, element in enumerate(decoded, start=1)
+    ]
+
+
+def build_scripted_soak_scenario(*, soak_seconds: float, sequence_file: Path) -> Scenario:
+    """Build the ``scripted`` soak: the jobs of a sequence file, served in the file's order and repeated.
+
+    The order is fixed (:attr:`Scenario.soak_order` is ``sequence``), so which job follows which is known before
+    the run. The file includes the LoRA references, so this mix does not read a LoRA pool.
+
+    Args:
+        soak_seconds: How long to sustain the mix.
+        sequence_file: The JSON file read by :func:`load_soak_sequence_file`.
+
+    Raises:
+        ValueError: If the sequence file is not usable.
+    """
+    return Scenario(
+        name="scripted",
+        image_jobs=load_soak_sequence_file(sequence_file),
+        soak_seconds=soak_seconds,
+        soak_order=SoakDrawOrder.SEQUENCE,
+    )
+
+
+SoakMix = Literal["production_replay", "lora_storm", "whole_card_streak", "scripted"]
 """The named sustained-traffic mixes a standalone soak can run."""
 
-SOAK_MIXES: tuple[SoakMix, ...] = ("production_replay", "lora_storm", "whole_card_streak")
+SOAK_MIXES: tuple[SoakMix, ...] = ("production_replay", "lora_storm", "whole_card_streak", "scripted")
 """``SoakMix`` values in CLI choice order; the first is the default (production cadence)."""
 
 SHARED_LORA_POOL_ONLY_MIXES: frozenset[SoakMix] = frozenset({"whole_card_streak"})
 """Mixes that draw LoRAs from the shared pool alone and ignore ``--unique-lora``."""
+
+SEQUENCE_FILE_MIXES: frozenset[SoakMix] = frozenset({"scripted"})
+"""Mixes that read their jobs from ``--sequence-file`` and ignore ``--shared-lora`` and ``--unique-lora``."""
 
 OPERATOR_THROUGHPUT_BRIDGE_FIELDS: tuple[str, ...] = (
     "max_threads",
@@ -602,6 +689,7 @@ def build_soak_mix_scenario(
     unique_lora_references: Sequence[str] | None = None,
     include_auxiliary_references: bool = True,
     lora_is_version: bool = False,
+    sequence_file: Path | None = None,
 ) -> Scenario:
     """Build one named soak mix, optionally with its LoRA/TI references stripped.
 
@@ -616,20 +704,35 @@ def build_soak_mix_scenario(
     file, so two runs use the same weights even when the LoRA gains a newer version between them. A model id
     resolves to the latest version at the time of the job. Textual-inversion references are not affected.
 
-    A mix in :data:`SHARED_LORA_POOL_ONLY_MIXES` does not read ``unique_lora_references``.
+    A mix in :data:`SHARED_LORA_POOL_ONLY_MIXES` does not read ``unique_lora_references``. A mix in
+    :data:`SEQUENCE_FILE_MIXES` needs ``sequence_file`` and does not read either LoRA pool.
+
+    Raises:
+        ValueError: If ``sequence_file`` is missing, not usable, or given to a mix that does not read one, or if a
+            LoRA pool is too small for the mix.
     """
+    if sequence_file is not None and mix not in SEQUENCE_FILE_MIXES:
+        raise ValueError(f"the {mix} mix does not read a sequence file, so --sequence-file needs --mix scripted")
+
     kwargs: dict[str, Any] = {"soak_seconds": soak_seconds}
     if shared_lora_references is not None:
         kwargs["shared_lora_references"] = shared_lora_references
     if unique_lora_references is not None and mix not in SHARED_LORA_POOL_ONLY_MIXES:
         kwargs["unique_lora_references"] = unique_lora_references
 
-    if mix == "lora_storm":
-        scenario = build_lora_storm_soak_scenario(**kwargs)
-    elif mix == "whole_card_streak":
-        scenario = build_whole_card_streak_soak_scenario(**kwargs)
-    else:
-        scenario = build_production_replay_soak_scenario(**kwargs)
+    match mix:
+        case "production_replay":
+            scenario = build_production_replay_soak_scenario(**kwargs)
+        case "lora_storm":
+            scenario = build_lora_storm_soak_scenario(**kwargs)
+        case "whole_card_streak":
+            scenario = build_whole_card_streak_soak_scenario(**kwargs)
+        case "scripted":
+            if sequence_file is None:
+                raise ValueError("the scripted mix needs --sequence-file, a JSON array of the jobs to serve in order")
+            scenario = build_scripted_soak_scenario(soak_seconds=soak_seconds, sequence_file=sequence_file)
+        case _:
+            assert_never(mix)
 
     if not include_auxiliary_references:
         return strip_auxiliary_references(scenario)
@@ -656,6 +759,7 @@ def strip_auxiliary_references(scenario: Scenario) -> Scenario:
 
 __all__ = [
     "OPERATOR_THROUGHPUT_BRIDGE_FIELDS",
+    "SEQUENCE_FILE_MIXES",
     "SHARED_LORA_POOL_ONLY_MIXES",
     "SOAK_MIXES",
     "WHOLE_CARD_STREAK_BREAK_LENGTHS",
@@ -668,9 +772,11 @@ __all__ = [
     "SoakMix",
     "build_lora_storm_soak_scenario",
     "build_production_replay_soak_scenario",
+    "build_scripted_soak_scenario",
     "build_soak_mix_scenario",
     "build_soak_scenario",
     "build_whole_card_streak_soak_scenario",
+    "load_soak_sequence_file",
     "operator_throughput_overrides",
     "strip_auxiliary_references",
 ]

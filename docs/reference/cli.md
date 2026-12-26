@@ -732,23 +732,25 @@ worker faster", which needs two runs that differ only in the setting under test.
 that (the model mix and job sizes vary between any two hours), so the mix is generated locally from the
 same templates the `run` soak uses.
 
-Three mixes are available. `production_replay` (the default) reproduces the shape of a measured production
+Four mixes are available. `production_replay` (the default) reproduces the shape of a measured production
 pop stream: SDXL-family dominant with an SD1.5 and a rare Flux minority, batch sizes and job magnitudes
 matching the observed distribution, LoRAs on a realistic minority of pops, post-processing on about a
 third. `lora_storm` is the adversarial download-pressure mix (roughly two thirds of pops carry LoRAs).
 `whole_card_streak` serves streaks of 8 to 12 jobs for `Krea2-Turbo_fp8`, a model that takes the whole of a
 16 GB card, each followed by 3 or 4 jobs of `WAI-NSFW-illustrious-SDXL`. It measures how the worker keeps a
 whole-card model's weights between that model's jobs and what it pays to take the card back after a break.
-All three are described under [LoRA backpressure](../explanation/performance_and_backpressure.md).
+These three are described under [LoRA backpressure](../explanation/performance_and_backpressure.md).
+`scripted` serves the jobs listed in a file, in the order of the file. Use it to reproduce a defect that depends
+on which job follows which, and see [the sequence file](#the-sequence-file-of-the-scripted-mix) for the format.
 
 **How each pop is chosen.** `production_replay` and `lora_storm` draw each job at random, weighted by
 template, with a fixed seed. Before each draw the pop request filters the candidates: a template whose
 model is not offered, whose size is above the advertised `max_pixels`, or whose feature is withheld is
 left out. So two arms see the same jobs only while the worker offers the same thing on every pop. A
 setting that changes the offer (a pop claim, a large-model limiter) changes the traffic too.
-`whole_card_streak` serves its jobs in a fixed, repeating order instead. When the next job's model is not
-offered, the pop does not get a job and the order does not move on. Both arms therefore see the same
-sequence, and a withheld model costs its waiting time, as it would on the horde.
+`whole_card_streak` and `scripted` serve their jobs in a fixed, repeating order instead. When the next
+job's model is not offered, the pop does not get a job and the order does not move on. Both arms therefore
+see the same sequence, and a withheld model costs its waiting time, as it would on the horde.
 
 The streak mix's whole-card jobs take the `anchor.krea2` cell of the pricing corpus (8 steps, guidance 1,
 `er_sde` with the `simple` schedule), batch 1, no post-processing, cycling through 1024x1024, 832x1216,
@@ -772,7 +774,8 @@ the templates' own features. `--override key=value` layers on top, and is the A/
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--mix {production_replay,lora_storm,whole_card_streak}` | `production_replay` | Which traffic mix to sustain. |
+| `--mix {production_replay,lora_storm,whole_card_streak,scripted}` | `production_replay` | Which traffic mix to sustain. |
+| `--sequence-file PATH` | none | The JSON file that lists the jobs of the `scripted` mix. Required with `--mix scripted` and refused with any other mix. |
 | `--minutes N` | `20` | How long to sustain it. Short runs are noisy; prefer 20 minutes or more per arm. |
 | `--process-mode {fake,dry_run,real}` | `real` | Only `real` measures anything; `fake`/`dry_run` exercise the plumbing and export no stats. |
 | `--out DIR` | `benchmark_results/<ts>` | Run directory for `controller.log` and the `soak.json` manifest. |
@@ -781,8 +784,8 @@ the templates' own features. `--override key=value` layers on top, and is the A/
 | `--ignore-bridge-data` | off | Copy nothing from the worker config. The run uses the benchmark defaults plus any `--override`. |
 | `--override KEY=VALUE` | — | Set one config value for this run, over the worker config. Repeatable. Any `bridgeData.yaml` field is accepted, including ones outside the copied list. The value is read as a bool, `none`, an int, a float or a string, and the config model validates it. An unknown key is kept without effect and without a warning, so check the spelling. |
 | `--no-loras` | off | Remove every LoRA and textual-inversion reference from the mix. |
-| `--shared-lora REFERENCE` | synthetic pool | A downloadable LoRA reference for the pool the mix reuses across jobs (the cache-hit pool). Repeatable. Give at least 3. |
-| `--unique-lora REFERENCE` | synthetic pool | A downloadable LoRA reference for the pool the mix uses once each (the download-pressure pool). Repeatable. Give at least 8. `whole_card_streak` does not use it. |
+| `--shared-lora REFERENCE` | synthetic pool | A downloadable LoRA reference for the pool the mix reuses across jobs (the cache-hit pool). Repeatable. Give at least 3. `scripted` does not use it. |
+| `--unique-lora REFERENCE` | synthetic pool | A downloadable LoRA reference for the pool the mix uses once each (the download-pressure pool). Repeatable. Give at least 8. `whole_card_streak` and `scripted` do not use it. |
 | `--lora-is-version` | off | Read every LoRA reference as a CivitAI version id. |
 
 **LoRA reference forms.** A reference takes one of three forms, resolved by hordelib's
@@ -808,6 +811,9 @@ horde-benchmark soak --mix lora_storm --minutes 30 \
 horde-benchmark soak --mix whole_card_streak --minutes 20 --label streak-a --no-loras
 horde-benchmark soak --mix whole_card_streak --minutes 20 --label streak-a-loras \
   --lora-is-version --shared-lora <version id> --shared-lora <version id> --shared-lora <version id>
+
+# The jobs of a file, in the order of the file:
+horde-benchmark soak --mix scripted --sequence-file sequence.json --minutes 10 --label one-sdxl-break
 ```
 
 A run writes these files:
@@ -821,9 +827,9 @@ A run writes these files:
 
 The run root is the working directory, unless `HORDE_WORKER_RUN_ROOT` sets another one.
 
-**The LoRA caveat.** Every mix ships *synthetic* default LoRA and textual-inversion reference names, which
-exist only so a fake-mode run has something to mint. In a real-mode run they cannot resolve, so every
-LoRA-bearing job would measure the prefetch failure path instead of production cadence. Either supply
+**The LoRA caveat.** Every mix except `scripted` ships *synthetic* default LoRA and textual-inversion
+reference names, which exist only so a fake-mode run has something to mint. In a real-mode run they cannot resolve,
+so every LoRA-bearing job would measure the prefetch failure path instead of production cadence. Either supply
 resolvable references (`--shared-lora` / `--unique-lora`, at least 3 and 8 respectively, or at least 3
 `--shared-lora` for `whole_card_streak`) or pass
 `--no-loras`, which strips LoRA *and* textual-inversion references from every template while leaving the
@@ -840,7 +846,42 @@ would produce), and closes with the throughput headline: completed jobs, the sam
 that are the denoise time those jobs spent on the card, and the top non-sampling slot-duty buckets.
 **Kudos is not among them**: nothing priced this work, so an arm is compared on denoise seconds and on
 where the empty slot-seconds went. The `soak.json` manifest in the run directory records the label, the
-resolved bridge overrides, and the stats session id, which is the join from an arm back to its stats.
+resolved bridge overrides, and the stats session id, which is the join from an arm back to its stats. For the
+`scripted` mix it also records `sequence_file`, the full path of the file, and `sequence`, the `model`, `count` and
+`lora_count` of each element as served. With `--no-loras` every `lora_count` is 0. The manifest does not record an
+element's other fields, so keep the file with the run when two files differ only in those.
+
+#### The sequence file of the `scripted` mix
+
+The file is a JSON array. Each element describes one job with the fields of `CannedImageJobSpec`
+(`horde_worker_regen/benchmark/scenarios.py`), and a field left out takes its default in that class. State `model` in
+every element, since its default is `Deliberate`. `count` is how many times in a row the element is served, and
+its default is 1. The order starts again from the first element when it ends. This file serves three Krea2 jobs,
+one SDXL job, then five Krea2 jobs of which the first has a LoRA:
+
+```json
+[
+  {"model": "Krea2-Turbo_fp8", "width": 1024, "height": 1024, "steps": 8, "cfg_scale": 1.0,
+   "sampler_name": "er_sde", "scheduler": "simple", "count": 3},
+  {"model": "WAI-NSFW-illustrious-SDXL", "width": 1024, "height": 1024, "steps": 25},
+  {"model": "Krea2-Turbo_fp8", "width": 1024, "height": 1024, "steps": 8, "cfg_scale": 1.0,
+   "sampler_name": "er_sde", "scheduler": "simple", "lora_names": ["<version id>"], "lora_is_version": true},
+  {"model": "Krea2-Turbo_fp8", "width": 1024, "height": 1024, "steps": 8, "cfg_scale": 1.0,
+   "sampler_name": "er_sde", "scheduler": "simple", "count": 4}
+]
+```
+
+The file starts and ends with Krea2 jobs, so the five that end one pass run into the three that start the next.
+Each SDXL job is therefore followed by eight Krea2 jobs in a row, and only the first SDXL job has three before it.
+
+The LoRA references come from the file, so `--shared-lora` and `--unique-lora` are ignored with a warning.
+`--no-loras` removes the references of every element, and `--lora-is-version` marks all of them as version ids.
+An element can also set `lora_is_version` for its own references.
+
+The command exits with code 2 before it starts a worker when the file is missing, unreadable, not valid JSON,
+not an array or empty, and when an element does not validate, has a field that `CannedImageJobSpec` does not
+define, or has a `count` below 1. For an element, the message gives its position in the array, counting from 1.
+Model names are not checked at this point.
 
 ## `horde-log`
 
