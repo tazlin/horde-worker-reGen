@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from rich.table import Table
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widgets import Button, Label, Rule, Select, Static
@@ -91,6 +91,14 @@ class DashboardPreferencesView(Vertical):
             super().__init__()
             self.theme_name = theme_name
 
+    class LaunchChanged(Message):
+        """Posted when a launch preference is selected."""
+
+        def __init__(self, choice: str) -> None:
+            """Store the chosen terminal tab or browser dashboard."""
+            super().__init__()
+            self.choice = choice
+
     DEFAULT_CSS = """
     DashboardPreferencesView {
         height: auto;
@@ -120,12 +128,22 @@ class DashboardPreferencesView(Vertical):
     }
     """
 
-    def __init__(self, level: ExperienceLevel, density: DisplayDensity, theme_name: str) -> None:
+    def __init__(
+        self,
+        level: ExperienceLevel,
+        density: DisplayDensity,
+        theme_name: str,
+        *,
+        first_tab: str = "overview",
+        browser_dashboard: str | None = None,
+    ) -> None:
         """Render the controls pre-set to the persisted preferences."""
         super().__init__()
         self._level = level
         self._density = density
         self._theme_name = theme_name
+        self._first_tab = first_tab
+        self._browser_dashboard = browser_dashboard
 
     def compose(self) -> ComposeResult:
         """Lay out the level buttons and the density and theme selectors."""
@@ -146,6 +164,23 @@ class DashboardPreferencesView(Vertical):
         with Horizontal(classes="experience-choice"):
             yield Label("Theme")
             yield Select(_THEME_CHOICES, value=self._theme_name, id="experience-theme", allow_blank=False)
+        with Horizontal(classes="experience-choice"):
+            yield Label("First terminal tab")
+            yield Select(
+                (("Overview", "overview"), ("Live activity", "live")),
+                value=self._first_tab,
+                id="experience-first-tab",
+                allow_blank=False,
+            )
+        if self._browser_dashboard is not None:
+            with Horizontal(classes="experience-choice"):
+                yield Label("Browser opens")
+                yield Select(
+                    (("Browser dashboard", "native"), ("Terminal dashboard", "textual")),
+                    value=self._browser_dashboard,
+                    id="experience-browser",
+                    allow_blank=False,
+                )
 
     def on_mount(self) -> None:
         """Reflect the starting level."""
@@ -183,6 +218,9 @@ class DashboardPreferencesView(Vertical):
         elif event.select.id == "experience-theme":
             event.stop()
             self.post_message(self.ThemeChanged(str(event.value)))
+        elif event.select.id in ("experience-first-tab", "experience-browser"):
+            event.stop()
+            self.post_message(self.LaunchChanged(str(event.value)))
 
 
 class ExperienceIntroductionModal(ResponsiveModalScreen[ExperienceLevel | None]):
@@ -335,10 +373,28 @@ class HelpModal(ResponsiveModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         """Lay out the level explanation, then the complete shortcut list."""
-        with Vertical(id="help-dialog"):
+        with VerticalScroll(id="help-dialog"):
             yield Static(self._message(self._level), id="help-message")
             yield Static(self._shortcut_table(self._shortcuts), id="help-shortcuts")
+            yield Static(self._contributor_help(), id="help-contributing")
             yield Button("Close", id="help-close", variant="primary")
+
+    @staticmethod
+    def _contributor_help() -> Text:
+        """Answer common questions without sending the operator to a browser."""
+        return Text.assemble(
+            ("\nTaking a break\n", "bold"),
+            "F2 pauses new requests locally or resumes. Accepted requests finish. F3 stops the worker "
+            "and frees the graphics card after the current work finishes. Control has timed breaks and quiet hours. "
+            "M changes maintenance on the Horde, separately for each public worker name.\n\n",
+            ("Waiting for work\n", "bold"),
+            "Quiet periods are normal. Check Downloads for model files still arriving. A request or job is one "
+            "person's image, image processing or text task. Kudos are credits earned for delivering results.\n\n",
+            ("Getting help\n", "bold"),
+            "Check Diagnostics for known problems. Choose Support bundle on Logs or in Ctrl+P, or press "
+            "Ctrl+B, to make a redacted zip on this computer. "
+            "Check the zip before sharing it in #local-workers on the AI Horde Discord (discord.gg/3DxrhksKzn).",
+        )
 
     @staticmethod
     def _message(level: ExperienceLevel) -> Text:
@@ -350,9 +406,8 @@ class HelpModal(ResponsiveModalScreen[None]):
             ("Finding things\n", "bold"),
             (
                 "Ctrl+P opens the command palette, which lists every tab, every shortcut, and the "
-                "experience levels by name. The bar at the bottom shows as many shortcuts as fit, so a "
-                "narrow terminal shows only the first few. The palette and this list are always "
-                "complete.\n\n",
+                "experience levels by name. Scroll down for common questions and support. "
+                "Press Escape to close this guide.\n\n",
                 "grey70",
             ),
             ("Changing level\n", "bold"),

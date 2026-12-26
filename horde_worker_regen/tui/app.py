@@ -182,6 +182,44 @@ _CONFIG_TAB_ID = "tab-config"
 _DOWNLOADS_TAB_ID = "tab-downloads"
 _LIVE_TAB_ID = "tab-live"
 
+_READING_TABS = ("tab-live", "tab-stats", "tab-gpus", "tab-logs", "tab-insights")
+_READING_INTERVALS = (0, 3, 10, 30, 60)
+
+
+@dataclasses.dataclass
+class _ReadingSchedule:
+    """Control how often one tab renders readings, independently of supervisor and health updates."""
+
+    seconds: int = 0
+    frozen: bool = False
+    next_update: float = 0
+    snapshot: WorkerStateSnapshot | None = None
+    snapshot_age: float | None = None
+    presentation: tuple[OverviewViewMode, ExperienceLevel] | None = None
+
+    def due(self) -> bool:
+        """Consume a requested update or allow the next scheduled display update."""
+        now = time.monotonic()
+        if self.next_update and (self.frozen or now < self.next_update):
+            return False
+        self.next_update = now + self.seconds
+        return True
+
+    def redraw(
+        self,
+        snapshot: WorkerStateSnapshot | None,
+        age: float | None,
+        mode: OverviewViewMode,
+        level: ExperienceLevel,
+    ) -> bool:
+        """Keep the displayed sample through layout changes between scheduled readings."""
+        if self.due():
+            self.snapshot, self.snapshot_age = snapshot, age
+        elif self.presentation == (mode, level):
+            return False
+        self.presentation = mode, level
+        return True
+
 
 def _probe_installed_gpus() -> list[KnownGpu]:
     """Enumerate the installed accelerators out of process; empty under the test harness or on failure.
@@ -550,6 +588,12 @@ class HordeWorkerTUI(App[None]):
     """
 
     CSS = """
+    #readings-notice {
+        display: none;
+        height: 1;
+        color: $warning;
+        padding: 0 1;
+    }
     #status-bar {
         height: 1;
         padding: 0 1;
@@ -588,6 +632,10 @@ class HordeWorkerTUI(App[None]):
         ("f3", "start_stop_worker", "Start/Stop"),
         ("?", "show_help", "Help"),
         ("f2", "toggle_pause", "Pause/Resume"),
+        ("ctrl+b", "support_bundle", "Support bundle"),
+        ("f8", "freeze_readings", "Freeze/Resume readings"),
+        ("shift+f8", "refresh_readings", "Refresh readings now"),
+        ("f9", "cycle_reading_interval", "Reading interval"),
         # No ctrl+p entry: Textual's Footer already pins its own command-palette key, so declaring one
         # here renders it twice and spends a slot in a list that is already truncated on real terminals.
         ("f6", "cycle_view_mode", "View mode"),
@@ -682,6 +730,16 @@ class HordeWorkerTUI(App[None]):
         self._pending_setting: str | None = None
         self._experience_level = persisted_state.experience_level
         self._display_density = persisted_state.display_density
+        self._first_tab = persisted_state.terminal_first_tab
+        self._readings: dict[str, _ReadingSchedule] = {}
+        for tab in _READING_TABS:
+            seconds = persisted_state.terminal_refresh_seconds.get(tab, 0)
+            self._readings[tab] = _ReadingSchedule(seconds if seconds in _READING_INTERVALS else 0)
+        self._browser_dashboard = (
+            None
+            if remote_exposed or supervisor.mode is WorkerProcessMode.FAKE
+            else persisted_state.browser_dashboard or "textual"
+        )
         self._developer_warning_acknowledged = persisted_state.developer_warning_acknowledged
         # Owed to an installation that predates the levels; consumed once on mount so the Simple default
         # is announced rather than looking like the dashboard lost its detail.
@@ -705,7 +763,7 @@ class HordeWorkerTUI(App[None]):
         self._reveal_hidden_elements = False
         self._show_recent_work_ledger_jobs = True
         self._last_trend_config_state: tuple[str, bool | None] | None = None
-        self._last_main_tab = "tab-overview"
+        self._last_main_tab = f"tab-{self._first_tab}"
         self._allow_tab_switch_to: str | None = None
         self._config_leave_warning_suppressed = False
         # Optimistic intent for the "m" server-maintenance toggle, per logical worker: set to the desired
@@ -745,7 +803,8 @@ class HordeWorkerTUI(App[None]):
         """Lay out the header, status bar, tabbed views, and footer."""
         yield Header(show_clock=True)
         yield Static(id="status-bar")
-        with TabbedContent(initial="tab-overview", id="main-tabs"):
+        yield Static(id="readings-notice")
+        with TabbedContent(initial=f"tab-{self._first_tab}", id="main-tabs"):
             with TabPane("Overview", id="tab-overview"):
                 yield SimpleHomeView()
                 yield OverviewView()
@@ -780,13 +839,15 @@ class HordeWorkerTUI(App[None]):
                     "not need to read it to contribute.",
                     PRIMERS.get("Logs", ()),
                 )
-                yield LogsView()
+                yield LogsView(config_path=self._config_path, refresh_due=self._readings["tab-logs"].due)
             with TabPane("Config", id="tab-config"):
                 yield ConfigEditorView(
                     self._config_path,
                     experience_level=self._experience_level,
                     display_density=self._display_density,
                     theme_name=self._theme_name,
+                    first_tab=self._first_tab,
+                    browser_dashboard=self._browser_dashboard,
                     history_allowed=self._can_manage_settings_history,
                     live_settings=self._reported_settings,
                     remote_exposed=self._remote_exposed,
@@ -873,6 +934,7 @@ class HordeWorkerTUI(App[None]):
         if self._remote_exposed:
             self.screen.add_class(REMOTE_EXPOSED_CLASS)
         self._apply_experience_level(self._experience_level)
+        self._show_reading_schedule()
         with contextlib.suppress(NoMatches):
             self.query_one(ConfigEditorView).set_remembered_cards(self._known_gpus)
         # An installation that predates the levels answers the notice before anything else, so the choice
@@ -1263,13 +1325,21 @@ class HordeWorkerTUI(App[None]):
             )
             for primer in self.query(TabPrimer):
                 primer.update_view(snapshot, report)
-            self.query_one(SimpleActivityView).update_view(snapshot)
+            live = self._readings[_LIVE_TAB_ID]
+            if live.redraw(snapshot, snapshot_age, self._view_mode, self._experience_level):
+                self.query_one(SimpleActivityView).update_view(live.snapshot)
+                if live.snapshot is not None:
+                    self.query_one(LiveView).update_snapshot(
+                        live.snapshot, live.snapshot_age, detailed=self._view_mode is OverviewViewMode.DETAILS
+                    )
             self.query_one(SimpleModelStatusView).update_view(snapshot)
-            self.query_one(GpusView).update_view(
-                snapshot,
-                mode=self._view_mode,
-                simple=self._experience_level is ExperienceLevel.SIMPLE,
-            )
+            gpus = self._readings["tab-gpus"]
+            if gpus.redraw(snapshot, snapshot_age, self._view_mode, self._experience_level):
+                self.query_one(GpusView).update_view(
+                    gpus.snapshot,
+                    mode=self._view_mode,
+                    simple=self._experience_level is ExperienceLevel.SIMPLE,
+                )
             self.query_one(DownloadsView).update_view(snapshot, mode=self._view_mode)
             self.query_one(ControlView).update_view(
                 snapshot,
@@ -1290,13 +1360,9 @@ class HordeWorkerTUI(App[None]):
             config_editor.update_cards(snapshot.per_card if snapshot is not None else [])
             if snapshot is not None:
                 self._remember_live_cards(snapshot.per_card)
-                self.query_one(LiveView).update_snapshot(
-                    snapshot,
-                    snapshot_age,
-                    detailed=self._view_mode is OverviewViewMode.DETAILS,
-                )
-                self.query_one(InsightsView).update_snapshot(snapshot)
-                self.query_one(StatsView).update_snapshot(snapshot)
+                if self._readings["tab-insights"].due():
+                    self.query_one(InsightsView).update_snapshot(snapshot)
+            self.query_one(StatsView).update_snapshot(snapshot, render_readings=self._readings["tab-stats"].due())
             self.query_one(StatsView).update_maintenance_start(self._maintenance_started_at)
             self.query_one(DiagnosticsView).update_maintenance_start(self._maintenance_started_at)
             self.query_one(BenchmarkView).update_view(
@@ -1950,6 +2016,8 @@ class HordeWorkerTUI(App[None]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Withhold the operator-view actions in Simple so no shortcut is offered without a subject."""
+        if action in {"freeze_readings", "refresh_readings", "cycle_reading_interval"}:
+            return self._last_main_tab in _READING_TABS
         withheld = action in self._OPERATOR_VIEW_ACTIONS and self._experience_level is ExperienceLevel.SIMPLE
         return not withheld
 
@@ -2105,6 +2173,45 @@ class HordeWorkerTUI(App[None]):
         """Explain the dashboard at the level currently in effect, listing every shortcut."""
         self.push_screen(HelpModal(self._experience_level, self.keyboard_actions()))
 
+    def action_support_bundle(self) -> None:
+        """Make the Logs tab's redacted support bundle from any dashboard tab."""
+        self.query_one(LogsView).action_support_bundle()
+
+    def _show_reading_schedule(self) -> None:
+        """Label any held readings without displacing the live worker status."""
+        schedule = self._readings.get(self._last_main_tab)
+        notice = self.query_one("#readings-notice", Static)
+        notice.display = bool(schedule and (schedule.frozen or schedule.seconds))
+        if schedule and notice.display:
+            cadence = "Readings frozen" if schedule.frozen else f"Readings every {schedule.seconds}s"
+            notice.update(f"{cadence} · Refresh via Ctrl+P or Shift+F8 · Status stays live")
+
+    def action_freeze_readings(self) -> None:
+        """Freeze or resume readings on the current tab, leaving the worker alone."""
+        if schedule := self._readings.get(self._last_main_tab):
+            schedule.frozen = not schedule.frozen
+            if not schedule.frozen:
+                schedule.next_update = 0
+            self._show_reading_schedule()
+
+    def action_refresh_readings(self) -> None:
+        """Request one new reading even when automatic display updates are frozen."""
+        if schedule := self._readings.get(self._last_main_tab):
+            schedule.next_update = 0
+
+    def action_cycle_reading_interval(self) -> None:
+        """Change only this tab's automatic display interval."""
+        if schedule := self._readings.get(self._last_main_tab):
+            index = _READING_INTERVALS.index(schedule.seconds)
+            schedule.seconds = _READING_INTERVALS[(index + 1) % len(_READING_INTERVALS)]
+            schedule.frozen = False
+            schedule.next_update = 0
+            self._show_reading_schedule()
+            try:
+                self._app_state_store.set_terminal_refresh_seconds(self._last_main_tab, schedule.seconds)
+            except OSError:
+                self.notify("The interval changed for this session only.", severity="warning")
+
     def on_simple_home_view_start_stop_requested(self, message: SimpleHomeView.StartStopRequested) -> None:
         """Start or stop the worker from the Simple home action."""
         self.action_start_stop_worker()
@@ -2153,6 +2260,23 @@ class HordeWorkerTUI(App[None]):
     ) -> None:
         """Apply a theme chosen from the Config tab."""
         self.set_theme_name(message.theme_name)
+
+    def on_dashboard_preferences_view_launch_changed(self, message: DashboardPreferencesView.LaunchChanged) -> None:
+        """Persist only a changed preference. Select also emits its initial value during compose."""
+        choice = message.choice
+        try:
+            if choice in ("overview", "live") and choice != self._first_tab:
+                self._app_state_store.set_terminal_first_tab(choice)
+                self._first_tab = choice
+            elif choice in ("native", "textual") and self._browser_dashboard and choice != self._browser_dashboard:
+                self._app_state_store.set_browser_dashboard(choice)
+                self._browser_dashboard = choice
+            else:
+                return
+        except OSError as error:
+            self.notify(f"Could not save the launch preference. {error}", severity="error")
+            return
+        self.notify("Saved for the next launch.")
 
     def action_cycle_view_mode(self) -> None:
         """Cycle (and persist) the shared density mode: normal -> details -> thin, then refresh now.
@@ -2371,6 +2495,8 @@ class HordeWorkerTUI(App[None]):
         if message.tabbed_content.id != "main-tabs" or message.pane is None or message.pane.id is None:
             return
         new_tab = message.pane.id
+        self.call_after_refresh(self._show_reading_schedule)
+        self.call_after_refresh(self.refresh_bindings)
         if self._allow_tab_switch_to == new_tab:
             self._allow_tab_switch_to = None
             self._last_main_tab = new_tab

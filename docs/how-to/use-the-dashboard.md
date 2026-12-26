@@ -349,6 +349,10 @@ The Config tab's **Dashboard** page also chooses a theme (**Horde Dark**, **Hord
 **Terminal colours**, which follows your terminal's own 16-colour palette and suits low-colour or
 high-contrast setups) and a spacing density for the Advanced and Developer surfaces.
 
+**First terminal tab** opens the terminal dashboard on Overview or Live activity. **Browser opens**
+chooses the browser or terminal dashboard on the next local browser launch. The latter choice
+is available for real workers in local sessions. Neither preference needs a worker restart.
+
 ## The tabs
 
 | Tab | What it answers |
@@ -837,16 +841,25 @@ The bar at the bottom shows as many shortcuts as the terminal is wide enough to 
 always two keys away: `?` for help, or `Ctrl+P` for the command palette, which lists every tab and
 shortcut by name with its key beside it. Both stay visible at 80 columns.
 
+If your terminal intercepts a shortcut, open `Ctrl+P` and search for its action instead.
+For example, use **Refresh readings now** on a frozen tab or **Support bundle** from any tab.
+Changing the level or view mode keeps the same frozen readings on screen.
+
 | Key | Action |
 |-----|--------|
 | `F3` | Start or stop the worker without quitting |
-| `?` | Help for the level you are using, and the complete shortcut list |
+| `F2` | Pause or resume requests locally. Already accepted work finishes. |
+| `?` | Scroll through shortcuts and answers to common questions. Press Escape to close. |
+| `Ctrl+B` | Create a redacted support bundle on this computer. Review it before sharing. |
 | `Ctrl+P` | Command palette: jump to any tab, run any shortcut, or change level |
 | `F6` | Cycle dashboard density: normal, details, thin |
 | `C` | Open the customize-layout overlay for the Overview panels |
 | `H` | Reveal all hidden Overview panels (press again to re-hide) |
 | `J` | Collapse or show finished rows in the Work ledger |
 | `F7` | Pause or resume model downloads |
+| `F8` | Freeze or resume the readings on Live, Stats, GPUs, Insights or Logs |
+| `Shift+F8` | Refresh the readings once, even while frozen |
+| `F9` | Resume updates and cycle this tab's interval through 3, 10, 30, 60 seconds and live |
 | `F11` | Restart the worker process |
 | `M` | Toggle horde-side maintenance; with more than one role on, choose which worker (or all) |
 | `T` | Cycle the Overview trend window: 5m, 15m, 30m, 60m, 120m, All |

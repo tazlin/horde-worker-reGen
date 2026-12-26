@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -98,9 +99,13 @@ class LogsView(Vertical):
     }
     """The levels summarized in the detailed-view tally, in display order."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, config_path: Path = Path("bridgeData.yaml"), *, refresh_due: Callable[[], bool] = lambda: True
+    ) -> None:
         """Initialize follower and filter state."""
         super().__init__()
+        self._config_path = config_path
+        self._refresh_due = refresh_due
         self._follower: LogFollower | None = None
         self._current_path: Path | None = None
         self._grouped: dict[str, list[BridgeLog]] = {}
@@ -314,9 +319,11 @@ class LogsView(Vertical):
         in-flight guard prevents the recurring interval from stacking overlapping reads, and lines
         from a follower that was swapped out mid-read (a file switch) are discarded as stale.
         """
+        if self._poll_in_flight or not self._refresh_due():
+            return
         self._refresh(select_first=True)
         follower = self._follower
-        if follower is None or self._poll_in_flight:
+        if follower is None:
             return
         self._poll_in_flight = True
         try:
@@ -389,7 +396,7 @@ class LogsView(Vertical):
 
         out = Path(f"horde_support_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip")
         try:
-            result = build_support_bundle(default_log_dir(), out)
+            result = build_support_bundle(default_log_dir(), out, config_path=self._config_path)
         except Exception as error:  # noqa: BLE001 - report any failure to the operator, never crash the TUI
             self.app.call_from_thread(self._notify_bundle_error, error)
             return

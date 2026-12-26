@@ -507,6 +507,8 @@ class ConfigEditorView(Vertical):
         experience_level: ExperienceLevel = ExperienceLevel.SIMPLE,
         display_density: DisplayDensity = DisplayDensity.COMFORTABLE,
         theme_name: str = "horde-dark",
+        first_tab: str = "overview",
+        browser_dashboard: str | None = None,
         history_allowed: Callable[[], bool] = lambda: False,
         live_settings: Callable[[], dict[str, object]] = dict,
         remote_exposed: bool = False,
@@ -523,6 +525,8 @@ class ConfigEditorView(Vertical):
         self._experience_level = experience_level
         self._display_density = display_density
         self._theme_name = theme_name
+        self._first_tab = first_tab
+        self._browser_dashboard = browser_dashboard
         self._history_allowed = history_allowed
         self._live_settings = live_settings
         self._remote_exposed = remote_exposed
@@ -621,7 +625,13 @@ class ConfigEditorView(Vertical):
                 TabPane(_DASHBOARD_SUBTAB_LABEL, id=DASHBOARD_SUBTAB_ID),
                 VerticalScroll(classes="config-subtab-scroll"),
             ):
-                yield DashboardPreferencesView(self._experience_level, self._display_density, self._theme_name)
+                yield DashboardPreferencesView(
+                    self._experience_level,
+                    self._display_density,
+                    self._theme_name,
+                    first_tab=self._first_tab,
+                    browser_dashboard=self._browser_dashboard,
+                )
                 # The bind address the browser dashboard uses is a dashboard setting rather than a worker
                 # one, so it belongs on this page next to the other appearance/behaviour preferences. It
                 # lives in bridgeData.yaml (not the app state) so it is editable and reviewable as text.

@@ -881,7 +881,12 @@ file yields fresh state, so it cannot block startup) and writes are atomic. The
 module is dependency-light so it can be imported early in startup and by the TUI.
 Each targeted update holds a file lock from read through atomic replacement so browser and
 terminal sessions can change independent preferences concurrently. The `browser_dashboard`
-choice is independent of the experience level. See [browser launch options](../reference/cli.md#horde-worker-web-served-dashboard-host-control).
+choice is independent of the experience level. The terminal dashboard stores its starting tab in
+`terminal_first_tab` and per-tab display intervals in `terminal_refresh_seconds`. A freeze lasts
+only for this session. The supervisor, status bar and controls keep updating, including Stats export.
+Changing the experience level or using F6 redraws the held GPU and Live readings without
+advancing them to the latest snapshot.
+See [browser launch options](../reference/cli.md#horde-worker-web-served-dashboard-host-control).
 
 ## Assessment controls and application
 
