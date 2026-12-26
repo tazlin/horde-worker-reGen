@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 from textual.app import App, ComposeResult
-from textual.widgets import Collapsible, TabbedContent, TabPane
+from textual.widgets import Button, Collapsible, TabbedContent, TabPane
 
 from horde_worker_regen.app_state import (
     APP_STATE_SCHEMA_VERSION,
@@ -1004,6 +1004,7 @@ async def test_home_surfaces_an_abnormal_posture_and_stays_quiet_otherwise(tmp_p
         maintenance_mode=True,
         in_error_backoff=True,
         num_process_recoveries=3,
+        last_process_recovery_time=time.time() - 2,
     )
     async with app.run_test(size=(120, 40)) as pilot:
         app._tick()
@@ -1012,7 +1013,9 @@ async def test_home_surfaces_an_abnormal_posture_and_stays_quiet_otherwise(tmp_p
         abnormal_render = _screen_text(app)
         assert app.query_one("#simple-attention").display is True
 
-        fake.latest_snapshot = WorkerStateSnapshot(config=nominal)
+        fake.latest_snapshot = WorkerStateSnapshot(
+            config=nominal, num_process_recoveries=3, last_process_recovery_time=time.time() - 3600
+        )
         app._tick()
         for _ in range(4):
             await pilot.pause()
@@ -1210,8 +1213,8 @@ def test_the_idle_sentence_explains_every_workload_the_worker_serves() -> None:
 
     detail = home._idle_detail(snapshot)
 
-    assert "No image requests are waiting for your models." in detail
-    assert "No text requests are waiting for your model." in detail
+    assert "No image generation requests in progress." in detail
+    assert "No text requests in progress." in detail
 
 
 def test_a_download_the_worker_is_waiting_for_is_named() -> None:
@@ -1352,11 +1355,15 @@ async def test_the_home_screen_shows_the_posture_line_the_feed_and_the_idle_sent
         view.update_view(report, snapshot, is_alive=True, connected=True)
         await pilot.pause()
         rendered = _screen_text(app)
+        view.update_view(report, snapshot, is_alive=True, connected=False)
+        await pilot.pause()
+        assert "The worker may still be running" in _screen_text(app)
+        assert app.query_one("#simple-start-stop", Button).disabled
 
     assert "In contact with the worker" in rendered
     assert "last asked the horde 9s ago" in rendered
     assert "0 of 2 models loaded" in rendered
-    assert "No image requests are waiting for your models." in rendered
+    assert "No image generation requests in progress." in rendered
     assert "Finished an image request with Deliberate in 7s (+3.0 kudos)" in rendered
 
 

@@ -27,10 +27,12 @@ from horde_worker_regen.tui.health import (
     TEXT_GENERATION_CHECK_NAME,
     HealthCheck,
     HealthStatus,
+    HomeHelp,
     WorkerPhase,
     build_offline_checks,
     derive,
     gpu_duty_low_cards,
+    home_status,
     summarize_reduced_skips,
     summarize_skips,
 )
@@ -230,6 +232,104 @@ def test_paused_phase() -> None:
     )
     assert report.phase is WorkerPhase.PAUSED
     assert report.severity is HealthStatus.WARN
+
+
+def test_home_shows_accepted_requests_until_delivery_and_during_stop() -> None:
+    """A quiet inference lane can still have results to submit."""
+    snap = _snapshot(
+        processes=[_process("WAITING_FOR_JOB")],
+        jobs_in_hand=2,
+        jobs_pending_submit=2,
+        last_pop_no_jobs_available=True,
+    )
+    running = home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap)
+    assert running.detail == "Sending results back to AI Horde."
+    assert running.help_topic is None
+    stopping = home_status(derive(snap, SupervisorStatus.STOPPING, 0), snap)
+    assert "2 requests were left" in stopping.detail
+    assert "No new requests" in stopping.detail
+
+
+def test_home_handles_concurrent_roles_and_overlapping_image_counts() -> None:
+    """Inference belongs to both worker counters. Every outstanding non-image request is in progress."""
+    snap = _snapshot(jobs_in_hand=1, jobs_pending_inference=1, jobs_in_progress=1)
+    assert home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap).detail == "Generating images."
+    snap.jobs_in_progress = 0
+    assert home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap).detail == "Preparing to generate images."
+    snap.jobs_pending_inference = 0
+    snap.jobs_in_hand = snap.jobs_in_progress = 4
+    snap.text_jobs_in_flight = 1
+    snap.alchemy_forms_in_flight = snap.alchemy_forms_pending = snap.alchemy_forms_awaiting_submit = 1
+    assert snap.image_jobs_running == snap.image_jobs_waiting == 0
+    assert "images" not in home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap).detail
+    snap.jobs_in_progress = 5
+    snap.jobs_pending_inference = 3
+    assert snap.image_jobs_running == 1
+    assert snap.image_jobs_waiting == 2
+
+
+def test_home_distinguishes_automatic_cooldown_from_manual_pause() -> None:
+    """The resource and fault breakers both set this flag, and a manual pause can overlap either one."""
+    snap = _snapshot(maintenance_mode=True, self_throttle_paused=True)
+    status = home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap)
+    assert "automatically" in status.detail
+    assert status.help_topic is HomeHelp.DIAGNOSTICS
+    snap.supervisor_paused = True
+    report = derive(snap, SupervisorStatus.RUNNING, 0)
+    assert report.severity is HealthStatus.WARN
+    assert "both" in home_status(report, snap).detail
+
+
+def test_home_does_not_mistake_cumulative_wait_for_a_current_pause() -> None:
+    """A recent check for work outweighs the session total."""
+    snap = _snapshot(
+        processes=[_process("WAITING_FOR_JOB")], time_spent_no_jobs_available=1000, seconds_since_last_pop=1
+    )
+    report = derive(snap, SupervisorStatus.RUNNING, 0)
+    assert report.phase is WorkerPhase.READY
+    assert home_status(report, snap).help_topic is None
+
+
+def test_local_pause_is_quiet_and_distinct_from_horde_maintenance() -> None:
+    """A scheduled or manual pause means the user does not need to investigate."""
+    snap = _snapshot(supervisor_paused=True, maintenance_mode=True, jobs_in_hand=1)
+    report = derive(snap, SupervisorStatus.RUNNING, 0)
+    assert report.severity is HealthStatus.INFO
+    status = home_status(report, snap)
+    assert "1 request was left" in status.detail
+    assert status.help_topic is None
+    snap.worker_details_maintenance = True
+    held = home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap)
+    assert held.help_topic is HomeHelp.CONTROLS
+    assert "AI Horde" in held.detail
+
+
+def test_home_distinguishes_worker_and_horde_connection_problems() -> None:
+    """Promise automatic retries only during a reported backoff, and give stale readings priority."""
+    snap = _snapshot(user_info_failed=True, last_pop_no_jobs_available=True)
+    failed = home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap)
+    assert "account check failed" in failed.detail
+    snap.in_error_backoff = True
+    retry = home_status(derive(snap, SupervisorStatus.RUNNING, 0), snap)
+    assert "retry automatically" in retry.detail
+    assert retry.help_topic is HomeHelp.DIAGNOSTICS
+    stale = home_status(derive(snap, SupervisorStatus.RUNNING, 31), snap)
+    assert "No update received" in stale.detail
+    assert "retry" not in stale.detail
+
+
+def test_home_prioritises_an_error_over_an_empty_offer() -> None:
+    """A normal quiet period must never mask a failing subsystem."""
+    snap = _snapshot(
+        processes=[_process("WAITING_FOR_JOB")], lora_pops_blocked_by_disk=True, last_pop_no_jobs_available=True
+    )
+    snap.seconds_since_last_pop = 700
+    report = derive(snap, SupervisorStatus.RUNNING, 0)
+    assert report.phase is WorkerPhase.IDLE
+    assert report.severity is HealthStatus.ERROR
+    status = home_status(report, snap)
+    assert "attention" in status.headline
+    assert status.help_topic is HomeHelp.DIAGNOSTICS
 
 
 def test_warming_up_while_loading() -> None:

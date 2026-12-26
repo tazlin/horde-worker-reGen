@@ -1930,7 +1930,7 @@ class WorkerStateSnapshot(BaseModel):
     consecutive_failed_jobs: int = 0
     """How many jobs have failed back-to-back (resets on a success)."""
     seconds_since_last_pop: float | None = None
-    """Seconds since the worker last successfully popped a job (None if it never has)."""
+    """Seconds since a flow last asked for work, including empty replies (None before the first attempt)."""
     seconds_since_last_pop_per_workload: dict[WorkloadKind, float] = Field(default_factory=dict)
     """Seconds since each flow's own most recent pop; a flow that has not popped this session is absent.
 
@@ -2148,6 +2148,17 @@ class WorkerStateSnapshot(BaseModel):
 
     model_pool: ModelPoolSnapshot | None = None
     """Fixed model pool seats/bench/lane/demand-age/budget, or None when the pool is disabled."""
+
+    @property
+    def image_jobs_running(self) -> int:
+        """Image inference only. The combined count also includes all text jobs and held processing forms."""
+        forms = self.alchemy_forms_pending + self.alchemy_forms_in_flight + self.alchemy_forms_awaiting_submit
+        return max(0, self.jobs_in_progress - self.text_jobs_in_flight - forms)
+
+    @property
+    def image_jobs_waiting(self) -> int:
+        """Undispatched images. The tracker's pending count includes jobs already running inference."""
+        return max(0, self.jobs_pending_inference - self.image_jobs_running)
 
 
 class SupervisorCommand(enum.Enum):

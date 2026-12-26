@@ -15,6 +15,7 @@ import shutil
 from pathlib import Path
 
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
+    DownloadPhase,
     TextBackendDetail,
     WorkerFatalConfigError,
     WorkerStateSnapshot,
@@ -149,6 +150,162 @@ class HealthReport:
     """Whether the hero indicator should pulse/spin (work in progress or attention needed)."""
 
 
+class HomeHelp(enum.Enum):
+    """The most relevant explanation or remedy to offer alongside a volunteer's status."""
+
+    CONTROLS = enum.auto()
+    DOWNLOADS = enum.auto()
+    DIAGNOSTICS = enum.auto()
+    INSIGHTS = enum.auto()
+
+
+@dataclasses.dataclass(frozen=True)
+class HomeStatus:
+    """The same plain-language summary for browser Home and the terminal's Simple view."""
+
+    headline: str
+    detail: str
+    help_topic: HomeHelp | None = None
+
+
+def home_status(report: HealthReport, snapshot: WorkerStateSnapshot | None) -> HomeStatus:
+    """Explain the existing health verdict without imposing new timeouts or inferring a cause from silence."""
+    phase = report.phase
+    if phase is WorkerPhase.STOPPED:
+        return HomeStatus("Worker stopped", "Start contributing whenever you're ready.")
+    if phase is WorkerPhase.CRASHED:
+        # The worker supplies an exact remedy for non-retryable configuration errors.
+        return HomeStatus(report.headline, report.detail, HomeHelp.DIAGNOSTICS)
+    if phase is WorkerPhase.INITIALIZING:
+        return HomeStatus("Getting ready", "The first start can take several minutes.")
+    if phase is WorkerPhase.RESTARTING:
+        return HomeStatus("Restarting worker", "The worker will start again automatically.")
+    if phase is WorkerPhase.SHUTTING_DOWN:
+        if snapshot and snapshot.jobs_in_hand:
+            return HomeStatus("Finishing before stopping", _finishing_detail(snapshot))
+        return HomeStatus("Stopping worker", "Releasing this computer's resources can take a few minutes.")
+    if phase is WorkerPhase.UNRESPONSIVE:
+        return HomeStatus("Waiting for a worker update", report.detail, HomeHelp.DIAGNOSTICS)
+    if phase is WorkerPhase.DISCONNECTED:
+        if snapshot and snapshot.in_error_backoff:
+            return HomeStatus(
+                "Trying to reconnect to AI Horde",
+                "The worker will retry automatically. If this continues, check your internet connection.",
+                HomeHelp.DIAGNOSTICS,
+            )
+        return HomeStatus(
+            "Trouble reaching AI Horde",
+            "The last account check failed. If this continues, check your connection and account settings.",
+            HomeHelp.DIAGNOSTICS,
+        )
+    if snapshot is None:
+        return HomeStatus(report.headline, report.detail)
+    if phase is WorkerPhase.MAINTENANCE or (snapshot.worker_details_paused and phase is WorkerPhase.PAUSED):
+        if phase is WorkerPhase.MAINTENANCE and not _server_maintenance_active(snapshot):
+            return HomeStatus("Requesting maintenance", report.detail, HomeHelp.CONTROLS)
+        held = held_workers_phrase(snapshot) if phase is WorkerPhase.MAINTENANCE else ""
+        title = "Paused for maintenance" if phase is WorkerPhase.MAINTENANCE else "Paused by AI Horde"
+        return HomeStatus(
+            title,
+            f"AI Horde is holding new requests for {held or 'this worker'}. Check the reason before resuming.",
+            HomeHelp.CONTROLS,
+        )
+    if phase is WorkerPhase.PAUSED:
+        if snapshot.self_throttle_paused:
+            return HomeStatus("Paused after repeated failures", report.detail, HomeHelp.DIAGNOSTICS)
+        detail = _finishing_detail(snapshot) if snapshot.jobs_in_hand else "No new requests until the worker resumes."
+        return HomeStatus("Contributions paused", detail)
+    if phase is WorkerPhase.DEGRADED:
+        return _degraded_home_status(report, snapshot)
+    return _active_home_status(report, snapshot)
+
+
+def _finishing_detail(snapshot: WorkerStateSnapshot) -> str:
+    count = snapshot.jobs_in_hand
+    return f"No new requests. At the last update, {count:,} request{' was' if count == 1 else 's were'} left."
+
+
+def _degraded_home_status(report: HealthReport, snapshot: WorkerStateSnapshot) -> HomeStatus:
+    if snapshot.gpu_torch_incompatible:
+        title = "The worker can't use this graphics card"
+        detail = "Check which version of the worker supports this card before restarting."
+    elif snapshot.accelerator_unusable:
+        title = "The graphics driver isn't responding"
+        detail = "Check the graphics driver before starting the worker again."
+    elif snapshot.too_many_consecutive_failed_jobs:
+        title = "Several requests failed in a row"
+        detail = "The worker paused to recover. Check the recent errors before restarting."
+    elif held_image_intake(snapshot):
+        title = "Image generation isn't getting new requests"
+        detail = "Check what's preventing the worker from asking AI Horde for images."
+    elif wait := text_backend_wait(snapshot):
+        title = "Text generation isn't ready"
+        if wait.provision_error:
+            detail = "The worker couldn't obtain the text service. Check the download error in Diagnostics."
+        elif wait.credentials_refused:
+            detail = "The text service rejected the password. Check your text generation settings."
+        else:
+            detail = "Check whether the text service has started and loaded its model."
+    else:
+        return HomeStatus(report.headline, report.detail, HomeHelp.DIAGNOSTICS)
+    return HomeStatus(title, detail, HomeHelp.DIAGNOSTICS)
+
+
+def _active_home_status(report: HealthReport, snapshot: WorkerStateSnapshot) -> HomeStatus:
+    """Give accepted requests precedence over a quiet period or a background transfer."""
+    phase = report.phase
+    working = phase is WorkerPhase.SERVING or snapshot.jobs_in_hand > 0
+    if working:
+        title = "Working on community requests"
+        if snapshot.jobs_pending_submit and snapshot.jobs_pending_submit == snapshot.jobs_in_hand:
+            detail = "Sending results back to AI Horde."
+        elif snapshot.image_jobs_waiting and snapshot.image_jobs_waiting == snapshot.jobs_in_hand:
+            detail = "Preparing to generate images."
+        elif snapshot.text_jobs_in_flight and snapshot.text_jobs_in_flight == snapshot.jobs_in_hand:
+            detail = "Handling text requests."
+        elif snapshot.alchemy_forms_in_flight and snapshot.alchemy_forms_in_flight == snapshot.jobs_in_hand:
+            detail = "Processing images."
+        elif snapshot.image_jobs_running and snapshot.image_jobs_running == snapshot.jobs_in_hand:
+            detail = "Generating images."
+        else:
+            detail = "Each completed request counts when its result is delivered."
+    elif phase is WorkerPhase.WARMING_UP:
+        title = "Getting ready"
+        detail = "Preparing this computer to take requests. This can take a few minutes."
+    else:
+        title = "Waiting for requests"
+        detail = "The worker will start automatically when a matching request arrives."
+
+    downloads = snapshot.downloads
+    if downloads and (downloads.failures or downloads.error_message or downloads.phase is DownloadPhase.ERROR):
+        return HomeStatus(title, "Some files couldn't download. See Downloads for details.", HomeHelp.DOWNLOADS)
+    if downloads and (downloads.paused or downloads.phase is DownloadPhase.PAUSED):
+        return HomeStatus(title, "Downloads are paused. Resume them in Downloads.", HomeHelp.DOWNLOADS)
+    if any(check.status is HealthStatus.ERROR for check in report.checks):
+        return HomeStatus(
+            title if working else "Part of the worker needs attention",
+            "Some features may be unavailable. Check the details to see what's affected.",
+            HomeHelp.DIAGNOSTICS,
+        )
+    if (
+        downloads
+        and not working
+        and (downloads.active or downloads.current or downloads.phase is DownloadPhase.DOWNLOADING)
+    ):
+        if phase is WorkerPhase.WARMING_UP:
+            return HomeStatus("Downloading models", "Large files can take a while. You can check back later.")
+        return HomeStatus(title, "Models are downloading in the background.")
+    if working or phase is WorkerPhase.WARMING_UP:
+        return HomeStatus(title, detail)
+    if snapshot.last_pop_no_jobs_available:
+        return HomeStatus(
+            title, "AI Horde found no matching image requests on the last check. Quiet spells are normal."
+        )
+    if phase is WorkerPhase.IDLE:
+        return HomeStatus(title, "The worker hasn't checked for work recently.", HomeHelp.INSIGHTS)
+    return HomeStatus(title, detail)
+
+
 def derive(
     snapshot: WorkerStateSnapshot | None,
     supervisor_status: SupervisorStatus,
@@ -185,10 +342,10 @@ def _with_error_check_severity(report: HealthReport) -> HealthReport:
     """Return the report with its severity raised to ERROR while any of its checks failed.
 
     Applied to every check rather than the ones a phase happens to know about, so a check added later
-    cannot report a failure the headline contradicts. Only an OK severity is raised: a phase that already
-    judged the worker WARN or worse has chosen its own wording for what is wrong.
+    cannot report a failure the headline contradicts. A stale snapshot during teardown and offline preflight
+    findings do not change lifecycle notices.
     """
-    if report.severity is not HealthStatus.OK:
+    if report.phase not in (WorkerPhase.SERVING, WorkerPhase.WARMING_UP, WorkerPhase.READY, WorkerPhase.IDLE):
         return report
     if not any(check.status is HealthStatus.ERROR for check in report.checks):
         return report
@@ -240,7 +397,7 @@ def _derive_phase(
     if supervisor_status is SupervisorStatus.RESTARTING:
         return HealthReport(
             WorkerPhase.RESTARTING,
-            HealthStatus.WARN,
+            HealthStatus.INFO,
             "Restarting worker…",
             "Relaunching the worker. This is expected after a manual restart or an automatic recovery.",
             pre_flight,
@@ -344,9 +501,12 @@ def _derive_phase(
             False,
         )
     if snapshot.maintenance_mode or snapshot.worker_details_paused:
+        local_pause = snapshot.supervisor_paused and not (
+            snapshot.worker_details_paused or snapshot.self_throttle_paused
+        )
         return HealthReport(
             WorkerPhase.PAUSED,
-            HealthStatus.WARN,
+            HealthStatus.INFO if local_pause else HealthStatus.WARN,
             "Paused",
             _maintenance_detail(snapshot, optimistic_server_maintenance=optimistic_server_maintenance),
             checks,
@@ -385,14 +545,15 @@ def _derive_phase(
         return text_posture
 
     idle_for = snapshot.seconds_since_last_pop
-    if snapshot.time_spent_no_jobs_available > IDLE_SECONDS or (idle_for is not None and idle_for > IDLE_SECONDS):
+    # The empty-offer counter is cumulative. Only use it as a fallback without a clock for the last attempt.
+    if (idle_for if idle_for is not None else snapshot.time_spent_no_jobs_available) > IDLE_SECONDS:
         return HealthReport(
             WorkerPhase.IDLE,
             HealthStatus.INFO,
             "Idle, waiting for work",
-            "Recent offers found no matching jobs. Offering more models or raising max_power can help."
+            "Recent offers found no matching jobs. The worker will keep checking."
             if snapshot.last_pop_no_jobs_available
-            else "No recent evidence of matching demand. Check intake gates and API connectivity.",
+            else "No recent check for work. Check intake gates and API connectivity.",
             checks,
             False,
         )
@@ -568,10 +729,9 @@ def _maintenance_detail(
             f"{note_on_maintenance}"
         )
     if snapshot.self_throttle_paused:
-        return (
-            "The worker paused itself to avoid using too many system resources. It will resume popping "
-            "automatically once jobs make some progress."
-        )
+        if snapshot.supervisor_paused:
+            return "New requests must wait for both the automatic cooldown and the local pause to end."
+        return "The worker will try again automatically after a cooldown. If this repeats, check Diagnostics."
     return "Not popping new jobs (locally paused). In-flight jobs will finish."
 
 

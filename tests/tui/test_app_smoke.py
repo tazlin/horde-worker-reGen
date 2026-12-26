@@ -267,6 +267,39 @@ async def test_reset_trends_clears_all_display_buffers(tmp_path: Path) -> None:
         assert not overview._gpu_duty_history
 
 
+async def test_control_schedule_and_temporary_image_cap(tmp_path: Path) -> None:
+    """An owning terminal can set and remove independent pauses and adjust image concurrency."""
+    store = AppStateStore(tmp_path / "state.json")
+    store.record_onboarding_choice(OnboardingChoice.DECLINED)
+    fake = FakeSupervisor(alive=True)
+    fake.latest_snapshot = WorkerStateSnapshot(
+        session_start_time=time.time(),
+        config=WorkerConfigSummary(
+            dreamer_name="Control", worker_version="test", max_threads=1, max_threads_ceiling=3
+        ),
+    )
+    fake.last_liveness_wall_time = time.time()
+    app = HordeWorkerTUI(fake, app_state_store=store)
+    async with app.run_test(size=(120, 48)) as pilot:
+        app.query_one("#main-tabs", TabbedContent).active = "tab-control"
+        app._tick()
+        await pilot.pause()
+        await pilot.click("#quiet-set")
+        await pilot.click("#break-set")
+        app._tick()
+        await pilot.pause()
+        assert fake.pause_calls == 1
+        assert not app.query_one("#quiet-clear", Button).disabled
+        await pilot.click("#quiet-clear")
+        await pilot.click("#break-clear")
+        app.query_one("#image-limit", Input).value = "2"
+        await pilot.click("#image-limit-set")
+        app._tick()
+        await pilot.pause()
+        assert fake.resume_calls == 1
+        assert fake.set_concurrency_calls == [(None, 2)]
+
+
 async def test_control_tab_forwards_relegated_controls(tmp_path: Path) -> None:
     """The Control tab owns local pause, auto-start, and horde-maintenance controls."""
     store = AppStateStore(tmp_path / ".horde_worker_regen" / "state.json")

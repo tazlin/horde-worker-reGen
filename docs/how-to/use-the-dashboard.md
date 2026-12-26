@@ -89,18 +89,37 @@ shows a notice, and the figures on screen are the last ones received. Closing th
 
 ### Schedule a break or limit image jobs
 
-Open **Schedule**. Pause new work for 1 to 1,440 minutes, or set quiet hours that repeat every day by
-the clock of the computer the worker runs on. Quiet hours may end after midnight.
+Open **Schedule** in the browser or **Control** in the terminal. A timed break pauses new work for
+1 to 1,440 minutes while accepted requests finish. Quiet hours repeat every day on the worker computer's
+clock and may cross midnight. For example, a one-hour break at 9:30 pm and quiet hours from 10 pm
+to 7 am leave the worker paused until 7 am.
 
-A new break or schedule replaces the one before it, and pressing Pause or Resume yourself cancels it.
-The schedule survives closing the browser and is cleared when the worker's launcher exits. It only
-resumes a worker that it paused. It does not start a stopped worker, and it does not change
-maintenance mode on the horde.
+- **End timed break** keeps quiet hours in place. Removing quiet hours keeps the timer.
+- **Pause** takes over until you resume. **Resume** cancels the timer and skips the current quiet
+  period. Tomorrow's quiet hours stay scheduled.
+- Closing a browser tab leaves both in effect. A break expires when the worker host or standalone
+  terminal exits. Real dashboard launches remember quiet hours. Simulations keep them in memory.
+- Scheduling only resumes a worker it paused and never starts a stopped worker. An automatic resume
+  leaves Horde maintenance alone.
 
-For a running image worker, **Light** runs one image job at a time, **Balanced** uses half the
-available slots rounded up, **Everything** uses all of them, and **A number I choose** sets a limit
-within that range. The limit lasts until the worker restarts or re-reads its settings. It does not
-limit power use and does not detect whether someone is using the computer.
+Under **Automatic pauses** you can pause while on battery power or while selected applications
+run. Enter up to 12 executable names such as `game.exe`, separated by commas. Windows can also
+wait until your login session has been idle for the number of minutes you choose. Enter 0 to disable
+the idle rule. The controls refer to the computer running the worker, even from a phone.
+
+These checks are off initially. The dashboard host or standalone terminal checks enabled rules
+about every five seconds while the worker runs. Existing requests finish. New requests resume
+when every pause condition clears. If a check fails the worker pauses. A computer without a battery
+can keep working on mains power. **Resume** skips current conditions until
+they clear. Future occurrences still pause the worker. Other dashboard operators can see the
+configured names and pause reasons. The dashboard does not send a list of running applications.
+These rules apply to dashboard launches, including the terminal dashboard. A headless launch
+does not run the dashboard scheduler.
+
+For a running image worker, set the number of simultaneous image jobs between one and the displayed
+maximum. The browser also offers half the available slots rounded up, or all slots. This temporary
+limit lasts until the worker restarts or re-reads its settings. One job can still use a whole graphics
+card. This setting does not limit power use.
 
 ### Edit settings in the browser
 
@@ -302,7 +321,7 @@ baseline within a couple of minutes. Below it are the requests in flight with th
 **Recent** card.
 
 With nothing in flight, the card that would show progress says what each workload the worker serves is
-waiting for, one sentence each: no image requests waiting for your models, a text backend starting (with
+waiting for, one sentence each: no image requests in progress, a text backend starting (with
 roughly how long that took last time, once one start has been measured), the download it is waiting for
 named, or, once, that maintenance is holding requests back.
 

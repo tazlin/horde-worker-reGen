@@ -836,7 +836,7 @@ percentage.
 
 The attention card follows the inverse convention to the rest of the view: it renders
 only for a health finding or a posture that explains a running worker earning nothing
-(maintenance, pop backoff, processes restarted during the session), and is absent
+(maintenance, pop backoff, processes restarted recently), and is absent
 otherwise, so its presence is the signal and a nominal worker pays no visual cost for
 it.
 

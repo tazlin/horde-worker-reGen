@@ -58,6 +58,7 @@ from horde_worker_regen.run_worker import WorkerLaunchOptions
 from horde_worker_regen.runtime_version import runtime_version
 from horde_worker_regen.tui import socket_protocol as sp
 from horde_worker_regen.tui.attach import AttachedWorkerSupervisor, SupervisorLike
+from horde_worker_regen.tui.availability import Availability
 from horde_worker_regen.tui.benchmark_launcher import (
     BenchmarkOptions,
     BenchmarkSupervisor,
@@ -586,6 +587,7 @@ class HordeWorkerTUI(App[None]):
     BINDINGS = [
         ("f3", "start_stop_worker", "Start/Stop"),
         ("?", "show_help", "Help"),
+        ("f2", "toggle_pause", "Pause/Resume"),
         # No ctrl+p entry: Textual's Footer already pins its own command-palette key, so declaring one
         # here renders it twice and spends a slot in a list that is already truncated on real terminals.
         ("f6", "cycle_view_mode", "View mode"),
@@ -635,6 +637,12 @@ class HordeWorkerTUI(App[None]):
         self._config_path = config_path
         self._practice_setup: tempfile.TemporaryDirectory[str] | None = None
         self._app_state_store = app_state_store if app_state_store is not None else AppStateStore()
+        # An attached viewer must never run a second scheduler or save preferences on the viewer machine.
+        self._availability = (
+            None
+            if isinstance(supervisor, AttachedWorkerSupervisor)
+            else Availability.load(self._app_state_store if supervisor.mode is WorkerProcessMode.REAL else None)
+        )
         self._load_config_from_env_vars = load_config_from_env_vars
         # Set when this session is served on an address other than loopback, so anyone on the network can
         # reach it. Stamped onto the Screen so the stylesheet can withhold the credential fields.
@@ -1156,6 +1164,8 @@ class HordeWorkerTUI(App[None]):
     def _tick(self) -> None:
         """Drain worker state, restart on crash, derive health, and refresh the data views."""
         self._supervisor.tick()
+        if self._availability:
+            self._availability.tick(self._supervisor, time.time())
         self._benchmark_supervisor.tick()
         if self._graceful_quit_in_progress and not self._supervisor.is_alive():
             # Cooperative shutdown is complete. Exit from the same UI thread that owns tick/lifecycle state;
@@ -1237,9 +1247,13 @@ class HordeWorkerTUI(App[None]):
             setup_allowed = self._setup_allowed(demo=self._supervisor.mode is WorkerProcessMode.FAKE)
             simple_home.query_one("#simple-setup-action", Button).disabled = not setup_allowed
             simple_home.set_setup_required(setup_allowed and self._refresh_setup_required())
+            availability = self._schedule_status()
             simple_home.update_view(
                 report,
                 snapshot,
+                pause_reason=str(availability.get("reason") or "")
+                if availability and availability.get("owned")
+                else "",
                 is_alive=self._supervisor.is_alive(),
                 connected=self._worker_in_contact(self._supervisor),
             )
@@ -1259,6 +1273,7 @@ class HordeWorkerTUI(App[None]):
                 is_alive=self._supervisor.is_alive(),
                 restart_attempts=self._supervisor.restart_attempts,
                 auto_start=self._auto_start_enabled(),
+                availability=availability,
             )
             self._update_downloads_tab_label(snapshot)
             self.query_one(LogsView).set_view_mode(self._view_mode)
@@ -1400,6 +1415,25 @@ class HordeWorkerTUI(App[None]):
         if isinstance(self._supervisor, AttachedWorkerSupervisor):
             return self._supervisor.can_edit_config(self._config_path)
         return True
+
+    def _schedule_status(self) -> dict[str, object] | None:
+        if isinstance(self._supervisor, AttachedWorkerSupervisor):
+            return self._supervisor.availability if self._supervisor.connected else None
+        return self._availability.status(time.time()) if self._availability else None
+
+    def on_control_view_schedule_requested(self, message: ControlView.ScheduleRequested) -> None:
+        """Route timer edits to the worker owner, including when attached from a remote terminal."""
+        if isinstance(self._supervisor, AttachedWorkerSupervisor):
+            if not self._supervisor.request_availability(message.request.model_dump(exclude_defaults=True)):
+                self.notify("Could not reach the worker host.", severity="error")
+        elif self._availability:
+            self._availability.configure(message.request, time.time(), self._supervisor)
+            self._tick()
+
+    def on_control_view_limit_requested(self, message: ControlView.LimitRequested) -> None:
+        """Send a temporary image request cap within the running worker's provisioned capacity."""
+        if not self._supervisor.request_set_concurrency(target_threads=message.threads):
+            self.notify("Could not send the image limit.", severity="error")
 
     def on_control_view_toggle_pause_requested(self, _message: ControlView.TogglePauseRequested) -> None:
         """Forward the Control tab's local pause/resume request."""
@@ -2173,12 +2207,14 @@ class HordeWorkerTUI(App[None]):
         # Read supervisor_paused directly: it is the flag the local pause control changes. Using the aggregate
         # maintenance_mode here would latch permanently when the horde forces maintenance, because
         # that flag (last_pop_maintenance_mode) is not cleared by RESUME - only a successful pop clears it.
-        if snapshot is not None and snapshot.supervisor_paused:
-            self._supervisor.request_resume()
-            self.notify("Resume requested.")
-        else:
-            self._supervisor.request_pause()
-            self.notify("Pause requested (in-flight jobs will finish).")
+        resume = snapshot is not None and snapshot.supervisor_paused
+        accepted = self._supervisor.request_resume() if resume else self._supervisor.request_pause()
+        if not accepted:
+            self.notify("Could not send the request. Check that the worker is running.", severity="warning")
+            return
+        if self._availability:
+            self._availability.manual(time.time(), self._supervisor, resume=resume)
+        self.notify("Resume requested." if resume else "Pause requested. Current requests will finish.")
 
     def action_toggle_server_maintenance(self) -> None:
         """Toggle a logical worker's server-side (horde) maintenance flag via the horde API.
@@ -2656,7 +2692,8 @@ class HordeWorkerTUI(App[None]):
         GPU contexts to actually go away. Any step exceeding its budget returns False so the caller falls back
         to a hard stop: the GPU must be free before the benchmark can use it.
         """
-        self._supervisor.request_drain()
+        if self._supervisor.request_drain() and self._availability:
+            self._availability.manual(time.time(), self._supervisor, resume=False)
         if not self._wait_for_worker(
             lambda snapshot: snapshot.jobs_in_progress == 0 and snapshot.jobs_pending_inference == 0,
             timeout=_BENCHMARK_DRAIN_TIMEOUT_SECONDS,

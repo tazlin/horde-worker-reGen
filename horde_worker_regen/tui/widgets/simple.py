@@ -51,7 +51,9 @@ from horde_worker_regen.tui.health import (
     TEXT_GENERATION_CHECK_NAME,
     HealthReport,
     HealthStatus,
+    HomeStatus,
     WorkerPhase,
+    home_status,
 )
 from horde_worker_regen.tui.trends import fixed_counter_deltas, fixed_ratio_deltas
 
@@ -62,23 +64,6 @@ if TYPE_CHECKING:
         WorkerConfigSummary,
         WorkerStateSnapshot,
     )
-
-_PHASE_WORDS: dict[WorkerPhase, str] = {
-    WorkerPhase.STOPPED: "Not contributing",
-    WorkerPhase.CRASHED: "The worker stopped unexpectedly",
-    WorkerPhase.RESTARTING: "Restarting",
-    WorkerPhase.INITIALIZING: "Starting up",
-    WorkerPhase.WARMING_UP: "Getting models ready",
-    WorkerPhase.SERVING: "Working on community requests",
-    WorkerPhase.READY: "Ready for requests",
-    WorkerPhase.IDLE: "Waiting for the next request",
-    WorkerPhase.MAINTENANCE: "Paused for maintenance",
-    WorkerPhase.PAUSED: "Paused",
-    WorkerPhase.SHUTTING_DOWN: "Finishing current work",
-    WorkerPhase.DEGRADED: "Something needs attention",
-    WorkerPhase.DISCONNECTED: "Cannot reach the AI Horde",
-    WorkerPhase.UNRESPONSIVE: "The worker has stopped responding",
-}
 
 _WORKING_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 """Frames for the working indicator; advanced by measured progress, never by wall-clock alone."""
@@ -320,12 +305,7 @@ def _text_backend_row(snapshot: WorkerStateSnapshot) -> ProcessSnapshot | None:
 
 
 def _posture_words(snapshot: WorkerStateSnapshot | None, *, connected: bool) -> str:
-    """State this dashboard's contact with the worker, when it last asked for work, and what is loaded.
-
-    Unconditional, unlike the attention card: a contributor watching a worker that earns nothing needs the
-    three facts that separate "nothing to do" from "not asking" and "nothing loaded to serve with", and a
-    line that appears only when something is wrong cannot be checked against a healthy worker.
-    """
+    """Show contact, the latest check for work across all workloads and what is loaded."""
     parts = ["In contact with the worker" if connected else "Not in contact with the worker"]
     if snapshot is None:
         return parts[0]
@@ -626,7 +606,7 @@ def _demand_limited(snapshot: WorkerStateSnapshot, _report: HealthReport) -> str
         return None
     return (
         f"The horde had no matching work for {human_duration(snapshot.time_spent_no_jobs_available)} of "
-        f"this session ({share * 100:.0f}%). Offering more models or raising max_power can shorten that."
+        f"this session ({share * 100:.0f}%). Demand can vary throughout the day."
     )
 
 
@@ -868,6 +848,7 @@ class SimpleHomeView(VerticalScroll):
         *,
         is_alive: bool,
         connected: bool = True,
+        pause_reason: str = "",
     ) -> None:
         """Refresh every card from one frame of worker state.
 
@@ -878,12 +859,13 @@ class SimpleHomeView(VerticalScroll):
         self._liveness.update(snapshot, is_alive=is_alive)
         self._record_trend(snapshot)
         self._record_events(snapshot)
-        self._render_status(report, snapshot, is_alive=is_alive, connected=connected)
+        self._render_status(report, snapshot, is_alive=is_alive, connected=connected, pause_reason=pause_reason)
         self._render_headlines(snapshot)
-        self._render_current(snapshot, is_alive=is_alive)
+        self._render_current(snapshot, is_alive=is_alive, connected=connected)
         self._render_attention(report, snapshot)
         self._render_ticker()
         action = self.query_one("#simple-start-stop", Button)
+        action.disabled = not connected
         action.label = "Stop contributing" if is_alive else "Start contributing"
         action.variant = "warning" if is_alive else "success"
 
@@ -990,6 +972,7 @@ class SimpleHomeView(VerticalScroll):
         *,
         is_alive: bool,
         connected: bool,
+        pause_reason: str = "",
     ) -> None:
         """Render the headline phase with the liveness marker beside it, over who this worker is.
 
@@ -997,16 +980,29 @@ class SimpleHomeView(VerticalScroll):
         the terminal it is designed for, and a further card would push the action buttons off the bottom
         of it.
         """
-        concerning = report.severity >= HealthStatus.WARN
+        concerning = not connected or report.severity >= HealthStatus.WARN
         marker = self._liveness.marker(
             snapshot,
             is_alive=is_alive,
             concerning=concerning,
         )
-        phase = _PHASE_WORDS.get(report.phase, report.headline)
-        style = "bold red" if report.severity >= HealthStatus.ERROR else "bold green"
-        body = Text.assemble(marker, ("  ", ""), (f"{phase}\n", style), (report.detail, "grey70"))
-        body.append(f"\n{_posture_words(snapshot, connected=connected)}", "grey70")
+        status = home_status(report, snapshot)
+        style = {
+            HealthStatus.OK: "bold green",
+            HealthStatus.INFO: "bold grey70",
+            HealthStatus.WARN: "bold yellow",
+            HealthStatus.ERROR: "bold red",
+        }[report.severity]
+        if not connected:
+            status = HomeStatus(
+                "Waiting to reconnect", "The worker may still be running. Figures are from its last update."
+            )
+            style = "bold yellow"
+        body = Text.assemble(marker, ("  ", ""), (f"{status.headline}\n", style), (status.detail, "grey70"))
+        if connected and pause_reason and snapshot and snapshot.supervisor_paused:
+            body.append(f"\n{pause_reason} F2 skips current pauses.", "grey70")
+        else:
+            body.append(f"\n{_posture_words(snapshot, connected=connected)}", "grey70")
         if snapshot is not None:
             uptime = time.time() - snapshot.session_start_time if snapshot.session_start_time else 0.0
             body.append(f"\n{_identity_words(snapshot.config, uptime=uptime)}", "grey62")
@@ -1039,7 +1035,7 @@ class SimpleHomeView(VerticalScroll):
             ),
         )
 
-    def _render_current(self, snapshot: WorkerStateSnapshot | None, *, is_alive: bool) -> None:
+    def _render_current(self, snapshot: WorkerStateSnapshot | None, *, is_alive: bool, connected: bool) -> None:
         """Render a real progress bar per request in flight, image and text alike.
 
         A text generation has no process of its own, so its rows come from the work ledger rather than
@@ -1047,6 +1043,9 @@ class SimpleHomeView(VerticalScroll):
         what their machine is doing, not which subsystem is doing it.
         """
         card = self.query_one("#simple-current", Static)
+        if not connected:
+            card.update(titled("Right now", Text("Waiting for an update.", "grey70")))
+            return
         if snapshot is None or not is_alive:
             card.update(titled("Right now", Text("Nothing running yet.", "grey70")))
             return
@@ -1082,14 +1081,18 @@ class SimpleHomeView(VerticalScroll):
         one of them, which leaves the other flow unexplained. Maintenance is the exception: it holds every
         flow's pops, so it is said once instead of per workload.
         """
+        if snapshot.supervisor_paused or snapshot.self_throttle_paused:
+            return "New requests are paused."
         if snapshot.maintenance_mode:
             return "Maintenance is holding requests back."
+        if snapshot.jobs_in_hand and not snapshot.image_jobs_waiting:
+            return f"Requests still in progress: {snapshot.jobs_in_hand:,}."
         config = snapshot.config
         sentences: list[str] = []
         if config.dreamer:
             sentences.append(self._idle_image_words(snapshot))
         if config.alchemist:
-            sentences.append("No alchemy requests are waiting.")
+            sentences.append("No image processing requests in progress.")
         if config.scribe:
             sentences.append(self._idle_text_words(snapshot))
         if not sentences:
@@ -1104,7 +1107,7 @@ class SimpleHomeView(VerticalScroll):
         download is never described as one in progress, and names the file in flight where the subsystem
         reports one: "downloading" for an hour says nothing about whether it is progressing.
         """
-        pending = snapshot.jobs_pending_inference
+        pending = snapshot.image_jobs_waiting
         if pending:
             return f"Preparing {pending} request{'s' if pending != 1 else ''}."
         downloads = snapshot.downloads
@@ -1114,7 +1117,7 @@ class SimpleHomeView(VerticalScroll):
             detail = _DOWNLOAD_PHASE_DETAIL.get(downloads.phase)
             if detail is not None:
                 return detail
-        return "No image requests are waiting for your models."
+        return "No image generation requests in progress."
 
     def _idle_text_words(self, snapshot: WorkerStateSnapshot) -> str:
         """Say what text generation is waiting for: its backend to come up, or the horde.
@@ -1124,7 +1127,7 @@ class SimpleHomeView(VerticalScroll):
         says so rather than naming a number nothing supports.
         """
         if snapshot.text_backend_ready:
-            return "No text requests are waiting for your model."
+            return "No text requests in progress."
         if self._backend_ready_seconds is None:
             return "The text backend is starting."
         return f"The text backend is starting, ready in about {self._backend_ready_seconds:.0f} s."
@@ -1132,10 +1135,8 @@ class SimpleHomeView(VerticalScroll):
     def _render_attention(self, report: HealthReport, snapshot: WorkerStateSnapshot | None) -> None:
         """Show what is off-nominal, and nothing at all while everything is.
 
-        Alongside the first concerning health check this includes the postures that explain a worker which
-        is running and yet earning nothing: maintenance and pop backoff both stop new work arriving, and
-        an absorbed process restart says the totals were interrupted. A nominal worker adds no line here,
-        so the card's presence is itself the signal.
+        An intentional local pause and old recoveries need no warning. The health checklist ages out
+        recoveries, so the Simple view uses the same decision.
 
         The two text postures are reworded from the health report's own findings rather than decided
         again here, so Simple and the rest of the dashboard cannot disagree about whether a scribe is in
@@ -1143,15 +1144,23 @@ class SimpleHomeView(VerticalScroll):
         scribe worker whose backend never started has nothing else to say, and a dreamer-and-scribe one
         would otherwise lose the text finding to any image one.
         """
-        lines = [check.detail for check in report.checks if check.status >= HealthStatus.WARN][:1]
+        worst = max(report.checks, key=lambda check: check.status, default=None)
+        reworded = set(_TEXT_POSTURE_WORDS)
+        if snapshot:
+            reworded.add("Processes")
+            if snapshot.in_error_backoff and not snapshot.user_info_failed:
+                reworded.add("API")
+        lines = [worst.detail] if worst and worst.status >= HealthStatus.WARN and worst.name not in reworded else []
         lines.extend(_text_posture_words(report))
         if snapshot is not None:
-            if snapshot.maintenance_mode:
+            if snapshot.self_throttle_paused:
+                lines.append("Check Diagnostics for recent failures if the worker keeps pausing.")
+            elif snapshot.maintenance_mode and not snapshot.supervisor_paused:
                 lines.append("Paused for maintenance, so no new requests are being taken.")
             if snapshot.in_error_backoff:
                 lines.append("Waiting before asking for work again, after repeated trouble reaching the horde.")
-            recoveries = snapshot.num_process_recoveries
-            if recoveries:
+            if any(check.name == "Processes" and check.status is HealthStatus.WARN for check in report.checks):
+                recoveries = snapshot.num_process_recoveries
                 plural = "es" if recoveries != 1 else ""
                 lines.append(f"Restarted {recoveries:,} stuck worker process{plural} this session.")
         card = self.query_one("#simple-attention", Static)

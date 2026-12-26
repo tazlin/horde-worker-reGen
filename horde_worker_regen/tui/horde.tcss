@@ -172,6 +172,13 @@ Screen.-phone SelectionList > .option-list--option {
 
 /* Action rows sized for a desktop must not silently paint controls beyond a phone viewport. The
    marker is shared by every tab-level toolbar so new actions inherit the same safe stacking rule. */
+Screen.-narrow ControlView #control-actions {
+    layout: grid;
+    grid-size: 3;
+    grid-columns: 1fr 1fr 1fr;
+    grid-rows: 4;
+}
+
 Screen.-phone .responsive-toolbar {
     layout: grid;
     grid-size: 2;

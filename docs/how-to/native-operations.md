@@ -49,6 +49,10 @@ work, because demand and the models offered both change the result. See
 
 ## Run the worker and its downloads
 
+Use [Schedule](use-the-dashboard.md#schedule-a-break-or-limit-image-jobs) for timed breaks, recurring
+quiet hours and temporary image limits. Ending a break keeps quiet hours in place. **Resume** skips
+the current quiet period and ends the timer. The terminal dashboard offers these actions on **Control**.
+
 **Controls** has the same **Start contributing**, **Pause** and **Stop worker** as Home, and adds:
 
 - **Restart**, which also applies settings marked "restart required".
