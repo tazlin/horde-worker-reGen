@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import enum
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,7 @@ from horde_worker_regen.app_state import (
     KnownGpuInventory,
     OverviewViewMode,
 )
+from horde_worker_regen.dashboard import configuration, history
 from horde_worker_regen.dashboard.configuration import custom_model_draft
 from horde_worker_regen.tui.config_form import (
     CONFIG_FIELDS,
@@ -74,6 +76,7 @@ from horde_worker_regen.tui.config_validation import (
     validate_config_interlocks,
 )
 from horde_worker_regen.tui.responsive import ResponsiveModalScreen
+from horde_worker_regen.tui.widgets.config_tools import ConfigTools, EditorPreferences, MergeEdits, RecoveredEdits
 from horde_worker_regen.tui.widgets.custom_model_builder import CustomModelBuilderModal, CustomModelBuilderResult
 from horde_worker_regen.tui.widgets.experience import DashboardPreferencesView
 from horde_worker_regen.tui.widgets.gpu_overrides_editor import GpuOverridesEditor
@@ -82,6 +85,8 @@ from horde_worker_regen.tui.widgets.model_manager import ModelManagerView
 from horde_worker_regen.tui.widgets.text_model_picker import TextModelPickerModal
 
 if TYPE_CHECKING:
+    from textual.timer import Timer
+
     from horde_worker_regen.process_management.ipc.supervisor_channel import CardSnapshot
 
 _FIELD_BY_KEY = {field.key: field for field in CONFIG_FIELDS}
@@ -391,6 +396,7 @@ class ConfigEditorView(Vertical):
         padding: 0 1;
     }
     ConfigEditorView #config-actions Button {
+        min-width: 6;
         margin-right: 1;
     }
     ConfigEditorView #config-actions-spacer {
@@ -466,6 +472,15 @@ class ConfigEditorView(Vertical):
     }
     """
 
+    class RevealRequested(Message):
+        """Jump to a field through the app's existing experience-level and warning flow."""
+
+        def __init__(self, key: str, level: ExperienceLevel) -> None:
+            """Carry a hidden field and the least level that reveals it."""
+            super().__init__()
+            self.key = key
+            self.level = level
+
     class ApplyRequested(Message):
         """Posted after a successful save when the worker must be restarted to pick up the change.
 
@@ -492,6 +507,9 @@ class ConfigEditorView(Vertical):
         experience_level: ExperienceLevel = ExperienceLevel.SIMPLE,
         display_density: DisplayDensity = DisplayDensity.COMFORTABLE,
         theme_name: str = "horde-dark",
+        history_allowed: Callable[[], bool] = lambda: False,
+        live_settings: Callable[[], dict[str, object]] = dict,
+        remote_exposed: bool = False,
     ) -> None:
         """Load the config file so widgets can be pre-filled.
 
@@ -505,6 +523,14 @@ class ConfigEditorView(Vertical):
         self._experience_level = experience_level
         self._display_density = display_density
         self._theme_name = theme_name
+        self._history_allowed = history_allowed
+        self._live_settings = live_settings
+        self._remote_exposed = remote_exposed
+        self._prefs = EditorPreferences(config_path)
+        self._draft_timer: Timer | None = None
+        self._was_allowed = False
+        self._recovering = False
+        self._draft_written = False
         self._clean_state: dict[str, object] | None = None
 
     def set_experience_level(self, level: ExperienceLevel) -> None:
@@ -568,9 +594,10 @@ class ConfigEditorView(Vertical):
     def compose(self) -> ComposeResult:
         """Lay out the pinned action bar and status line, then the grouped fields in sub-tabs."""
         with Horizontal(id="config-actions"):
-            yield Button("Reload from disk", id="config-reload", variant="default")
+            yield Button("Find / history", id="config-tools")
+            yield Button("Reload", id="config-reload", variant="default", tooltip="Reload from disk")
             yield Button("Save", id="config-save", variant="success")
-            yield Button("Save + restart worker", id="config-restart", variant="default")
+            yield Button("Save + restart", id="config-restart", variant="default")
             yield Static("", id="config-actions-spacer")
             yield Static("|", id="config-actions-separator")
             yield Button("Apply preset", id="config-preset", variant="default")
@@ -764,6 +791,7 @@ class ConfigEditorView(Vertical):
             self._clean_state = self._widget_state()
         self._update_process_preview()
         self._refresh_action_variants()
+        self._check_recovery()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Refresh the process-count preview when any numeric/text field changes."""
@@ -896,9 +924,174 @@ class ConfigEditorView(Vertical):
                     state[field.key] = widget.value
         return state
 
+    def update_history_access(self) -> None:
+        """Check for a draft once the attached host confirms the settings file."""
+        allowed = self._history_allowed()
+        if allowed and not self._was_allowed:
+            self._check_recovery()
+        self._was_allowed = allowed
+
+    def _check_recovery(self) -> None:
+        if self._history_allowed() and not self._draft_written:
+            self._recovering = self._prefs.draft.is_file()
+        if self._recovering:
+            self._set_status("An earlier draft is available under Find / history. Compare before restoring.", "yellow")
+
+    def _remember_draft(self) -> None:
+        self._draft_timer = None
+        if self._recovering or not self._history_allowed() or not self._clean_state:
+            return
+        if not self._draft_written and self._prefs.draft.is_file():
+            self._check_recovery()
+            return
+        raw = self._widget_state()
+        edits = {}
+        changed = {key for key in raw if raw[key] != self._clean_state.get(key)}
+        for field in _RENDERED_FIELDS:
+            if field.secret or raw.get(field.key) == self._clean_state.get(field.key):
+                continue
+            with contextlib.suppress(ValueError):
+                edits[field.key] = self._coerce_field(field)
+        omitted = len(changed - edits.keys()) + int(bool((gpu := self._gpu_editor()) and gpu.is_dirty()))
+        if not edits and not omitted and not self._draft_written:
+            return
+        try:
+            base = {key: current_value(_FIELD_BY_KEY[key], self._data) for key in edits}
+            omitted = self._prefs.save_draft(edits, base, omitted=omitted)
+            if omitted:
+                self._set_status(
+                    f"Recovery excludes {omitted} edits. Re-enter credentials, paths and models.", "yellow"
+                )
+            self._draft_written = self._prefs.draft.is_file()
+        except (OSError, ValueError):
+            self._set_status("Could not save a recovery draft. Save your edits before closing.", "yellow")
+
+    def _clear_draft(self) -> None:
+        if self._draft_timer:
+            self._draft_timer.stop()
+            self._draft_timer = None
+        if self._draft_written and self._history_allowed():
+            try:
+                self._prefs.draft.unlink(missing_ok=True)
+            except OSError:
+                self.notify("Could not remove the recovery draft.", severity="warning")
+            self._draft_written = False
+
+    def _open_tools(self) -> None:
+        self._check_recovery()
+        visible = self._visible_subtab_ids()
+        fields = []
+        hidden = {}
+        values = {}
+        saved = {}
+        raw = self._widget_state()
+        edited = {key for key, value in raw.items() if (self._clean_state or {}).get(key) != value}
+        gpu = self._gpu_editor()
+        gpu_dirty = bool(gpu and gpu.is_dirty())
+        if gpu_dirty:
+            edited.add("gpu_overrides")
+        for field in configuration.editable_fields().values():
+            if self._remote_exposed and field.secret:
+                continue
+            fields.append(field)
+            per_card = field.section == "Multi-GPU"
+            tab = _GPU_SUBTAB_ID if per_card else _subtab_id(_SECTION_TO_SUBTAB[field.section])
+            if field.risk_level == "dangerous" and self._experience_level is not ExperienceLevel.DEVELOPER:
+                hidden[field.key] = ExperienceLevel.DEVELOPER
+            elif tab not in visible or (
+                field.risk_level == "advanced" and self._experience_level is ExperienceLevel.SIMPLE
+            ):
+                hidden[field.key] = ExperienceLevel.ADVANCED
+            if not field.secret and not per_card:
+                saved[field.key] = current_value(field, self._data)
+                try:
+                    values[field.key] = self._coerce_field(field)
+                except ValueError:
+                    values[field.key] = "Invalid value"
+        self.app.push_screen(
+            ConfigTools(
+                self._config_path,
+                fields,
+                values,
+                saved,
+                self._live_settings(),
+                edited,
+                self._revision,
+                self._history_allowed,
+                dirty=self.is_dirty(),
+                recovering=self._recovering,
+                gpu_dirty=gpu_dirty,
+                hidden=hidden,
+            ),
+            self._tool_result,
+        )
+
+    def _tool_result(self, result: tuple[str, str] | MergeEdits | RecoveredEdits | None) -> None:
+        if isinstance(result, RecoveredEdits):
+            if not self._history_allowed() or result.revision != self._revision:
+                self.notify("Reconnect and review the draft again.", severity="warning")
+                return
+            for key, value in result.values.items():
+                self._set_widget_value(key, value)
+            self._recovering = False
+            self._draft_written = True
+            self._remember_draft()
+            self._set_status("Draft edits recovered into the form. Review before saving.", "yellow")
+            return
+        if isinstance(result, MergeEdits):
+            try:
+                edits = {key: self._coerce_field(_FIELD_BY_KEY[key]) for key in result.keys}
+                if self._history_allowed() and self._reload_from_disk(expected_revision=result.revision):
+                    for key, value in edits.items():
+                        self._set_widget_value(key, value)
+                    self._set_status("Selected edits are in the form. Review and save when ready.", "yellow")
+            except (ValueError, OSError):
+                self._set_status("Could not merge edits. Check the values and file access.", "red")
+            return
+        if not result:
+            return
+        action, key = result
+        if action == "discard":
+            self._recovering = False
+            self._set_status("Draft discarded.", "green")
+            return
+        if action == "restore":
+            self._recovering = self._prefs.draft.is_file()
+            self._reload_from_disk()
+            self.query_one("#config-status", Static).update(Text(key))
+            return
+        if action == "reveal":
+            field = configuration.editable_fields()[key]
+            level = ExperienceLevel.DEVELOPER if field.risk_level == "dangerous" else ExperienceLevel.ADVANCED
+            self.post_message(self.RevealRequested(key, level))
+            return
+        self.reveal_setting(key, action)
+
+    def reveal_setting(self, key: str, action: str = "open") -> None:
+        """Open a settings page once its experience level has been approved."""
+        if configuration.editable_fields()[key].section == "Multi-GPU":
+            self.open_subtab(_GPU_SUBTAB_ID)
+            if key == "gpu_pop_balance_threshold":
+                self.query_one(f"#gpucfg-{key}").focus()
+            return
+        field = _FIELD_BY_KEY[key]
+        if action in ("default", "undo") and not field.secret:
+            self._set_widget_value(key, field.default() if action == "default" else current_value(field, self._data))
+        self.open_subtab(_subtab_id(_SECTION_TO_SUBTAB[field.section]))
+        selector = f"#cfg-{key}"
+        if field.kind is FieldKind.MODEL_LIST:
+            selector = f"#mle-root-{key}"
+        elif field.kind is FieldKind.SELECT_MULTI:
+            selector = f"#cfg-{key}-{field.choices[0]}"
+        target = self.query_one(selector)
+        target.focus()
+        self.call_after_refresh(target.scroll_visible)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Dispatch the action-bar buttons and refresh the status line after a GPU chip press."""
-        if event.button.id == "config-reload":
+        if event.button.id == "config-tools":
+            self._open_tools()
+        elif event.button.id == "config-reload":
             self._reload_from_disk()
         elif event.button.id == "config-preset":
             self._open_preset_modal()
@@ -969,9 +1162,14 @@ class ConfigEditorView(Vertical):
         """Re-read the config file and refresh every widget (e.g. after the setup wizard writes it)."""
         self._reload_from_disk()
 
-    def _reload_from_disk(self) -> None:
-        """Re-read the file and push values back into the widgets."""
-        self._data, self._revision = load_revision(self._config_path)
+    def _reload_from_disk(self, *, expected_revision: str | None = None) -> bool:
+        """Re-read the file and push values back into the widgets only for the reviewed revision."""
+        data, revision = load_revision(self._config_path)
+        if expected_revision is not None and revision != expected_revision:
+            self._set_status("Settings changed again. Review edits before reloading.", "yellow")
+            return False
+        self._data, self._revision = data, revision
+        self._clear_draft()
         for field in _RENDERED_FIELDS:
             value = current_value(field, self._data)
             if field.kind is FieldKind.MODEL_LIST:
@@ -1003,6 +1201,7 @@ class ConfigEditorView(Vertical):
         self._update_process_preview()
         self._refresh_action_variants()
         self._set_status("Reloaded from disk.", "green")
+        return True
 
     def _save(self) -> bool:
         """Validate and write only the fields the operator changed. Returns False on a validation error.
@@ -1059,6 +1258,7 @@ class ConfigEditorView(Vertical):
         gpu_dirty = gpu_editor.is_dirty() if gpu_editor is not None else False
         # The per-card editor validates and writes its own nested block; an error here aborts the save
         # alongside any flat-field error so the operator sees both at once.
+        original = deepcopy(self._data) if self._history_allowed() else None
         saved_issues = frozenset(validate_config_interlocks(self._merged_config_state([])))
         gpu_errors = gpu_editor.apply_to(self._data) if gpu_editor is not None else []
         validation_issues = validate_config_interlocks(self._merged_config_state(coerced))
@@ -1092,10 +1292,22 @@ class ConfigEditorView(Vertical):
         try:
             self._revision = save_config(self._data, self._config_path, expected_revision=self._revision)
         except OSError as error:
-            self._set_status(f"Failed to write {self._config_path}: {error}", "red")
+            if original is not None:
+                self._data = original
+            if isinstance(error, FileExistsError) and self._history_allowed():
+                self._set_status("Settings changed elsewhere. Use Find / history then Review to keep edits.", "yellow")
+            else:
+                self._set_status(f"Failed to write {self._config_path}: {error}", "red")
             return False
         with contextlib.suppress(Exception):
             self._clean_state = self._widget_state()
+        self._clear_draft()
+        if self._recovering:
+            validation_warnings.append("An earlier draft still awaits review under Find / history.")
+        if original is not None and self._history_allowed():
+            before = history.record(self._config_path, data=original)
+            if not history.record(self._config_path, data=self._data) or not before:
+                validation_warnings.append("Settings history could not be updated.")
         if gpu_editor is not None:
             gpu_editor.mark_saved()
         self._refresh_action_variants()
@@ -1329,6 +1541,10 @@ class ConfigEditorView(Vertical):
                 "warning" if self._restart_locked_dirty() else "default"
             )
         self._refresh_config_summaries()
+        if self._clean_state and self._history_allowed() and not self._recovering:
+            if self._draft_timer:
+                self._draft_timer.stop()
+            self._draft_timer = self.set_timer(0.7, self._remember_draft)
 
     def _refresh_config_summaries(self) -> None:
         """Refresh persistent operator guidance above the config tabs."""

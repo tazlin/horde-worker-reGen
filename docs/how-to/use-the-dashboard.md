@@ -692,7 +692,23 @@ bar, and the VAE lane shows one during a tiled decode.
 A form over `bridgeData.yaml`, grouped by operator workflow, with inline help, enforced bounds, masked
 secrets, and checkboxes for the alchemy forms. Comments and keys you never touch are preserved.
 
-The tab offers *Reload from disk*, *Apply preset*, *Save*, and *Save + restart worker*. A plain *Save*
+Choose **Find / history** to search labels, help, familiar terms or YAML keys across categories.
+**Open field** jumps to the control. **Open Advanced** or **Open Developer** changes detail level
+to reveal a hidden setting. The first entry into Developer still requires confirmation.
+Use **Favorite** to keep a shortcut. Filter by favorites, edits, non-default values, settings
+requiring restart, or differences from the live worker. **Use default** and **Undo edit** only
+change the form. Per-card edits are made on the Per-GPU tab.
+
+Choose **Review** to compare edits with the file. If another editor changed it, conflicts start
+unchecked. **Reload and keep checked edits** brings the selected edits into the latest settings.
+It leaves them unsaved. Resolve per-card or credential edits separately before merging.
+
+**History** and **Transfer** use [the same versions and profiles](native-history.md) as the browser.
+A connected real worker using a settings file also gets automatic local draft recovery. Under
+**History**, choose **Recover draft**, select edits with Space and choose **Use checked edits in form**.
+The file changes only when you save. Re-enter omitted edits such as credentials, paths and model lists.
+
+The tab also offers *Reload*, *Apply preset*, *Save*, and *Save + restart*. A plain *Save*
 is enough for most changes: the running worker watches `bridgeData.yaml` and hot-reloads it. Only
 fields marked ⟳ need a restart.
 

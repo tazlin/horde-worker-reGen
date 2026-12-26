@@ -115,6 +115,7 @@ module paths directly.
 | `tui/availability.py` | Shared pause policy for the host and standalone terminal, including timed breaks, saved quiet hours, device conditions and manual overrides |
 | `tui/device_activity.py` | Opt-in session idle, battery and running application checks. Returns only reasons to pause. |
 | `tui/tray.py`, `tui/worker_host.py` | The Windows tray menu and the host control thread that applies its requests. Installer shortcuts use `horde-worker-desktop.ps1` to launch the local dashboard through `runtime.cmd` and `tui/web.py`. |
+| `tui/widgets/config_tools.py` | Terminal settings search, favorites, draft recovery and conflict review. Uses the shared `dashboard/history.py` for saved versions and portable profiles. |
 | `dashboard/` | The browser dashboard. `pages.py` is the page table, `server.py` the routes, request guard and host attachment, `live_state.py` the polled projection and shared worker controls, `configuration.py` and `presets.py` the setup and settings rules shared with the terminal dashboard, `operations.py` the tool pages and their commands, `history.py` settings history, `admin.py` the optional HTTPS listener |
 | `tui/session_history.py`, `tui/trends.py` | Shared saved-session comparison and numeric trend values for both dashboards.
 | `dashboard/templates/`, `dashboard/static/` | The browser dashboard's Jinja templates, and the CSS and JavaScript they load. `shell.js` is the frame shared by every page, with the side panel, quick search, connection status and pending commands |

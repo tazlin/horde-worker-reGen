@@ -1,16 +1,17 @@
 # Compare, restore or transfer worker settings
 
 Open **Settings history** under **Advanced tools** in the [browser dashboard](use-the-dashboard.md#the-browser-dashboard), or use
-**Earlier settings** on the Settings page. This requires a connected worker host
-with a file-backed config. Practice mode does not keep version history.
+**Earlier settings** on the Settings page. In the terminal choose **Config → Find / history → History**.
+History needs a real worker using a settings file. An attached dashboard must confirm the file
+with its host. Practice mode does not keep version history.
 
 ## Save a comparison point
 
-The browser dashboard records the settings before and after each successful guided setup or settings
-change. It keeps the newest 20 versions in `.horde_worker_regen/settings-history.json` beside
+Both dashboards record the settings before and after each successful guided setup or settings
+change. The journal keeps the newest 20 versions in `.horde_worker_regen/settings-history.json` beside
 `bridgeData.yaml`. Identical consecutive profiles share a single entry.
 
-Choose **Save a version** to capture settings you edited in the terminal dashboard or directly in the file.
+Choose **Save a version** (**Save version** in the terminal) to capture settings edited directly in the file.
 Save any pending form edits first. The history page reads the saved file, and does not include
 unsaved drafts. A problem with the history file does not undo a successful configuration save.
 
@@ -30,6 +31,10 @@ If another editor changed the file, reload the page and compare again. Changes y
 select, YAML comments and unrecognized settings remain in place. Restoring a value that once
 came from a default writes that value explicitly if it differs from the current setting.
 
+In the terminal use **Compare**, select rows with Space, then choose **Check changes** and
+**Apply checked**. These actions restore saved versions. **Recover draft** instead brings edits
+back into the form for review without changing the file.
+
 ## Transfer settings between workers
 
 Choose **Download profile** on the source worker. On the destination worker, choose **Import
@@ -42,6 +47,11 @@ The dashboard also omits listener ports, backend ownership, the dedicated text c
 dry-run switches and the unsafe-IP setting. Use the destination's setup and settings pages
 to configure its identity, models and hardware. Keep a separate protected copy of
 `bridgeData.yaml` if you need a complete backup.
+
+In the terminal choose **Config → Find / history → Transfer**. **Export JSON** fills the text
+box with the same portable format. **Copy JSON** requests clipboard access from your terminal.
+You can also select the text yourself. Paste a trusted profile into the box and choose **Compare JSON**
+to review it before applying. No file access on the computer running your terminal is required.
 
 Only import profiles from a trusted source. The dashboard accepts its versioned JSON format
 and rejects profiles containing unsupported fields or invalid values. Importing a profile opens

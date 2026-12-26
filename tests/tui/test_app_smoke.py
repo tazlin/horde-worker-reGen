@@ -267,6 +267,31 @@ async def test_reset_trends_clears_all_display_buffers(tmp_path: Path) -> None:
         assert not overview._gpu_duty_history
 
 
+async def test_config_search_opens_hidden_gpu_controls(tmp_path: Path) -> None:
+    """The settings index can reveal advanced per-card controls without editing the configuration."""
+    from horde_worker_regen.tui.widgets.config_tools import ConfigTools
+
+    store = AppStateStore(tmp_path / "state.json")
+    store.record_onboarding_choice(OnboardingChoice.DECLINED)
+    app = HordeWorkerTUI(FakeSupervisor(alive=True), app_state_store=store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.query_one("#main-tabs", TabbedContent).active = "tab-config"
+        await pilot.pause()
+        editor = app.query_one(ConfigEditorView)
+        editor._open_tools()
+        await pilot.pause()
+        assert isinstance(app.screen, ConfigTools)
+        search = app.screen.query_one("#tools-search", Input)
+        search.value = "gpu_pop_balance_threshold"
+        search.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._experience_level is ExperienceLevel.ADVANCED
+        assert editor.query_one("#config-subtabs", TabbedContent).active == "cfgtab-per-gpu"
+        assert not editor.is_dirty()
+
+
 async def test_control_schedule_and_temporary_image_cap(tmp_path: Path) -> None:
     """An owning terminal can set and remove independent pauses and adjust image concurrency."""
     store = AppStateStore(tmp_path / "state.json")

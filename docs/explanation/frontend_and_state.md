@@ -446,10 +446,15 @@ See [the schedule page](../how-to/use-the-dashboard.md#schedule-a-break-or-limit
 per-workload totals.
 
 **Settings history.** `dashboard/history.py` limits [settings profiles](../how-to/native-history.md)
-to validated switches, numeric values and catalogued choices. A successful save from the browser
+to validated switches, numeric values and catalogued choices. A successful save from either dashboard
 records both versions in a bounded, locked journal, merging consecutive duplicates.
 `POST /native/api/history` compares against the current file revision and routes the chosen changes
-through the editor's checks.
+through the editor's checks. The terminal uses the same operations directly from
+`tui/widgets/config_tools.py`. Its local favorites contain only field keys. A recovery draft in
+`.horde_worker_regen/<config filename>.draft.json` beside the configuration includes base and edited
+values for validated numbers, switches, fixed choices and public worker names, plus a count of
+omitted edits. This local draft is separate from portable profiles, which never include names.
+Recovery and conflict resolution change only the form and require a subsequent save.
 
 **Support bundle.** `POST /native/api/support-bundle` builds the same redacted bundle as the terminal
 dashboard's Logs tab, in the server's working directory. `GET /native/api/support-bundle/{name}` sends

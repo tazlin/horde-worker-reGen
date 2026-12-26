@@ -81,6 +81,24 @@ def _validated(settings: object) -> dict[str, object]:
     return {key: _value(fields[key], raw) for key, raw in settings.items()}
 
 
+def recoverable_edits(changes: Mapping[str, object]) -> dict[str, object]:
+    """Permit constrained fields and public names in local drafts only. Portable profiles stay stricter."""
+    result: dict[str, object] = {}
+    for key, field in configuration.editable_fields().items():
+        if field.secret or key not in changes:
+            continue
+        if key in ("dreamer_name", "scribe_name", "alchemist_name"):
+            value = changes[key]
+            if isinstance(value, str) and value.isprintable():
+                result[key] = value
+        elif field.kind in _KINDS:
+            try:
+                result[key] = _value(field, changes[key])
+            except (TypeError, ValueError):
+                logger.debug("Omitting an invalid draft value for {}.", key)
+    return result
+
+
 def _file(path: Path) -> Path:
     return path.parent / APP_STATE_DIR_NAME / "settings-history.json"
 

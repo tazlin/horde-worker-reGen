@@ -679,6 +679,7 @@ class HordeWorkerTUI(App[None]):
         persisted_state = self._app_state_store.load()
         self._view_mode = persisted_state.overview_view_mode
         self._trend_window = persisted_state.overview_trend_window
+        self._pending_setting: str | None = None
         self._experience_level = persisted_state.experience_level
         self._display_density = persisted_state.display_density
         self._developer_warning_acknowledged = persisted_state.developer_warning_acknowledged
@@ -786,6 +787,9 @@ class HordeWorkerTUI(App[None]):
                     experience_level=self._experience_level,
                     display_density=self._display_density,
                     theme_name=self._theme_name,
+                    history_allowed=self._can_manage_settings_history,
+                    live_settings=self._reported_settings,
+                    remote_exposed=self._remote_exposed,
                 )
             with TabPane("Insights", id="tab-insights"):
                 yield TabPrimer(
@@ -1278,6 +1282,7 @@ class HordeWorkerTUI(App[None]):
             self._update_downloads_tab_label(snapshot)
             self.query_one(LogsView).set_view_mode(self._view_mode)
             config_editor = self.query_one(ConfigEditorView)
+            config_editor.update_history_access()
             config_editor.set_view_mode(self._view_mode)
             config_editor.update_worker_models(
                 snapshot.active_models if snapshot is not None else [],
@@ -1415,6 +1420,18 @@ class HordeWorkerTUI(App[None]):
         if isinstance(self._supervisor, AttachedWorkerSupervisor):
             return self._supervisor.can_edit_config(self._config_path)
         return True
+
+    def _reported_settings(self) -> dict[str, object]:
+        from horde_worker_regen.dashboard.configuration import reported_settings
+
+        snapshot = self._supervisor.latest_snapshot
+        if (
+            not self._can_manage_settings_history()
+            or not snapshot
+            or self._supervisor.status is not SupervisorStatus.RUNNING
+        ):
+            return {}
+        return reported_settings(snapshot.config)
 
     def _schedule_status(self) -> dict[str, object] | None:
         if isinstance(self._supervisor, AttachedWorkerSupervisor):
@@ -1936,6 +1953,16 @@ class HordeWorkerTUI(App[None]):
         withheld = action in self._OPERATOR_VIEW_ACTIONS and self._experience_level is ExperienceLevel.SIMPLE
         return not withheld
 
+    def on_config_editor_view_reveal_requested(self, message: ConfigEditorView.RevealRequested) -> None:
+        """Reveal an indexed field only after any Developer warning has been accepted."""
+        if self._view_mode is OverviewViewMode.THIN:
+            self.action_cycle_view_mode()
+        if self._experience_level is ExperienceLevel.DEVELOPER or self._experience_level is message.level:
+            self.query_one(ConfigEditorView).reveal_setting(message.key)
+            return
+        self._pending_setting = message.key
+        self._request_experience_level(message.level)
+
     def _request_experience_level(self, level: ExperienceLevel) -> None:
         """Change level, guarding the first entry into Developer behind its one-time warning."""
         if level is self._experience_level:
@@ -1948,6 +1975,7 @@ class HordeWorkerTUI(App[None]):
     def _on_developer_warning(self, accepted: bool | None) -> None:
         """Enter Developer only if the warning was accepted, remembering the acknowledgement."""
         if not accepted:
+            self._pending_setting = None
             return
         self._developer_warning_acknowledged = True
         with contextlib.suppress(OSError):
@@ -1961,6 +1989,9 @@ class HordeWorkerTUI(App[None]):
         self._apply_experience_level(level)
         self.notify(f"Experience: {level.value.title()}.")
         self._tick()
+        if self._pending_setting:
+            key, self._pending_setting = self._pending_setting, None
+            self.query_one(ConfigEditorView).reveal_setting(key)
 
     def set_display_density(self, density: DisplayDensity) -> None:
         """Persist and apply the Advanced/Developer spacing density.
