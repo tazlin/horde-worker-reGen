@@ -26,10 +26,11 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from filelock import FileLock
 from loguru import logger
 from pydantic import BaseModel, Field
 
@@ -212,8 +213,10 @@ class WorkerAppState(BaseModel):
     """Represents the full durable application state persisted between worker runs."""
 
     schema_version: int = APP_STATE_SCHEMA_VERSION
+    browser_dashboard: Literal["textual", "native"] | None = None
+    """Local browser launch preference, independent of the level of detail and the terminal UI."""
     auto_start_worker: bool = False
-    """Whether the TUI starts the worker automatically on launch. Off by default so the dashboard
+    """Whether the dashboard starts the worker automatically on launch. Off by default so the dashboard
     never begins real GPU work unprompted; the user opts in via the first-run prompt (or F4)."""
     setup_complete: bool = False
     """Whether the guided first-run wizard has been satisfied at least once. Defaults False so a brand-new
@@ -350,8 +353,8 @@ class AppStateStore:
     """Loads and atomically persists [`WorkerAppState`][horde_worker_regen.app_state.WorkerAppState].
 
     Thread Safety:
-        Not internally synchronized. In practice the worker writes only from its single shutdown
-        path and the TUI from its single UI thread, so there is no concurrent writer.
+        Targeted updates lock the read, change and atomic replace together across worker, browser
+        and terminal processes. A direct save replaces the full state and is for initialisation.
 
     Subclass Integration:
         Reads are deliberately tolerant: a missing or unparseable file yields a fresh state rather
@@ -397,63 +400,67 @@ class AppStateStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(self._path, state.model_dump_json(indent=2))
 
+    @contextlib.contextmanager
+    def _edit(self) -> Iterator[WorkerAppState]:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self._path) + ".lock", timeout=2):
+            state = self.load()
+            yield state
+            self.save(state)
+
     # region mutators
 
     def record_worker_started(self, *, worker_version: str) -> WorkerAppState:
         """Record that a worker session started on ``worker_version`` and return the updated state."""
-        state = self.load()
-        state.worker_version_last_ran = worker_version
-        self.save(state)
+        with self._edit() as state:
+            state.worker_version_last_ran = worker_version
         return state
 
     def record_worker_finished(self, record: WorkerRunRecord) -> None:
         """Record the outcome of the just-finished worker session."""
-        state = self.load()
-        state.last_worker_run = record
-        self.save(state)
+        with self._edit() as state:
+            state.last_worker_run = record
 
     def record_benchmark(self, record: BenchmarkRecord) -> None:
         """Record the most recent benchmark as the canonical run-to-run pointer."""
-        state = self.load()
-        state.last_benchmark = record
-        self.save(state)
+        with self._edit() as state:
+            state.last_benchmark = record
 
     def record_known_good(self, settings: KnownGoodSettings) -> None:
         """Record a configuration as the last one known to run cleanly or pass validation."""
-        state = self.load()
-        state.last_known_good_settings = settings
-        self.save(state)
+        with self._edit() as state:
+            state.last_known_good_settings = settings
 
     def record_onboarding_choice(self, choice: OnboardingChoice) -> None:
         """Record the user's response to the first-run benchmark prompt (timestamped)."""
-        state = self.load()
-        state.onboarding.benchmark_prompt_choice = choice
-        state.onboarding.prompt_last_shown_at = time.time()
-        self.save(state)
+        with self._edit() as state:
+            state.onboarding.benchmark_prompt_choice = choice
+            state.onboarding.prompt_last_shown_at = time.time()
+
+    def set_browser_dashboard(self, value: Literal["textual", "native"]) -> None:
+        """Save which dashboard to open on the next local browser launch."""
+        with self._edit() as state:
+            state.browser_dashboard = value
 
     def set_auto_start_worker(self, enabled: bool) -> None:
-        """Persist whether the TUI should start the worker automatically on launch."""
-        state = self.load()
-        state.auto_start_worker = enabled
-        self.save(state)
+        """Persist whether the dashboard should start the worker automatically on launch."""
+        with self._edit() as state:
+            state.auto_start_worker = enabled
 
     def set_setup_complete(self, complete: bool) -> None:
         """Persist whether the guided first-run wizard has been satisfied."""
-        state = self.load()
-        state.setup_complete = complete
-        self.save(state)
+        with self._edit() as state:
+            state.setup_complete = complete
 
     def set_view_mode(self, mode: OverviewViewMode) -> None:
         """Persist the Overview tab's density (the F6 view-mode toggle)."""
-        state = self.load()
-        state.overview_view_mode = mode
-        self.save(state)
+        with self._edit() as state:
+            state.overview_view_mode = mode
 
     def set_trend_window(self, window: OverviewTrendWindow) -> None:
         """Persist the Overview tab's trend window."""
-        state = self.load()
-        state.overview_trend_window = window
-        self.save(state)
+        with self._edit() as state:
+            state.overview_trend_window = window
 
     def set_overview_hidden_elements(self, keys: Iterable[str]) -> None:
         """Persist the set of Overview element keys the operator has chosen to hide.
@@ -461,15 +468,13 @@ class AppStateStore:
         Stored sorted and de-duplicated so the on-disk file is stable regardless of the modal's
         iteration order, which keeps diffs and round-trip tests deterministic.
         """
-        state = self.load()
-        state.overview_hidden_elements = sorted(set(keys))
-        self.save(state)
+        with self._edit() as state:
+            state.overview_hidden_elements = sorted(set(keys))
 
     def set_experience_level(self, level: ExperienceLevel) -> None:
         """Persist the selected experience level."""
-        state = self.load()
-        state.experience_level = level
-        self.save(state)
+        with self._edit() as state:
+            state.experience_level = level
 
     def resolve_experience_introduction(self, level: ExperienceLevel) -> None:
         """Persist the operator's answer to the one-time Simple-default notice.
@@ -477,37 +482,32 @@ class AppStateStore:
         Clears the debt in the same write that stores the chosen level, so an interrupted launch either
         shows the notice again or records an answer, never both.
         """
-        state = self.load()
-        state.experience_level = level
-        state.needs_experience_introduction = False
-        self.save(state)
+        with self._edit() as state:
+            state.experience_level = level
+            state.needs_experience_introduction = False
 
     def set_display_density(self, density: DisplayDensity) -> None:
         """Persist the selected Advanced/Developer display density."""
-        state = self.load()
-        state.display_density = density
-        self.save(state)
+        with self._edit() as state:
+            state.display_density = density
 
     def set_theme_name(self, theme_name: str) -> None:
         """Persist a theme name, ignoring one this build cannot restore."""
         if theme_name not in KNOWN_THEME_NAMES:
             return
-        state = self.load()
-        state.theme_name = theme_name
-        self.save(state)
+        with self._edit() as state:
+            state.theme_name = theme_name
 
     def acknowledge_developer_warning(self) -> None:
         """Remember that the operator accepted the one-time Developer warning."""
-        state = self.load()
-        state.developer_warning_acknowledged = True
-        self.save(state)
+        with self._edit() as state:
+            state.developer_warning_acknowledged = True
 
     def record_known_gpus(self, gpus: Iterable[KnownGpu]) -> KnownGpuInventory:
         """Persist the card list the dashboard just saw, replacing the previous one, and return it."""
-        state = self.load()
-        inventory = KnownGpuInventory(gpus=sorted(gpus, key=lambda gpu: gpu.index), recorded_at=time.time())
-        state.known_gpus = inventory
-        self.save(state)
+        with self._edit() as state:
+            inventory = KnownGpuInventory(gpus=sorted(gpus, key=lambda gpu: gpu.index), recorded_at=time.time())
+            state.known_gpus = inventory
         return inventory
 
     # endregion
