@@ -617,6 +617,7 @@ class HordeWorkerTUI(App[None]):
         app_state_store: AppStateStore | None = None,
         load_config_from_env_vars: bool = False,
         remote_exposed: bool = False,
+        host_manages_auto_start: bool = False,
         gpu_probe: Callable[[], list[KnownGpu]] = _probe_installed_gpus,
     ) -> None:
         """Store the (unstarted) supervisor, config path, and durable state store.
@@ -636,6 +637,7 @@ class HordeWorkerTUI(App[None]):
         # Set when this session is served on an address other than loopback, so anyone on the network can
         # reach it. Stamped onto the Screen so the stylesheet can withhold the credential fields.
         self._remote_exposed = remote_exposed
+        self._host_manages_auto_start = host_manages_auto_start
         # The tab strip's full labels, captured before the first swap to the compact ones so the swap can
         # be undone when the window widens again.
         self._full_tab_labels: dict[str, str] = {}
@@ -887,7 +889,7 @@ class HordeWorkerTUI(App[None]):
             self._open_getting_started()
         elif self._supervisor.is_alive():
             self._maybe_prompt_onboarding()
-        elif self._should_auto_start():
+        elif not self._host_manages_auto_start and self._should_auto_start():
             self._supervisor.start()
             self._maybe_prompt_onboarding()
         else:
@@ -2754,6 +2756,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Path to bridgeData.yaml for the config editor.",
     )
     parser.add_argument("--no-auto-restart", action="store_true", help="Do not relaunch the worker if it crashes.")
+    parser.add_argument("--host-manages-auto-start", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--attach",
         type=str,
@@ -2835,6 +2838,7 @@ def _run_app(args: argparse.Namespace) -> None:
         config_path=args.config,
         load_config_from_env_vars=args.load_config_from_env_vars,
         remote_exposed=args.remote_exposed,
+        host_manages_auto_start=getattr(args, "host_manages_auto_start", False),
     )
     try:
         app.run()

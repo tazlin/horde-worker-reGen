@@ -23,6 +23,7 @@ from typing import Any
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     SUPERVISOR_PROTOCOL_VERSION,
     SupervisorControlMessage,
+    WorkerFatalConfigError,
     WorkerStateSnapshot,
 )
 
@@ -40,6 +41,7 @@ MSG_HELLO = "hello"
 MSG_SNAPSHOT = "snapshot"
 MSG_STATUS = "status"
 MSG_COMMAND = "command"
+MSG_AVAILABILITY = "availability"
 MSG_LIFECYCLE = "lifecycle"
 MSG_DASHBOARD_PORT = "dashboard_port"
 MSG_HOST_SHUTDOWN = "host_shutdown"
@@ -120,6 +122,9 @@ def status_message(
     restart_attempts: int,
     mode: str,
     worker_running: bool,
+    editable_config_path: str | None = None,
+    availability: dict[str, object] | None = None,
+    fatal_error: WorkerFatalConfigError | None = None,
     last_liveness_wall_time: float | None = None,
     stall_forgiven_resets: int = 0,
     stall_forgiven_seconds: float = 0.0,
@@ -144,6 +149,10 @@ def status_message(
         "restart_attempts": restart_attempts,
         "mode": mode,
         "worker_running": worker_running,
+        "protocol_version": SUPERVISOR_PROTOCOL_VERSION,
+        "editable_config_path": editable_config_path,
+        "availability": availability,
+        "fatal_error": fatal_error.model_dump(mode="json") if fatal_error is not None else None,
         "last_liveness_wall_time": last_liveness_wall_time,
         "stall_forgiven_resets": stall_forgiven_resets,
         "stall_forgiven_seconds": stall_forgiven_seconds,

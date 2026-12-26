@@ -29,11 +29,12 @@ import time
 from loguru import logger
 
 from horde_worker_regen.app_state import default_app_state_dir
-from horde_worker_regen.process_management.ipc.supervisor_channel import SupervisorControlMessage
+from horde_worker_regen.process_management.ipc.supervisor_channel import SupervisorCommand, SupervisorControlMessage
 from horde_worker_regen.process_management.lifecycle.owned_process_registry import OwnedProcessRegistry
 from horde_worker_regen.run_worker import WorkerLaunchOptions
 from horde_worker_regen.tui import socket_protocol as sp
 from horde_worker_regen.tui import tray as tray_module
+from horde_worker_regen.tui.availability import Availability, AvailabilityRequest
 from horde_worker_regen.tui.logging_setup import log_uncaught_thread_exceptions, setup_supervisor_file_logging
 from horde_worker_regen.tui.worker_launcher import WorkerProcessMode, WorkerSupervisor
 
@@ -65,6 +66,7 @@ class WorkerHost:
         host: str = sp.DEFAULT_HOST_ADDRESS,
         port: int = sp.DEFAULT_HOST_PORT,
         dashboard_port: int = 8000,
+        auto_start: bool = False,
         control_interval: float = 0.25,
     ) -> None:
         """Store the (unstarted) supervisor and the address to bind; does not bind until :meth:`serve_forever`."""
@@ -73,11 +75,16 @@ class WorkerHost:
         self._port = port
         self._dashboard_port = dashboard_port
         self._control_interval = control_interval
+        self._availability = Availability()
 
         self._server_socket: socket.socket | None = None
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         self._requests: queue.Queue[tuple[str, object]] = queue.Queue()
+        if auto_start:
+            # The control loop starts only after a successful bind. A competing launcher that lost
+            # the race to own the socket must never start another worker.
+            self._requests.put(("lifecycle", sp.LIFECYCLE_START))
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._tray: tray_module.WorkerTray | None = None
@@ -200,7 +207,9 @@ class WorkerHost:
     def _enqueue_request(self, message: dict[str, object]) -> None:
         """Translate a client frame into a control-thread request (worker command or lifecycle action)."""
         message_type = message.get("type")
-        if message_type == sp.MSG_COMMAND:
+        if message_type == sp.MSG_AVAILABILITY:
+            self._requests.put(("availability", AvailabilityRequest.model_validate(message.get("schedule"))))
+        elif message_type == sp.MSG_COMMAND:
             self._requests.put(("command", sp.parse_command(message)))
         elif message_type == sp.MSG_LIFECYCLE:
             action = message.get("action")
@@ -234,6 +243,7 @@ class WorkerHost:
             try:
                 self._drain_requests()
                 self._supervisor.tick()
+                self._availability.tick(self._supervisor, time.time())
                 self._broadcast()
             except Exception:
                 logger.exception("Worker host control tick failed. The host keeps supervising.")
@@ -247,7 +257,12 @@ class WorkerHost:
             except queue.Empty:
                 return
             if kind == "command" and isinstance(payload, SupervisorControlMessage):
+                if payload.command in (SupervisorCommand.PAUSE, SupervisorCommand.DRAIN, SupervisorCommand.RESUME):
+                    # Explicit local commands from any client supersede the automatic schedule.
+                    self._availability = Availability()
                 self._supervisor.send_command(payload)
+            elif kind == "availability" and isinstance(payload, AvailabilityRequest):
+                self._availability.configure(payload, time.time())
             elif kind == "lifecycle" and isinstance(payload, str):
                 self._apply_lifecycle(payload)
             elif kind == "dashboard_port" and isinstance(payload, int):
@@ -279,11 +294,15 @@ class WorkerHost:
         sees only the worker cannot tell a healthy host from one being starved into re-gracing it.
         """
         stall = self._supervisor.stall_stats
+        path = self._supervisor.editable_config_path
         return sp.status_message(
             status=self._supervisor.status.value,
             restart_attempts=self._supervisor.restart_attempts,
             mode=self._supervisor.mode.value,
             worker_running=self._supervisor.is_alive(),
+            availability=self._availability.status(time.time()),
+            editable_config_path=str(path) if path is not None else None,
+            fatal_error=self._supervisor.last_fatal_error,
             last_liveness_wall_time=self._supervisor.last_liveness_wall_time,
             stall_forgiven_resets=stall.forgiven_resets,
             stall_forgiven_seconds=stall.forgiven_seconds,
@@ -375,6 +394,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("-n", "--worker-name", type=str, default=None, help="Override the worker name.")
     parser.add_argument("--directml", type=int, default=None, help="Enable directml on the given device index.")
     parser.add_argument("--no-auto-restart", action="store_true", help="Do not relaunch the worker if it crashes.")
+    parser.add_argument("--auto-start", action="store_true", help="Start the worker once this host owns its socket.")
     return parser.parse_args(argv)
 
 
@@ -412,7 +432,13 @@ def main(argv: list[str] | None = None) -> None:
         auto_restart=not args.no_auto_restart,
         owned_registry=owned_registry,
     )
-    host = WorkerHost(supervisor, host=args.host, port=args.port, dashboard_port=args.dashboard_port)
+    host = WorkerHost(
+        supervisor,
+        host=args.host,
+        port=args.port,
+        dashboard_port=args.dashboard_port,
+        auto_start=args.auto_start,
+    )
     try:
         host.serve_forever()
     except KeyboardInterrupt:

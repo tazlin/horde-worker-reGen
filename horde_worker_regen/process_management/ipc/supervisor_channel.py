@@ -372,6 +372,8 @@ class WorkerConfigSummary(BaseModel):
     custom_model_issues: tuple[str, ...] = ()
     max_power: int = 8
     max_threads: int = 1
+    max_threads_ceiling: int | None = None
+    """Current provisioned limit for live image concurrency. Older workers omit it."""
     queue_size: int = 1
     standby_job_when_busy: bool = True
     """Whether a busy card may request one more job shortly before a running job finishes."""

@@ -19,11 +19,13 @@ import dataclasses
 import socket
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Protocol
 
 from loguru import logger
 
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
+    SUPERVISOR_PROTOCOL_VERSION,
     SupervisorCommand,
     SupervisorControlMessage,
     WorkerFatalConfigError,
@@ -86,8 +88,10 @@ class SupervisorLike(Protocol):
     last_liveness_wall_time: float | None
     """Wall-clock time of the worker loop's last liveness signal, or None if it never reported one."""
     last_fatal_error: WorkerFatalConfigError | None
-    """The worker's reported non-retryable config problem, or None. The attach client leaves this None
-    (the host socket does not relay it), so served mode shows the generic crash message."""
+    """The worker's non-retryable config problem, or None when none was reported.
+
+    An older worker host does not relay it.
+    """
 
     @property
     def status(self) -> SupervisorStatus:
@@ -206,6 +210,8 @@ class AttachedWorkerSupervisor:
         self.latest_snapshot: WorkerStateSnapshot | None = None
         self.last_liveness_wall_time: float | None = None
         self.last_fatal_error: WorkerFatalConfigError | None = None
+        self._editable_config_path: Path | None = None
+        self.availability: dict[str, object] | None = None
         self._status = SupervisorStatus.STOPPED
         self._restart_attempts = 0
         self._stall_stats = SupervisorStallStats.quiet()
@@ -330,6 +336,10 @@ class AttachedWorkerSupervisor:
                 sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 sock.close()
+
+    def request_availability(self, payload: dict[str, object]) -> bool:
+        """Ask a supporting worker host to replace the local pause schedule."""
+        return self.availability is not None and self._send({"type": sp.MSG_AVAILABILITY, "schedule": payload})
 
     def send_command(self, command: SupervisorControlMessage) -> bool:
         """Forward a worker control command to the host; False if not currently connected."""
@@ -500,9 +510,21 @@ class AttachedWorkerSupervisor:
             if self._stop.wait(self._reconnect_backoff):
                 return
 
+    def can_edit_config(self, path: Path) -> bool:
+        """Accept edits only for the connected real host's confirmed file, never for an inferred path."""
+        return (
+            self.connected
+            and self.lifecycle_resolved
+            and self.mode is WorkerProcessMode.REAL
+            and self._editable_config_path == path.absolute()
+        )
+
     def _mark_disconnected(self) -> None:
         """Reflect a lost/absent host connection as a stopped, not-running worker."""
         self._lifecycle_resolved = False
+        self._editable_config_path = None
+        self.availability = None
+        self.last_fatal_error = None
         self._status = SupervisorStatus.STOPPED
         self._worker_running = False
         self._stop_requested = False
@@ -534,7 +556,19 @@ class AttachedWorkerSupervisor:
 
     def _apply_status(self, message: dict[str, object]) -> None:
         """Apply a status frame's fields (status / restart count / running / mode / host stall counters)."""
-        self._lifecycle_resolved = True
+        availability = message.get("availability")
+        self.availability = availability if isinstance(availability, dict) else None
+        path = message.get("editable_config_path")
+        self._editable_config_path = (
+            Path(path)
+            if isinstance(path, str)
+            and Path(path).is_absolute()
+            and message.get("mode") == WorkerProcessMode.REAL.value
+            and message.get("protocol_version") == SUPERVISOR_PROTOCOL_VERSION
+            else None
+        )
+        error = message.get("fatal_error")
+        self.last_fatal_error = WorkerFatalConfigError.model_validate(error) if isinstance(error, dict) else None
         status_value = message.get("status")
         if isinstance(status_value, str):
             with contextlib.suppress(ValueError):
@@ -559,6 +593,7 @@ class AttachedWorkerSupervisor:
         if isinstance(mode_value, str):
             with contextlib.suppress(ValueError):
                 self._mode = WorkerProcessMode(mode_value)
+        self._lifecycle_resolved = True
         # Ignore the host's (stale) liveness outside a running lifecycle, mirroring the snapshot drop
         # above, so it cannot age into a false UNRESPONSIVE on this attached session.
         if self._status not in (

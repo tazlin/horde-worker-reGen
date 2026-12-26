@@ -24,6 +24,7 @@ from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from multiprocessing.context import BaseContext
 from multiprocessing.process import BaseProcess
+from pathlib import Path
 from typing import TextIO
 
 from loguru import logger
@@ -306,6 +307,12 @@ class WorkerSupervisor:
                 expected to have already swept the registry at startup. None disables that tracking.
         """
         self._options = options
+        self.editable_config_path: Path | None = (
+            Path("bridgeData.yaml").absolute()
+            if mode is WorkerProcessMode.REAL and not options.load_config_from_env_vars
+            else None
+        )
+        """The configuration file read by the spawned worker. An editor-only path cannot override it."""
         self._mode = mode
         self._auto_restart = auto_restart
         self._max_restart_attempts = max_restart_attempts

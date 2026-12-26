@@ -34,6 +34,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     WorkerStateSnapshot,
     WorkLedgerEntry,
     WorkLedgerStage,
+    WorkloadTotalsSnapshot,
 )
 from horde_worker_regen.run_worker import WorkerLaunchOptions
 
@@ -385,6 +386,7 @@ def run_mock_worker(connection: object, options: WorkerLaunchOptions) -> None:
         num_models=len(_MOCK_MODELS),
         max_power=32,
         max_threads=len(processes),
+        max_threads_ceiling=len(processes),
         queue_size=1,
         safety_on_gpu=True,
         allow_lora=True,
@@ -398,6 +400,8 @@ def run_mock_worker(connection: object, options: WorkerLaunchOptions) -> None:
                 paused = True
             elif command.command is SupervisorCommand.RESUME:
                 paused = False
+            elif command.command is SupervisorCommand.SET_CONCURRENCY and command.target_threads is not None:
+                config.max_threads = max(1, min(command.target_threads, len(processes)))
             elif command.command is SupervisorCommand.RESTART_PROCESS:
                 for process in processes:
                     if process.process_id == command.process_id:
@@ -405,8 +409,8 @@ def run_mock_worker(connection: object, options: WorkerLaunchOptions) -> None:
             elif command.command is SupervisorCommand.SHUTDOWN:
                 return
 
-        for process in processes:
-            if process.tick(paused=paused):
+        for index, process in enumerate(processes):
+            if process.tick(paused=paused or index >= config.max_threads):
                 jobs_submitted += 1
                 jobs_popped += 1
                 earned = random.uniform(8.0, 28.0)
@@ -538,6 +542,7 @@ def run_mock_worker(connection: object, options: WorkerLaunchOptions) -> None:
         snapshot = WorkerStateSnapshot(
             session_start_time=session_start,
             maintenance_mode=paused,
+            supervisor_paused=paused,
             worker_details_maintenance=horde_maintenance,
             worker_details_by_workload={
                 workload: HordeWorkerDetailsSnapshot(worker_name=name, registered=True, maintenance=horde_maintenance)
@@ -548,6 +553,16 @@ def run_mock_worker(connection: object, options: WorkerLaunchOptions) -> None:
             num_jobs_popped=jobs_popped,
             num_jobs_submitted=jobs_submitted,
             num_jobs_faulted=jobs_faulted,
+            # The real worker derives these from its finished-job records. Without them, a frontend that
+            # reads per-workload totals does not show any completed jobs, although its headline counts
+            # submissions.
+            workload_totals={
+                config.enabled_roles[0][0]: WorkloadTotalsSnapshot(
+                    completed=jobs_submitted, faulted=jobs_faulted, kudos=kudos_session
+                )
+            }
+            if (jobs_submitted or jobs_faulted) and config.enabled_roles
+            else {},
             worker_registered=elapsed > 3,
             user_info_failed=blip,
             user_info_failed_reason="HTTP error ((ConnectionError) simulated outage)" if blip else None,
