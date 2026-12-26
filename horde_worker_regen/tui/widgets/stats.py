@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Callable
 
 from rich.console import Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from textual import work
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Button, Static
+from textual.widgets import Button, Collapsible, Select, Static
 
+from horde_worker_regen.app_state import OverviewTrendWindow
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     ModelPoolSnapshot,
     PopGovernorsSnapshot,
@@ -31,8 +35,116 @@ from horde_worker_regen.tui.formatters import (
     short_baseline,
     shorten,
 )
+from horde_worker_regen.tui.responsive import ResponsiveModalScreen
+from horde_worker_regen.tui.session_history import session_history
+from horde_worker_regen.tui.trends import trend_charts
 from horde_worker_regen.tui.widgets.earning import CardEarningView
 from horde_worker_regen.tui.widgets.startup_measurement import StartupMeasurementView
+
+
+class SessionHistoryModal(ResponsiveModalScreen[None]):
+    """Browse local retained stats or compare two sessions without blocking live updates."""
+
+    BINDINGS = [("escape", "close", "Close")]
+    DEFAULT_CSS = """
+    SessionHistoryModal {align: center middle;}
+    SessionHistoryModal VerticalScroll {
+        width: 94%; height: 94%; border: thick $accent; background: $surface; padding: 0 1;
+    }
+    SessionHistoryModal Static {height: auto;}
+    """
+
+    def __init__(self, allowed: Callable[[], bool]) -> None:
+        """Check the host and file boundary whenever statistics are requested."""
+        super().__init__()
+        self._allowed = allowed
+
+    def compose(self) -> ComposeResult:
+        """Offer the same recorded sessions and subtraction order as the browser."""
+        with VerticalScroll():
+            yield Static("Earlier sessions · only records still on disk count.")
+            yield Select([], prompt="Choose a session", id="session-first")
+            yield Select([], prompt="Compare with (optional)", id="session-second")
+            yield Button("Show results", id="session-show", disabled=True)
+            yield Static("Looking for saved statistics…", id="session-output", markup=False)
+            yield Button("Close", id="session-close")
+
+    def on_mount(self) -> None:
+        """Discover files only on explicit request."""
+        self._load({})
+
+    @work(exclusive=True, exit_on_error=False)
+    async def _load(self, params: dict[str, str]) -> None:
+        output = self.query_one("#session-output", Static)
+        button = self.query_one("#session-show", Button)
+        button.disabled = True
+        choices_available = bool(params)
+        try:
+            if not self._allowed():
+                output.update("Open the dashboard on the worker computer to read saved sessions.")
+                return
+            data = await asyncio.to_thread(session_history, params)
+            if not self.is_mounted:
+                return
+            if not self._allowed():
+                output.update("Access to the worker files changed. Reconnect to compare sessions.")
+                return
+            if not params:
+                choices = [(key, key) for key in data["sessions"]]
+                if not choices:
+                    output.update("No saved sessions. Enable JSONL export on Stats to record future requests.")
+                    return
+                choices_available = True
+                for selector in self.query(Select):
+                    selector.set_options(choices)
+                self.query_one("#session-first", Select).value = choices[0][1]
+                output.update("Choose one session or two to compare. Difference is first minus second.")
+                return
+            table = Table(expand=True, padding=(0, 0))
+            table.add_column("Measure")
+            table.add_column("First", justify="right")
+            comparing = bool(params.get("compare"))
+            if comparing:
+                table.add_column("Second", justify="right")
+                table.add_column("Diff", justify="right")
+            for row in data["values_by_metric"]:
+                keys = ("now", "previous", "difference") if comparing else ("now",)
+                table.add_row(
+                    row["label"],
+                    *(
+                        "—" if row[k] is None else f"{row[k]:,}" if isinstance(row[k], int) else f"{row[k]:,.2f}"
+                        for k in keys
+                    ),
+                )
+            output.update(table)
+        except (OSError, ValueError) as exc:
+            output.update(f"Could not read saved statistics. {exc}")
+        finally:
+            if self.is_mounted:
+                button.disabled = not self._allowed() or not choices_available
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Read at most two chosen sessions or return to the live figures."""
+        if event.button.id == "session-close":
+            self.action_close()
+            return
+        first = self.query_one("#session-first", Select).value
+        second = self.query_one("#session-second", Select).value
+        if not isinstance(first, str):
+            self.notify("Choose a session first.")
+            return
+        params = {"session": first}
+        if second == first:
+            self.notify("Choose a different second session or clear the comparison.")
+            return
+        if isinstance(second, str):
+            params["compare"] = second
+        self.query_one("#session-output", Static).update("Reading saved statistics…")
+        self._load(params)
+
+    def action_close(self) -> None:
+        """Dismiss the session picker."""
+        self.dismiss()
 
 
 class StatsView(Vertical):
@@ -55,15 +167,17 @@ class StatsView(Vertical):
         height: 1fr;
     }
     StatsView #stats-export-button {
-        width: auto;
+        width: 26;
         margin-bottom: 1;
     }
     """
 
-    def __init__(self) -> None:
+    def __init__(self, history_allowed: Callable[[], bool] | None = None) -> None:
         """Initialize the tab with no snapshot yet."""
         super().__init__()
+        self._history_allowed = history_allowed
         self._snapshot: WorkerStateSnapshot | None = None
+        self._export_enabled: bool | None = None
         self._maintenance_started_at: float | None = None
 
     def compose(self) -> ComposeResult:
@@ -71,7 +185,18 @@ class StatsView(Vertical):
         yield Static(id="stats-maintenance-clock")
         yield Button("Enable JSONL export", id="stats-export-button")
         with VerticalScroll(id="stats-body"):
+            if self._history_allowed:
+                yield Button("Earlier sessions", id="stats-history")
             yield Static(id="stats-headlines")
+            with Collapsible(title="Trend values", collapsed=True):
+                yield Select(
+                    [(window.value, window.value) for window in OverviewTrendWindow],
+                    value=OverviewTrendWindow.FIFTEEN_MINUTES.value,
+                    allow_blank=False,
+                    id="stats-window",
+                )
+                yield Button("Show latest values", id="stats-values")
+                yield Static("Choose a window to read its values from oldest to newest.", id="stats-numbers")
             yield CardEarningView()
             yield StartupMeasurementView()
             yield Static(id="stats-governors")
@@ -106,8 +231,16 @@ class StatsView(Vertical):
         static.update(text)
         static.display = True
 
-    def update_snapshot(self, snapshot: WorkerStateSnapshot | None) -> None:
-        """Refresh all stats panels from the latest worker snapshot."""
+    def update_snapshot(self, snapshot: WorkerStateSnapshot | None, *, render_readings: bool = True) -> None:
+        """Always update the live export control, even when the stats panels are frozen."""
+        if self._history_allowed:
+            self.query_one("#stats-history", Button).display = self._history_allowed()
+        self._export_enabled = snapshot.stats_export.enabled if snapshot is not None else None
+        button = self.query_one("#stats-export-button", Button)
+        button.disabled = self._export_enabled is None
+        button.label = "Disable JSONL export" if self._export_enabled else "Enable JSONL export"
+        if not render_readings:
+            return
         self._snapshot = snapshot
         if snapshot is None:
             placeholder = Panel(
@@ -117,8 +250,6 @@ class StatsView(Vertical):
             )
             self.query_one("#stats-headlines", Static).update(placeholder)
             return
-        button = self.query_one("#stats-export-button", Button)
-        button.label = "Disable JSONL export" if snapshot.stats_export.enabled else "Enable JSONL export"
         self.query_one("#stats-headlines", Static).update(self._render_headlines(snapshot))
         # Card earning measures image jobs, so a worker that does not serve them shows the section only once
         # it has figures. Assigning display restyles the subtree even when unchanged, so it is compared first.
@@ -166,11 +297,42 @@ class StatsView(Vertical):
         if form_static.display:
             form_static.update(self._render_form_rollups(snapshot.stats_form_rollups))
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Translate the export button into a typed request handled by the app."""
-        if event.button.id != "stats-export-button" or self._snapshot is None:
+    def on_select_changed(self, event: Select.Changed) -> None:
+        """Refresh numeric readings when the operator changes the trend window."""
+        if event.select.id == "stats-window" and isinstance(event.value, str):
+            self._show_trends(event.value)
+
+    def _show_trends(self, window: str) -> None:
+        output = self.query_one("#stats-numbers", Static)
+        values = trend_charts(self._snapshot, {"window": window}) if self._snapshot else {}
+        charts = values.get("charts", [])
+        if not charts:
+            output.update("Waiting for two recorded readings.")
             return
-        self.post_message(self.ExportToggled(not self._snapshot.stats_export.enabled))
+        duration = values["slice_seconds"]
+        table = Table(title=f"{window} · {duration:g}s per slice · oldest first", expand=True, padding=(0, 0))
+        table.add_column("Slice")
+        headlines = []
+        for chart in charts:
+            table.add_column(chart["heading"] + (" (%)" if chart["units"].startswith("%") else ""), justify="right")
+            rate = chart["value"]
+            value = f"{rate:,.2f} {chart['units']}" if rate is not None else "Not measured yet"
+            headlines.append(Text(f"{chart['heading']} · {value}"))
+        for index, row in enumerate(zip(*(chart["numbers"] for chart in charts), strict=True), 1):
+            table.add_row(str(index), *("—" if v is None else f"{v:,.2f}" for v in row))
+        output.update(Group(*headlines, Text("Empty slices can indicate missing readings."), table))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Inspect recorded sessions or request a live export change."""
+        if event.button.id == "stats-values":
+            self._show_trends(str(self.query_one("#stats-window", Select).value))
+            return
+        if event.button.id == "stats-history" and self._history_allowed:
+            self.app.push_screen(SessionHistoryModal(self._history_allowed))
+            return
+        if event.button.id != "stats-export-button" or self._export_enabled is None:
+            return
+        self.post_message(self.ExportToggled(not self._export_enabled))
 
     @staticmethod
     def _shows_workload_split(snapshot: WorkerStateSnapshot) -> bool:

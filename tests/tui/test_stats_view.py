@@ -112,3 +112,39 @@ def test_the_workload_split_stays_hidden_on_an_image_only_worker() -> None:
     )
 
     assert StatsView._shows_workload_split(snapshot) is False
+
+
+async def test_session_history_from_stats() -> None:
+    """The terminal shows the same recorded metric differences as the browser, even when stopped."""
+    from textual.app import App, ComposeResult
+    from textual.widgets import Button, Select, Static
+
+    from horde_worker_regen.stats_operations import default_stats_dir
+    from horde_worker_regen.tui.widgets.stats import SessionHistoryModal
+
+    class StatsApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield StatsView(history_allowed=lambda: True)
+
+    directory = default_stats_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    row = '{"event":"job_completed","job":{"kudos_reward":14}}\n'
+    for count in (1, 2):
+        (directory / f"stats-v1-2026010{count}-010101-000.jsonl").write_text(row * count, encoding="utf-8")
+    app = StatsApp()
+    async with app.run_test(size=(80, 30)) as pilot:
+        await pilot.click("#stats-history")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        modal = app.screen
+        assert isinstance(modal, SessionHistoryModal)
+        assert modal.query_one("#session-first", Select).value == "20260102-010101 v1"
+        modal.query_one("#session-second", Select).value = "20260101-010101 v1"
+        modal.query_one("#session-show", Button).press()
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        output = _render(modal.query_one("#session-output", Static).content)
+        assert "Recorded kudos" in output
+        assert "28.00" in output and "14.00" in output and "Diff" in output
+        await pilot.press("escape")
+        assert app.screen is not modal

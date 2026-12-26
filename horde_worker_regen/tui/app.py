@@ -744,7 +744,7 @@ class HordeWorkerTUI(App[None]):
                     "changing. It is a record of what happened.",
                     PRIMERS.get("Stats", ()),
                 )
-                yield StatsView()
+                yield StatsView(history_allowed=self._can_read_stats_history)
             with TabPane("Control", id="tab-control"):
                 yield TabPrimer(
                     "Start, stop, pause or restart the worker here, and set horde maintenance. The worker "
@@ -1233,6 +1233,14 @@ class HordeWorkerTUI(App[None]):
             # The refresh interval can fire during mount or teardown; skip until the DOM is ready.
             pass
         self._handle_benchmark_status_transition()
+
+    def _can_read_stats_history(self) -> bool:
+        """Only report retained sessions for the real worker in this installation."""
+        if self._supervisor.mode is not WorkerProcessMode.REAL:
+            return False
+        if isinstance(self._supervisor, AttachedWorkerSupervisor):
+            return self._supervisor.can_edit_config(self._config_path)
+        return True
 
     def on_stats_view_export_toggled(self, message: StatsView.ExportToggled) -> None:
         """Forward the Stats tab JSONL export toggle to the worker."""

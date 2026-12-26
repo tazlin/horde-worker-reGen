@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from horde_worker_regen.app_state import OverviewTrendWindow
+
+if TYPE_CHECKING:
+    from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerStateSnapshot
 
 TREND_WINDOW_SECONDS: dict[OverviewTrendWindow, float | None] = {
     OverviewTrendWindow.FIVE_MINUTES: 5 * 60.0,
@@ -132,3 +136,57 @@ def fixed_counter_deltas(
     rate_span = span if configured is not None else max(in_window[-1][0] - in_window[0][0], 1.0)
     sampled_span = max(in_window[-1][0] - in_window[0][0], 0.0)
     return (completed / rate_span * 3600.0 if rate_span > 0 else None), deltas, sampled_span
+
+
+def trend_charts(snapshot: WorkerStateSnapshot, params: dict[str, str]) -> dict[str, Any]:
+    """Bucket the same exact and decimated samples used by the terminal overview."""
+    try:
+        window = OverviewTrendWindow(params.get("window", "15m"))
+    except ValueError:
+        raise ValueError("Choose a trend window from the list.") from None
+    result: dict[str, Any] = {"window": window, "windows": list(OverviewTrendWindow), "charts": []}
+    history = snapshot.stats_history_backfill
+    if not history:
+        return result
+    records = {s.timestamp: s for s in (*history.all_session_samples, *history.recent_samples)}
+    latest = snapshot.latest_stats_sample
+    if latest:
+        records[latest.timestamp] = latest
+    if len(records) < 2:
+        return result
+    series = [records[t] for t in sorted(records)]
+    start = snapshot.session_start_time or series[0].timestamp
+    end = snapshot.timestamp
+    jobs, job_counts, _ = fixed_counter_deltas(
+        [(s.timestamp, s.jobs_submitted) for s in series], window, now=end, session_start=start
+    )
+    kudos_history = [
+        (s.timestamp, s.kudos_this_session, s.eligible_seconds_total)
+        for s in series
+        if s.kudos_this_session is not None
+    ]
+    earnings, kudos, _ = fixed_ratio_deltas(kudos_history, window, now=end, session_start=start)
+    duty = [(s.timestamp, s.gpu_duty_percent) for s in series if s.gpu_duty_percent is not None]
+    usage = fixed_float_buckets(duty, window, now=end, session_start=start)
+    measured = fixed_float_buckets([(t, 1.0) for t, _ in duty], window, now=end, session_start=start)
+    left, right, _ = trend_bounds(window, now=end, session_start=start)
+    result["slice_seconds"] = max(1.0, right - left) / len(usage)
+    charts = [("Requests submitted", job_counts, jobs, "per hour")]
+    if len(kudos_history) > 1:
+        charts.append(("Kudos earned", kudos, earnings, "per active hour"))
+    if duty:
+        charts.append(("GPU utilization", usage, duty[-1][1], "% at last reading"))
+    result["charts"] = [
+        {
+            "heading": heading,
+            "bars": values,
+            "numbers": [v if seen else None for v, seen in zip(values, measured, strict=True)]
+            if values is usage
+            else values,
+            "peak": max(values),
+            "value": value,
+            "units": units,
+        }
+        for heading, values, value, units in charts
+    ]
+    return result

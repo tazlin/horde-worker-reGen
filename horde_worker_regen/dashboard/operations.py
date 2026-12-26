@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import math
 import os
 import subprocess
 import sys
 import threading
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,13 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 from horde_worker_regen import __version__
 from horde_worker_regen.analysis.redaction import Redactor
-from horde_worker_regen.app_state import AppStateStore, OverviewTrendWindow
+from horde_worker_regen.app_state import AppStateStore
 from horde_worker_regen.benchmark.progress_channel import decode_plan_rows
 from horde_worker_regen.dashboard.assessment_controls import AXIS_GROUPS, TIER_TOGGLES
 from horde_worker_regen.dashboard.pages import Page
 from horde_worker_regen.dashboard.wording import humanize
 from horde_worker_regen.process_management.models.download_scheduler import DownloadPriorityPolicy
-from horde_worker_regen.process_management.scheduling.workload_kind import WorkloadKind
 from horde_worker_regen.tui.benchmark_launcher import (
     BenchmarkOptions,
     BenchmarkSupervisor,
@@ -35,7 +32,8 @@ from horde_worker_regen.tui.config_form import load_config, load_revision
 from horde_worker_regen.tui.formatters import WORKLOAD_LABELS, human_bytes
 from horde_worker_regen.tui.log_tailer import LogFollower, default_log_dir, discover_bridge_logs_grouped
 from horde_worker_regen.tui.recommendations import analyze
-from horde_worker_regen.tui.trends import fixed_counter_deltas, fixed_float_buckets, fixed_ratio_deltas
+from horde_worker_regen.tui.session_history import analysis_lock, session_history
+from horde_worker_regen.tui.trends import trend_charts
 from horde_worker_regen.tui.worker_launcher import SupervisorStatus, WorkerProcessMode
 
 if TYPE_CHECKING:
@@ -49,7 +47,6 @@ _TIERS = tuple(toggle.tier.value for toggle in TIER_TOGGLES)
 _AXES = tuple(toggle.axis.value for _, toggles in AXIS_GROUPS for toggle in toggles)
 _benchmark = BenchmarkSupervisor()
 _benchmark_lock = threading.RLock()
-_analysis_lock = threading.Lock()
 _NEEDS_FILES_MESSAGE = "Open the dashboard on the computer that runs the worker, from the worker's folder."
 
 
@@ -121,7 +118,7 @@ def _diagnostics(params: dict[str, str]) -> dict[str, Any]:
     path = default_log_dir()
     if not path.exists() or not any(path.glob("bridge*.log")):
         return {"sessions": []}
-    if not _analysis_lock.acquire(blocking=False):
+    if not analysis_lock.acquire(blocking=False):
         raise ValueError("Log analysis is already running. Try again shortly.")
     try:
         redactor = _redactor()
@@ -136,7 +133,7 @@ def _diagnostics(params: dict[str, str]) -> dict[str, Any]:
             ]
         }
     finally:
-        _analysis_lock.release()
+        analysis_lock.release()
 
 
 def _assessment(params: dict[str, str]) -> dict[str, Any]:
@@ -203,124 +200,6 @@ def _assessment(params: dict[str, str]) -> dict[str, Any]:
         }
 
 
-def _trends(snapshot: WorkerStateSnapshot, params: dict[str, str]) -> dict[str, Any]:
-    """Bucket the same exact and decimated samples used by the terminal overview."""
-    try:
-        window = OverviewTrendWindow(params.get("window", "15m"))
-    except ValueError:
-        raise ValueError("Choose a trend window from the list.") from None
-    result: dict[str, Any] = {"window": window, "windows": list(OverviewTrendWindow), "charts": []}
-    history = snapshot.stats_history_backfill
-    if not history:
-        return result
-    records = {s.timestamp: s for s in (*history.all_session_samples, *history.recent_samples)}
-    latest = snapshot.latest_stats_sample
-    if latest:
-        records[latest.timestamp] = latest
-    if len(records) < 2:
-        return result
-    series = [records[t] for t in sorted(records)]
-    start = snapshot.session_start_time or series[0].timestamp
-    end = snapshot.timestamp
-    jobs, job_counts, _ = fixed_counter_deltas(
-        [(s.timestamp, s.jobs_submitted) for s in series], window, now=end, session_start=start
-    )
-    kudos_history = [
-        (s.timestamp, s.kudos_this_session, s.eligible_seconds_total)
-        for s in series
-        if s.kudos_this_session is not None
-    ]
-    earnings, kudos, _ = fixed_ratio_deltas(kudos_history, window, now=end, session_start=start)
-    duty = [(s.timestamp, s.gpu_duty_percent) for s in series if s.gpu_duty_percent is not None]
-    usage = fixed_float_buckets(duty, window, now=end, session_start=start)
-    charts = [("Requests submitted", job_counts, jobs, "per hour")]
-    if len(kudos_history) > 1:
-        charts.append(("Kudos earned", kudos, earnings, "per active hour"))
-    if duty:
-        charts.append(("GPU utilization", usage, duty[-1][1], "% at last reading"))
-    result["charts"] = [
-        {"heading": heading, "bars": values, "peak": max(values), "value": value, "units": units}
-        for heading, values, value, units in charts
-    ]
-    return result
-
-
-def _session_summary(paths: list[Path]) -> dict[str, float | None]:
-    """Summarize exported completions across all roles without reading prompts or retaining raw rows."""
-    from horde_worker_regen.analysis.session_duty import read_stats_payloads
-
-    roles: Counter[str] = Counter()
-    faults = completed = paid = duty_samples = 0
-    kudos = duty = 0.0
-    start = end = None
-    for row in read_stats_payloads(paths):
-        if row.get("event") == "stats_sample" and isinstance(sample := row.get("sample"), dict):
-            stamp = sample.get("timestamp")
-            if isinstance(stamp, (int, float)) and math.isfinite(stamp):
-                start = stamp if start is None else min(start, stamp)
-                end = stamp if end is None else max(end, stamp)
-            busy = sample.get("gpu_duty_percent")
-            if isinstance(busy, (int, float)) and 0 <= busy <= 100:
-                duty_samples += 1
-                duty += busy
-        if row.get("event") != "job_completed" or not isinstance(job := row.get("job"), dict):
-            continue
-        if job.get("faulted"):
-            faults += 1
-            continue
-        completed += 1
-        roles[str(job.get("workload", WorkloadKind.IMAGE_GENERATION.value))] += 1
-        reward = job.get("kudos_reward")
-        if isinstance(reward, (int, float)) and math.isfinite(reward):
-            kudos += reward
-            paid += 1
-    return {
-        "Recorded minutes": (end - start) / 60 if end is not None and start is not None and end > start else None,
-        "Requests delivered": completed,
-        **{label: roles[kind.value] for kind, label in WORKLOAD_LABELS.items()},
-        "Faults": faults,
-        "Recorded kudos": kudos if paid else None,
-        "Kudos per rewarded request": kudos / paid if paid else None,
-        "Average GPU utilization (%)": duty / duty_samples if duty_samples else None,
-    }
-
-
-def _history(params: dict[str, str]) -> dict[str, Any]:
-    """Open at most two server-discovered retained sessions, only on explicit request."""
-    from horde_worker_regen.analysis.session_duty import discover_stats_sessions
-    from horde_worker_regen.stats_operations import default_stats_dir
-
-    sessions = {
-        key: paths
-        for key, paths in reversed(discover_stats_sessions(default_stats_dir()))
-        if not any(path.is_symlink() for path in paths)
-    }
-    chosen = params.get("session")
-    reference = params.get("compare")
-    values: list[dict[str, Any]] = []
-    if chosen:
-        if chosen not in sessions or (reference and reference not in sessions):
-            raise ValueError("A selected session is no longer available. Reopen saved sessions.")
-        if not _analysis_lock.acquire(blocking=False):
-            raise ValueError("An analysis is already running. Try again shortly.")
-        try:
-            selected = _session_summary(sessions[chosen])
-            previous = _session_summary(sessions[reference]) if reference else {}
-        finally:
-            _analysis_lock.release()
-        for label, now in selected.items():
-            old = previous.get(label)
-            values.append(
-                {
-                    "label": label,
-                    "now": now,
-                    "previous": old,
-                    "difference": now - old if now is not None and old is not None else None,
-                }
-            )
-    return {"sessions": list(sessions), "chosen": chosen, "reference": reference, "values_by_metric": values}
-
-
 @dataclass(frozen=True)
 class ToolRequest:
     """Represents one request for a tool page, with the attached host and its latest readings."""
@@ -353,12 +232,12 @@ def _downloads_view(request: ToolRequest) -> dict[str, Any]:
 
 def _stats_view(request: ToolRequest) -> dict[str, Any]:
     if request.params.get("history") == "1" and request.files:
-        return {"history": _history(request.params)}
+        return {"history": session_history(request.params)}
     snapshot = request.snapshot
     if snapshot is None:
         return {}
     return {
-        "trends": _trends(snapshot, request.params),
+        "trends": trend_charts(snapshot, request.params),
         "totals": {WORKLOAD_LABELS.get(kind, kind.value): row for kind, row in snapshot.workload_totals.items()},
         "rollups": {
             "Models": snapshot.stats_model_rollups,

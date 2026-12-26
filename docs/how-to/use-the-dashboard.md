@@ -522,6 +522,12 @@ Session statistics the worker owns: submitted and faulted jobs, kudos/hr while w
 card's own figure beside it on a multi-GPU worker), recoveries, slowdowns, no-work time, pipeline depth,
 and alchemy totals when alchemy is on.
 
+Choose **Earlier sessions** to read saved statistics while the worker is running or stopped.
+On the worker computer, choose one recorded session and optionally a second, then **Show results**.
+The difference is the first session minus the second. Only records still on disk count.
+Enable JSONL export to keep future sessions. Open **Trend values** and choose **Show latest values**
+to inspect the numbers behind the charts in your selected window.
+
 #### Card earning
 
 Under the session stats, the card earning section shows what each model earns per second of card time,

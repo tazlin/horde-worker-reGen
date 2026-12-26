@@ -71,7 +71,7 @@
         {% endfor %}
         <path d="M0 69H240" stroke="currentColor" opacity=".35"/>
       </svg>
-      <details><summary>The numbers</summary><p>{{ chart.bars | map("round", 2) | join(" · ") }}</p></details>
+      <details><summary>The numbers</summary><p>{% for n in chart.numbers %}{{ n | round(2) if n is not none else "—" }}{% if not loop.last %} · {% endif %}{% endfor %}</p></details>
     </div>
   {% else %}<p>Charts appear once the worker has recorded two readings.</p>{% endfor %}
   </div>
