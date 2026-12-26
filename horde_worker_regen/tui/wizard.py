@@ -1,13 +1,8 @@
-"""The Getting started page: the single surface that explains and performs worker setup.
+"""The Textual Getting started page for worker identity and image presets.
 
-Nothing else in the dashboard tells a newcomer what a worker needs or why, so this page carries the
-whole story: what the AI Horde is, which three things a worker cannot run without, and why models have
-to be downloaded before requests can be served. It then collects those three things inline, so the
-Config tab is somewhere to refine a working worker rather than somewhere setup happens.
-
-The page is shown automatically while ``bridgeData.yaml`` is unconfigured (see
-[`is_setup_incomplete`][horde_worker_regen.tui.wizard.is_setup_incomplete]) and stays reachable from the
-Simple home afterwards, because the presets and the explanations remain useful once a worker runs.
+The page uses the configured roles. Each enabled role needs its own worker name.
+The Config editor handles other role-specific options including the text model and
+alchemy forms. A contributor can return to this page from Simple home.
 
 Opening it costs nothing: construction and mount only paint, and every slow answer (the device probe,
 the model catalog, the disk pricing) is gathered on a worker thread and applied to the live page as it
@@ -31,14 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
-import enum
-import os
 from collections.abc import Coroutine
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rich.text import Text
+from ruamel.yaml.error import YAMLError
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -46,31 +39,36 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import Button, Input, Static, Switch
 
-from horde_worker_regen.tui.config_form import DEFAULT_CONFIG_PATH, load_config, save_config
-from horde_worker_regen.tui.formatters import human_bytes
+from horde_worker_regen.dashboard import presets
+from horde_worker_regen.dashboard.configuration import DEFAULT_API_KEY, is_setup_incomplete, name_errors
+from horde_worker_regen.dashboard.presets import (
+    FEATURE_KEYS,
+    PRESETS,
+    PRESETS_BY_KIND,
+    SUGGESTED_PRESET,
+    Preset,
+    PresetKind,
+    PresetPlan,
+    build_preset_plans,
+    preset_entries,
+    resolve_preset_models,
+    suggested_default_models,
+)
+from horde_worker_regen.tui.config_form import (
+    ALCHEMIST_NAME_RESERVED_DEFAULT,
+    DEFAULT_CONFIG_PATH,
+    SCRIBE_NAME_RESERVED_DEFAULT,
+    load_revision,
+    save_config,
+)
+from horde_worker_regen.tui.config_form import (
+    DREAMER_NAME_RESERVED_DEFAULT as DEFAULT_DREAMER_NAME,
+)
 from horde_worker_regen.tui.horde_validation import AdvisoryStatus, check_worker_name_available, verify_api_key
-from horde_worker_regen.tui.model_catalog import MetaKind, build_meta_instruction, is_meta_instruction
-from horde_worker_regen.tui.model_resolution import resolve_effective_models
+from horde_worker_regen.tui.model_catalog import is_meta_instruction
 from horde_worker_regen.tui.widgets.model_picker import ModelPickerModal, ModelPickerResult
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from horde_model_reference.model_reference_records import GenericModelRecord
-
-    from horde_worker_regen.model_download_plan import DownloadPlan
-    from horde_worker_regen.tui.model_catalog import ModelInfo
-
-DEFAULT_API_KEY = "0000000000"
-"""The placeholder key shipped in bridgeData_template.yaml; treated as "not set"."""
-
-DEFAULT_DREAMER_NAME = "An Awesome Dreamer"
-"""The placeholder worker name shipped in the template; the horde rejects duplicates, so it must change."""
-
 REGISTER_URL = "https://aihorde.net/register"
-
-_SHOWCASE_SDXL_VRAM_MB = 20_000
-"""Above this much VRAM the showcase preset offers a second SDXL model rather than one."""
 
 
 def _config_str(data: Any, key: str) -> str:  # noqa: ANN401 - ruamel CommentedMap / dict
@@ -80,334 +78,6 @@ def _config_str(data: Any, key: str) -> str:  # noqa: ANN401 - ruamel CommentedM
     except AttributeError:
         return ""
     return "" if value is None else str(value).strip()
-
-
-def is_setup_incomplete(config_path: Path = DEFAULT_CONFIG_PATH) -> bool:
-    """Return whether bridgeData lacks a real API key or still uses the default worker name.
-
-    This is the trigger for showing the page automatically. A missing or unreadable file counts as
-    incomplete, and so do the template placeholders, so a freshly seeded config (the installer copies
-    the template) leads straight into setup.
-    """
-    try:
-        data = load_config(config_path)
-    except Exception:  # noqa: BLE001 - an unreadable config is, for our purposes, an unconfigured one
-        return True
-    api_key = _config_str(data, "api_key")
-    dreamer_name = _config_str(data, "dreamer_name")
-    if not api_key or api_key == DEFAULT_API_KEY:
-        return True
-    return not dreamer_name or dreamer_name == DEFAULT_DREAMER_NAME
-
-
-_probed_vram_mb: tuple[int | None] | None = None
-"""The probe's answer once it has been asked, wrapped so that a ``None`` reading is still "asked"."""
-
-
-def _detect_total_vram_mb() -> int | None:
-    """Best-effort read of the primary device's total VRAM in MB, or None when unavailable.
-
-    Routes through the out-of-process accelerator probe (backend-agnostic across CUDA/ROCm/XPU/MPS/CPU,
-    not NVML) so non-NVIDIA cards size the presets correctly. The probe runs the torch-loading
-    enumeration in a subprocess, keeping the TUI process itself torch-free. Any failure or a zero
-    reading yields None so the caller falls back to a safe default rather than erroring.
-
-    Spawning that subprocess costs seconds, and the installed VRAM does not change while the dashboard
-    runs, so the answer is kept for the life of the process. Callers must still treat this as blocking:
-    the first ask pays the full cost. Under the test harness the probe is skipped entirely, matching how
-    the other out-of-process work here behaves.
-    """
-    global _probed_vram_mb
-    if _testing_mode():
-        return None
-    if _probed_vram_mb is not None:
-        return _probed_vram_mb[0]
-    total_mb: int | None = None
-    try:
-        from horde_worker_regen.utils.accelerator_probe import probe_accelerators
-
-        accelerators = probe_accelerators()
-    except Exception:  # noqa: BLE001 - "no GPU telemetry" is expected, not a crash
-        accelerators = []
-    if accelerators:
-        total_mb = accelerators[0].total_vram_mb or None
-    _probed_vram_mb = (total_mb,)
-    return total_mb
-
-
-def _top_n_for_vram(total_mb: int | None) -> int:
-    """The default ``top N`` size for a card with *total_mb* of VRAM (None when unknown).
-
-    Bigger cards can comfortably hold more resident models, so they get a larger N; without telemetry we
-    cannot tell, so we pick a conservative middle ground the user can change by picking their own models.
-    """
-    if total_mb is None:
-        return 3
-    if total_mb >= 20_000:
-        return 5
-    if total_mb >= 10_000:
-        return 3
-    return 1
-
-
-def suggested_default_models() -> list[str]:
-    """A VRAM-aware initial model selection, defaulting to a safe ``top N`` popularity meta."""
-    return [build_meta_instruction(MetaKind.TOP_N, _top_n_for_vram(_detect_total_vram_mb()))]
-
-
-def _detect_installed_torch_build() -> str | None:
-    """The local build tag of the installed torch wheel (e.g. ``cu128``, ``cpu``, ``rocm6.4``).
-
-    Read from package metadata so we never import torch itself, which is slow and would pull a CUDA
-    context into the lightweight TUI process. Returns None when torch or its version is not findable.
-    """
-    try:
-        from importlib.metadata import version
-
-        raw = version("torch")
-    except Exception:  # noqa: BLE001 - "cannot tell which build" is expected, not a crash
-        return None
-    _, _, local = raw.partition("+")
-    return local or None
-
-
-def _backend_mismatch_warning(total_vram_mb: int | None) -> str:
-    """Text warning of an installed CPU build despite a detected NVIDIA GPU, else ``""``.
-
-    The device probe talks to the driver, not torch, so a present GPU still reports its VRAM even when
-    the CPU wheel is installed; pairing that with a ``+cpu`` build is the classic "why is it so slow"
-    trap. When no device telemetry is available there is nothing to compare against.
-    """
-    if total_vram_mb is None:
-        return ""
-    build = _detect_installed_torch_build()
-    if build is not None and build.startswith("cpu"):
-        return (
-            "An NVIDIA GPU was detected, but the CPU build of PyTorch is installed, so the worker "
-            "would run roughly 100x slower. Re-run the installer with HORDE_WORKER_BACKEND=cu128 "
-            "to fix this."
-        )
-    return ""
-
-
-def _testing_mode() -> bool:
-    """Whether we are running under the test harness, where network-touching work is skipped."""
-    return bool(os.environ.get("AI_HORDE_TESTING"))
-
-
-class PresetKind(enum.StrEnum):
-    """The three offered starting points, from smallest footprint to largest."""
-
-    ESSENTIALS = "essentials"
-    RECOMMENDED = "recommended"
-    SHOWCASE = "showcase"
-
-
-@dataclasses.dataclass(frozen=True)
-class Preset:
-    """One offered starting point: what it serves, and the feature stance that goes with it."""
-
-    kind: PresetKind
-    title: str
-    offer: str
-    """One sentence on what choosing this gives the people asking for images."""
-    stance: str
-    """Plain wording for the kinds of work this preset accepts."""
-    features: dict[str, bool]
-    """bridgeData feature keys this preset writes."""
-
-
-PRESETS: tuple[Preset, ...] = (
-    Preset(
-        kind=PresetKind.ESSENTIALS,
-        title="Essentials",
-        offer="Serves the single most commonly requested model, which is the fastest way to be useful.",
-        stance="Accepts plain image requests and finishing touches (upscaling, face fixing).",
-        features={"allow_post_processing": True, "allow_lora": False, "allow_controlnet": False},
-    ),
-    Preset(
-        kind=PresetKind.RECOMMENDED,
-        title="Recommended",
-        offer="Serves the most-requested models your graphics card can hold, so few requests pass you by.",
-        stance=(
-            "Accepts plain image requests, finishing touches, and LoRA styles. LoRA files download on "
-            "demand and build up a separate cache over time."
-        ),
-        features={"allow_post_processing": True, "allow_lora": True, "allow_controlnet": False},
-    ),
-    Preset(
-        kind=PresetKind.SHOWCASE,
-        title="Showcase",
-        offer="Adds the larger SDXL models and the guided (ControlNet) requests that fewer workers accept.",
-        stance="Accepts everything the recommended preset does, plus ControlNet work. The largest download.",
-        features={"allow_post_processing": True, "allow_lora": True, "allow_controlnet": True},
-    ),
-)
-
-PRESETS_BY_KIND: dict[PresetKind, Preset] = {preset.kind: preset for preset in PRESETS}
-
-SUGGESTED_PRESET = PresetKind.RECOMMENDED
-"""The preset offered as the default choice."""
-
-FEATURE_KEYS: tuple[str, ...] = ("allow_post_processing", "allow_lora", "allow_controlnet")
-"""Every feature key a preset can write, so an unselected stance is written as False rather than left."""
-
-
-@dataclasses.dataclass(frozen=True)
-class PresetPlan:
-    """A preset resolved against the catalog and the disk it would need."""
-
-    kind: PresetKind
-    entries: list[str]
-    """What would be written to ``models_to_load`` (literal names and/or meta commands)."""
-    model_names: list[str]
-    """The concrete models the entries resolve to, empty when they could not be resolved."""
-    resolved: bool
-    """Whether the entries could be turned into a concrete model list at all."""
-    plan: DownloadPlan | None
-    """The disk picture for the resolved models, or None when sizes are unavailable."""
-
-    @property
-    def selectable(self) -> bool:
-        """Whether this preset can be chosen: its entries are known and nothing proves it will not fit.
-
-        A preset whose preview could not be resolved is still choosable as long as its entries are
-        known: the meta-command presets are expanded by the worker itself at startup, so a missing
-        catalog only costs the preview, never the choice. Only a preset whose entries are unknown, or
-        whose computed download does not fit the volume, is withheld.
-        """
-        if not self.entries:
-            return False
-        return self.plan is None or self.plan.fits
-
-    def disk_sentence(self) -> str:
-        """A one-line statement of what this preset costs on disk, honest about what is unknown."""
-        if not self.resolved:
-            return "The model list for this preset is not available yet."
-        if self.plan is None:
-            return "Download sizes are unavailable until the model list loads."
-        free = "an unknown amount" if self.plan.free_disk_bytes is None else human_bytes(self.plan.free_disk_bytes)
-        qualifier = "at least " if not self.plan.sizes_complete else "about "
-        sentence = (
-            f"Needs {qualifier}{human_bytes(self.plan.to_download_bytes)} downloaded. The models drive has {free} free"
-        )
-        if not self.plan.fits:
-            return f"{sentence}, {human_bytes(self.plan.shortfall_bytes)} too little."
-        return f"{sentence}."
-
-
-def _catalog_state() -> tuple[list[ModelInfo] | None, dict[str, int] | None]:
-    """Return the cached model catalog and usage stats without ever touching the network."""
-    from horde_worker_regen.tui.catalog_cache import CATALOG_CACHE
-
-    snapshot = CATALOG_CACHE.snapshot()
-    return snapshot.catalog, snapshot.popularity
-
-
-def _catalog_records() -> Mapping[str, GenericModelRecord] | None:
-    """Return the loaded model reference records, or None when nothing is loaded yet."""
-    from horde_worker_regen.tui.model_catalog import cached_image_records
-
-    try:
-        return cached_image_records()
-    except Exception:  # noqa: BLE001 - sizing is enrichment; a page without it is still usable
-        return None
-
-
-def _download_plan(model_names: list[str], records: Mapping[str, GenericModelRecord]) -> DownloadPlan:
-    """Price a concrete model list against the model volume."""
-    from horde_worker_regen.model_download_plan import compute_download_plan
-
-    return compute_download_plan(model_names, records)
-
-
-def _most_used_sdxl(catalog: list[ModelInfo], popularity: dict[str, int], count: int) -> list[str]:
-    """The ``count`` most-requested SDXL models in the catalog, in popularity order."""
-    sdxl = {model.name for model in catalog if model.baseline == "stable_diffusion_xl"}
-    ranked = sorted(popularity.items(), key=lambda item: item[1], reverse=True)
-    return [name for name, _uses in ranked if name in sdxl][:count]
-
-
-def preset_entries(
-    kind: PresetKind,
-    catalog: list[ModelInfo] | None,
-    popularity: dict[str, int] | None,
-    total_vram_mb: int | None,
-) -> list[str] | None:
-    """The ``models_to_load`` entries a preset would write, or None when they cannot be determined.
-
-    Essentials and Recommended are popularity meta commands, the same instruction the worker expands at
-    startup, so they stay correct as the horde's model usage moves. Showcase names its SDXL models
-    literally because no meta command expresses "the most-requested SDXL models"; that literal choice
-    needs the catalog and the usage stats, so it is the one preset that can be undeterminable.
-    """
-    top_n = _top_n_for_vram(total_vram_mb)
-    if kind is PresetKind.ESSENTIALS:
-        return [build_meta_instruction(MetaKind.TOP_N, 1)]
-    if kind is PresetKind.RECOMMENDED:
-        return [build_meta_instruction(MetaKind.TOP_N, top_n)]
-    if catalog is None or popularity is None:
-        return None
-    wanted = 2 if (total_vram_mb or 0) >= _SHOWCASE_SDXL_VRAM_MB else 1
-    sdxl = _most_used_sdxl(catalog, popularity, wanted)
-    if not sdxl:
-        return None
-    return [build_meta_instruction(MetaKind.TOP_N, top_n), *sdxl]
-
-
-def build_preset_plans(
-    catalog: list[ModelInfo] | None,
-    popularity: dict[str, int] | None,
-    records: Mapping[str, GenericModelRecord] | None,
-    *,
-    total_vram_mb: int | None,
-) -> dict[PresetKind, PresetPlan]:
-    """Resolve every preset and price it, degrading to "unknown" rather than failing.
-
-    Args:
-        catalog: The image-model catalog, or None when it has not loaded.
-        popularity: Model-name to last-month usage count, or None when the stats have not loaded.
-        records: The model reference records used for sizing, or None when unavailable.
-        total_vram_mb: The detected VRAM, which sizes the recommended and showcase selections.
-
-    Returns:
-        A plan per preset. A plan with ``resolved`` False could not name its models; one with a None
-        ``plan`` named them but could not price them.
-    """
-    plans: dict[PresetKind, PresetPlan] = {}
-    for preset in PRESETS:
-        entries = preset_entries(preset.kind, catalog, popularity, total_vram_mb)
-        if entries is None:
-            plans[preset.kind] = PresetPlan(preset.kind, [], [], resolved=False, plan=None)
-            continue
-        names = resolve_preset_models(entries, catalog, popularity)
-        if names is None:
-            plans[preset.kind] = PresetPlan(preset.kind, entries, [], resolved=False, plan=None)
-            continue
-        download_plan = None
-        if records is not None:
-            try:
-                download_plan = _download_plan(names, records)
-            except Exception:  # noqa: BLE001 - an unpriceable preset is still a choosable one
-                download_plan = None
-        plans[preset.kind] = PresetPlan(preset.kind, entries, names, resolved=True, plan=download_plan)
-    return plans
-
-
-def resolve_preset_models(
-    entries: list[str],
-    catalog: list[ModelInfo] | None,
-    popularity: dict[str, int] | None,
-) -> list[str] | None:
-    """Expand preset entries to the concrete models the worker would load, or None when it cannot.
-
-    Uses the same expansion the Config tab shows, so the page's model list and its disk figure describe
-    what the worker will really do with the entries being written.
-    """
-    result = resolve_effective_models(entries, [], catalog, load_large_models=False, popularity=popularity)
-    if not result.catalog_loaded or result.needs_resolve:
-        return None
-    return [row.name for row in result.included]
 
 
 _WHAT_IS_THE_HORDE = (
@@ -506,6 +176,10 @@ class GettingStartedScreen(Screen[bool]):
         """
         super().__init__()
         self._config_path = config_path
+        self._revision: str | None = None
+        self._dreamer = True
+        self._alchemist = False
+        self._scribe = False
         self._detected_vram_mb: int | None = None
         self._chosen = SUGGESTED_PRESET
         self._plans: dict[PresetKind, PresetPlan] = {}
@@ -519,7 +193,7 @@ class GettingStartedScreen(Screen[bool]):
             yield Static(_WHAT_IS_THE_HORDE, id="gs-what-is", classes="horde-card")
             yield Static(_WHAT_IS_NEEDED, id="gs-what-needed", classes="horde-card")
             yield Static("", id="gs-backend-warning", classes="gs-error")
-            yield Static("What will this computer offer?", classes="horde-card-title")
+            yield Static("What will this computer offer?", id="gs-offer", classes="horde-card-title")
             with Vertical(id="gs-presets"):
                 with Horizontal(id="gs-preset-row"):
                     for preset in PRESETS:
@@ -532,23 +206,25 @@ class GettingStartedScreen(Screen[bool]):
                 yield Button("Choose my own models instead", id="gs-browse")
             yield Static("Your details", classes="horde-card-title")
             with Vertical(classes="horde-card"):
-                yield Static("Worker name (public, and unique on the horde)")
+                yield Static("Image worker name (public and unique on the horde)", id="gs-dreamer-label")
                 yield Input(placeholder="Worker name", id="gs-name")
                 yield Static("", id="gs-name-error", classes="gs-error")
+                for role in ("alchemist", "scribe"):
+                    yield Static(f"{role.capitalize()} worker name (public and unique)", id=f"gs-{role}-label")
+                    yield Input(placeholder=f"{role.capitalize()} name", id=f"gs-{role}-name")
                 yield Static(f"API key (free from {REGISTER_URL})")
                 yield Input(placeholder="API key", password=True, id="gs-api-key")
                 yield Static("", id="gs-api-key-error", classes="gs-error")
                 with Vertical(id="gs-civitai"):
                     yield Static(
-                        "Civitai token (optional). LoRA files download from Civitai as needed for "
-                        "jobs. Some files require authentication, and a token from a free Civitai "
-                        "account allows them.",
+                        "Civitai token (optional). Without a saved token, LoRA jobs stay off. "
+                        "You can add a token and enable LoRA later in Config.",
                     )
                     yield Input(placeholder="Civitai API token", password=True, id="gs-civitai-token")
-                with Horizontal(classes="gs-field-row"):
+                with Horizontal(classes="gs-field-row", id="gs-content"):
                     yield Switch(id="gs-nsfw")
                     yield Static(
-                        "Accept adult requests. With this off, this computer is only asked for safe-for-work images.",
+                        "Accept adult requests for image and text generation.",
                     )
             with Horizontal(classes="horde-actions"):
                 yield Button("Save and close", id="gs-save", variant="success")
@@ -568,7 +244,8 @@ class GettingStartedScreen(Screen[bool]):
         self._seed_from_config()
         self.query_one("#gs-presets", Vertical).border_title = "Pick one"
         self._render_presets()
-        self._start_background_load()
+        if self._dreamer:
+            self._start_background_load()
         # The page opens on its explanation, which is the reason it exists. Focusing a field would
         # scroll the reader past it, so the first field is reached by Tab or by clicking it.
         self.query_one("#gs-page", VerticalScroll).scroll_home(animate=False)
@@ -576,9 +253,30 @@ class GettingStartedScreen(Screen[bool]):
     def _seed_from_config(self) -> None:
         """Pre-fill the fields with what bridgeData already holds, ignoring the template placeholders."""
         try:
-            data = load_config(self._config_path)
+            data, self._revision = load_revision(self._config_path)
         except Exception:  # noqa: BLE001 - an unreadable config just means nothing to pre-fill
             return
+        self._dreamer = bool(data.get("dreamer", True))
+        self._alchemist = bool(data.get("alchemist"))
+        self._scribe = bool(data.get("scribe"))
+        for role, enabled, placeholder in (
+            ("alchemist", self._alchemist, ALCHEMIST_NAME_RESERVED_DEFAULT),
+            ("scribe", self._scribe, SCRIBE_NAME_RESERVED_DEFAULT),
+        ):
+            self.query_one(f"#gs-{role}-label").display = enabled
+            widget = self.query_one(f"#gs-{role}-name", Input)
+            widget.display = enabled
+            name = _config_str(data, f"{role}_name")
+            if name != placeholder:
+                widget.value = name
+        for control in ("offer", "presets", "selection", "browse", "name", "name-error", "dreamer-label"):
+            self.query_one(f"#gs-{control}").display = self._dreamer
+        self.query_one("#gs-content").display = self._dreamer or self._scribe
+        if not self._dreamer:
+            self.query_one("#gs-what-is", Static).update("Help people by contributing to the AI Horde.")
+            self.query_one("#gs-what-needed", Static).update(
+                "Set a public name for each enabled role. Open Config to choose processing tasks or a text model."
+            )
         name = _config_str(data, "dreamer_name")
         if name and name != DEFAULT_DREAMER_NAME:
             self.query_one("#gs-name", Input).value = name
@@ -586,7 +284,7 @@ class GettingStartedScreen(Screen[bool]):
         if api_key and api_key != DEFAULT_API_KEY:
             self.query_one("#gs-api-key", Input).value = api_key
         with_nsfw = data.get("nsfw") if hasattr(data, "get") else None
-        self.query_one("#gs-nsfw", Switch).value = bool(with_nsfw)
+        self.query_one("#gs-nsfw", Switch).value = bool(with_nsfw) and api_key not in ("", DEFAULT_API_KEY)
         civitai_token = _config_str(data, "civitai_api_token")
         if civitai_token:
             self.query_one("#gs-civitai-token", Input).value = civitai_token
@@ -604,10 +302,10 @@ class GettingStartedScreen(Screen[bool]):
 
     def _load_page_data_blocking(self) -> None:
         """Probe, load and plan for the worker thread; every step degrades to "unknown" on failure."""
-        total_vram_mb = _detect_total_vram_mb()
-        warning = _backend_mismatch_warning(total_vram_mb)
+        total_vram_mb = presets._detect_total_vram_mb()
+        warning = presets._backend_mismatch_warning(total_vram_mb)
         self._publish_page_data(total_vram_mb, warning)
-        if _testing_mode():
+        if presets._testing_mode():
             return
         from horde_worker_regen.tui.catalog_cache import CATALOG_CACHE
 
@@ -619,8 +317,8 @@ class GettingStartedScreen(Screen[bool]):
 
     def _publish_page_data(self, total_vram_mb: int | None, warning: str) -> None:
         """Plan against whatever is cached now and hand the result to the UI thread (worker thread)."""
-        catalog, popularity = _catalog_state()
-        plans = build_preset_plans(catalog, popularity, _catalog_records(), total_vram_mb=total_vram_mb)
+        catalog, popularity = presets._catalog_state()
+        plans = build_preset_plans(catalog, popularity, presets._catalog_records(), total_vram_mb=total_vram_mb)
         self.app.call_from_thread(self._apply_page_data, total_vram_mb, warning, plans)
 
     def _apply_page_data(
@@ -664,7 +362,7 @@ class GettingStartedScreen(Screen[bool]):
     def _update_civitai_visibility(self) -> None:
         """Show the Civitai token only while the chosen stance accepts LoRA work, which is what needs it."""
         wants_lora = PRESETS_BY_KIND[self._chosen].features.get("allow_lora", False)
-        self.query_one("#gs-civitai", Vertical).display = wants_lora
+        self.query_one("#gs-civitai", Vertical).display = self._dreamer and wants_lora
 
     def _preset_text(self, preset: Preset, plan: PresetPlan | None) -> Text:
         """One option: its marker and title, what it offers, and what it costs (or that we are looking).
@@ -765,7 +463,7 @@ class GettingStartedScreen(Screen[bool]):
 
     def _run_advisory(self, coro: Coroutine[Any, Any, None], *, group: str) -> None:
         """Run an advisory coroutine off the UI thread, or discard it under the test harness."""
-        if _testing_mode():
+        if presets._testing_mode():
             coro.close()
             return
         self.run_worker(coro, group=group, exclusive=True)
@@ -800,26 +498,53 @@ class GettingStartedScreen(Screen[bool]):
 
     def _save(self) -> None:
         """Write the keys this page owns into bridgeData and dismiss, leaving every other key alone."""
-        name_ok = self._validate_name()
+        name_ok = not self._dreamer or self._validate_name()
         key_ok = self._validate_api_key()
         if not (name_ok and key_ok):
             return
         error = self.query_one("#gs-save-error", Static)
-        features = PRESETS_BY_KIND[self._chosen].features
+        if self._revision is None:
+            error.update("Could not read settings. Check bridgeData.yaml before saving.")
+            return
         try:
-            data = load_config(self._config_path)
+            if not (self._dreamer or self._alchemist or self._scribe):
+                error.update("Enable a role in Config before setting up this worker.")
+                return
+            data, revision = load_revision(self._config_path)
+            if revision != self._revision:
+                error.update("Settings changed elsewhere. Reopen Getting started before saving.")
+                return
             data["api_key"] = self._api_key()
-            data["dreamer_name"] = self._worker_name()
-            data["models_to_load"] = self._model_entries()
-            data["nsfw"] = self.query_one("#gs-nsfw", Switch).value
-            for key in FEATURE_KEYS:
-                data[key] = features.get(key, False)
-            civitai_token = self.query_one("#gs-civitai-token", Input).value.strip()
-            # An empty field means "leave whatever is there": the token is also settable on the Config
-            # tab, and a preset without LoRA hides this field entirely, so a blank is never a removal.
-            if civitai_token:
-                data["civitai_api_token"] = civitai_token
-            save_config(data, self._config_path)
+            if self._dreamer:
+                data["dreamer_name"] = self._worker_name()
+            for role, enabled in (("alchemist", self._alchemist), ("scribe", self._scribe)):
+                if enabled:
+                    data[f"{role}_name"] = self.query_one(f"#gs-{role}-name", Input).value.strip()
+            errors = name_errors(data)
+            if errors:
+                error.update(errors[0][1])
+                return
+            if self._dreamer or self._scribe:
+                data["nsfw"] = self.query_one("#gs-nsfw", Switch).value
+            if self._dreamer:
+                plan = self._plans.get(self._chosen)
+                if self._custom_models is None and plan is not None and not plan.selectable:
+                    error.update("Choose an available preset or select your own models.")
+                    return
+                token = self.query_one("#gs-civitai-token", Input).value.strip()
+                if token:
+                    data["civitai_api_token"] = token
+                data.update(
+                    presets.image_settings(
+                        PRESETS_BY_KIND[self._chosen],
+                        self._model_entries(),
+                        has_token=bool(_config_str(data, "civitai_api_token")),
+                    )
+                )
+            save_config(data, self._config_path, expected_revision=self._revision)
+        except (YAMLError, ValueError):
+            error.update("Could not read settings. Check bridgeData.yaml and reopen Getting started.")
+            return
         except OSError as write_error:
             error.update(f"Could not write {self._config_path}: {write_error}")
             return

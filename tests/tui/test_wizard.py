@@ -22,8 +22,10 @@ from textual.pilot import Pilot
 from textual.widgets import Button, Input, Static, Switch
 
 from horde_worker_regen.app_state import AppStateStore, ExperienceLevel, OnboardingChoice
+from horde_worker_regen.dashboard import presets
+from horde_worker_regen.dashboard.presets import _backend_mismatch_warning, _top_n_for_vram
 from horde_worker_regen.model_download_plan import DownloadPlan
-from horde_worker_regen.tui import horde_validation, wizard
+from horde_worker_regen.tui import horde_validation
 from horde_worker_regen.tui.app import HordeWorkerTUI
 from horde_worker_regen.tui.config_form import load_config, save_config
 from horde_worker_regen.tui.horde_validation import AdvisoryStatus, check_worker_name_available, verify_api_key
@@ -34,8 +36,6 @@ from horde_worker_regen.tui.wizard import (
     DEFAULT_DREAMER_NAME,
     GettingStartedScreen,
     PresetKind,
-    _backend_mismatch_warning,
-    _top_n_for_vram,
     build_preset_plans,
     is_setup_incomplete,
     preset_entries,
@@ -139,7 +139,7 @@ def test_top_n_for_vram_tiers(total_mb: int | None, expected_top_n: int) -> None
 
 def test_backend_mismatch_warns_on_cpu_build_with_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
     """A detected NVIDIA card paired with the CPU torch build triggers a loud warning."""
-    monkeypatch.setattr(wizard, "_detect_installed_torch_build", lambda: "cpu")
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cpu")
     warning = _backend_mismatch_warning(12_000)
     assert "cu128" in warning
     assert "CPU build" in warning
@@ -147,13 +147,13 @@ def test_backend_mismatch_warns_on_cpu_build_with_nvidia(monkeypatch: pytest.Mon
 
 def test_backend_mismatch_silent_on_cuda_build(monkeypatch: pytest.MonkeyPatch) -> None:
     """No warning when the CUDA build is installed alongside the NVIDIA card."""
-    monkeypatch.setattr(wizard, "_detect_installed_torch_build", lambda: "cu128")
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cu128")
     assert _backend_mismatch_warning(12_000) == ""
 
 
 def test_backend_mismatch_silent_without_device_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without device telemetry there is nothing to compare, so we stay silent."""
-    monkeypatch.setattr(wizard, "_detect_installed_torch_build", lambda: "cpu")
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cpu")
     assert _backend_mismatch_warning(None) == ""
 
 
@@ -180,7 +180,7 @@ def test_preset_plans_price_and_gate_on_free_space(monkeypatch: pytest.MonkeyPat
         # Showcase resolves to more models than the others, which is what makes it the one that overruns.
         return _plan(to_download=len(names) * 4 * _GB, free=9 * _GB)
 
-    monkeypatch.setattr(wizard, "_download_plan", _fake_plan)
+    monkeypatch.setattr(presets, "_download_plan", _fake_plan)
     plans = build_preset_plans(_CATALOG, _POPULARITY, _RECORDS, total_vram_mb=12_000)
 
     essentials = plans[PresetKind.ESSENTIALS]
@@ -197,7 +197,7 @@ def test_preset_plans_price_and_gate_on_free_space(monkeypatch: pytest.MonkeyPat
 def test_preset_plan_says_at_least_when_sizes_are_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model with no declared size makes the figure a lower bound, and it says so."""
     monkeypatch.setattr(
-        wizard,
+        presets,
         "_download_plan",
         lambda names, records: _plan(to_download=2 * _GB, free=99 * _GB, unknown=["Deliberate"]),
     )
@@ -234,12 +234,12 @@ class _PageHarness(App[None]):
 def _stub_catalog(monkeypatch: pytest.MonkeyPatch, *, loaded: bool = True) -> None:
     """Point the page at an in-memory catalog and a fixed disk plan, never the network."""
     if not loaded:
-        monkeypatch.setattr(wizard, "_catalog_state", lambda: (None, None))
-        monkeypatch.setattr(wizard, "_catalog_records", lambda: None)
+        monkeypatch.setattr(presets, "_catalog_state", lambda: (None, None))
+        monkeypatch.setattr(presets, "_catalog_records", lambda: None)
         return
-    monkeypatch.setattr(wizard, "_catalog_state", lambda: (_CATALOG, _POPULARITY))
-    monkeypatch.setattr(wizard, "_catalog_records", lambda: _RECORDS)
-    monkeypatch.setattr(wizard, "_download_plan", lambda names, records: _plan(to_download=2 * _GB, free=99 * _GB))
+    monkeypatch.setattr(presets, "_catalog_state", lambda: (_CATALOG, _POPULARITY))
+    monkeypatch.setattr(presets, "_catalog_records", lambda: _RECORDS)
+    monkeypatch.setattr(presets, "_download_plan", lambda names, records: _plan(to_download=2 * _GB, free=99 * _GB))
 
 
 async def _settle(pilot: Pilot[None], app: App[None], *, timeout: float = 5.0) -> None:
@@ -290,10 +290,10 @@ async def test_page_saves_only_the_keys_it_owns(tmp_path: Path, monkeypatch: pyt
 
 
 async def test_page_writes_the_recommended_stance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The suggested preset is pre-chosen, offers LoRA work, and writes its own model instruction."""
+    """Without a Civitai token, the suggested preset writes its model instruction and leaves LoRA off."""
     monkeypatch.chdir(tmp_path)
     _stub_catalog(monkeypatch)
-    monkeypatch.setattr(wizard, "_detect_total_vram_mb", lambda: 12_000)
+    monkeypatch.setattr(presets, "_detect_total_vram_mb", lambda: 12_000)
     config_path = tmp_path / "bridgeData.yaml"
 
     app = _PageHarness(config_path)
@@ -307,7 +307,7 @@ async def test_page_writes_the_recommended_stance(tmp_path: Path, monkeypatch: p
 
     written = load_config(config_path)
     assert written["models_to_load"] == ["top 3"]
-    assert written["allow_lora"] is True
+    assert written["allow_lora"] is False
     assert written["nsfw"] is False
     assert "civitai_api_token" not in written  # left blank, so no spurious key is written
 
@@ -402,14 +402,14 @@ async def test_page_blocks_saving_without_identity(tmp_path: Path, monkeypatch: 
 async def test_unfitting_preset_is_disabled_on_the_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A preset the volume cannot hold stays visible, greyed, with the shortfall stated."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(wizard, "_catalog_state", lambda: (_CATALOG, _POPULARITY))
-    monkeypatch.setattr(wizard, "_catalog_records", lambda: _RECORDS)
+    monkeypatch.setattr(presets, "_catalog_state", lambda: (_CATALOG, _POPULARITY))
+    monkeypatch.setattr(presets, "_catalog_records", lambda: _RECORDS)
     monkeypatch.setattr(
-        wizard,
+        presets,
         "_download_plan",
         lambda names, records: _plan(to_download=len(names) * 4 * _GB, free=9 * _GB),
     )
-    monkeypatch.setattr(wizard, "_detect_total_vram_mb", lambda: 12_000)
+    monkeypatch.setattr(presets, "_detect_total_vram_mb", lambda: 12_000)
 
     app = _PageHarness(tmp_path / "bridgeData.yaml")
     async with app.run_test(size=(120, 60)) as pilot:
@@ -449,7 +449,7 @@ def _blocking_probe(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
         release.wait(timeout=10)
         return 24_000
 
-    monkeypatch.setattr(wizard, "_detect_total_vram_mb", _probe)
+    monkeypatch.setattr(presets, "_detect_total_vram_mb", _probe)
     return release
 
 
@@ -604,3 +604,24 @@ def test_check_worker_name_available_status_mapping(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(horde_validation, "_fetch_worker_details", _boom)
     assert check_worker_name_available("x").status is AdvisoryStatus.UNKNOWN
+
+
+async def test_alchemy_setup_skips_disabled_dreamer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An alchemist-only setup saves the alchemist name and leaves image settings untouched."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text("dreamer: false\nalchemist: true\ndreamer_name: An Awesome Dreamer\n", encoding="utf-8")
+    app = _PageHarness(path)
+    async with app.run_test(size=(120, 60)) as pilot:
+        await pilot.pause()
+        assert not app.screen.query_one("#gs-name", Input).display
+        app.screen.query_one("#gs-alchemist-name", Input).value = "Volunteer"
+        app.screen.query_one("#gs-api-key", Input).value = "real-key"
+        await pilot.click("#gs-save")
+        await pilot.pause()
+    assert app.saved is True
+    assert not is_setup_incomplete(path)
+    data = load_config(path)
+    assert data["alchemist_name"] == "Volunteer"
+    assert data["dreamer_name"] == DEFAULT_DREAMER_NAME
+    assert "models_to_load" not in data

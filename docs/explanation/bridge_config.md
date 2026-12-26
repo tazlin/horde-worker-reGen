@@ -75,6 +75,30 @@ under either the documented `AIWORKER_REGEN_<FIELD>` prefix or the historical
 field is set under both). For example, `AIWORKER_REGEN_HORDE_URL` and
 `AIWORKER_HORDE_URL` both set `horde_url`.
 
+## Shared dashboard configuration
+
+The terminal and native browser use the same field catalogue, name validation, preset planning,
+interlock checks and YAML writer. The setup check uses the names of the enabled roles only. An
+alchemy-only or text-only worker can leave the image worker name at its template value. Each enabled
+role needs a unique name. New workers start with the adult-request switch off in guided setup.
+A choice here covers both image and text generation.
+
+The native editor reads a limited view of the configured fields. Credentials have a presence flag
+and an empty replacement field. A blank field leaves the stored value alone. A preview validates
+the pending changes and identifies settings that require a restart. It leaves the file untouched.
+The native setup form accepts only the role, identity, image preset, content, processing and text
+settings needed for guided setup. The full editor also offers the existing hardware presets,
+the model catalogue and per-card settings.
+
+Each dashboard records the revision of the YAML file when it opens the file. Writers take a per-file lock under
+`.horde_worker_regen/locks/`, check that revision and atomically replace the file. If another tab
+or editor saved changes since the form opened, reload the form before editing again. This check
+also applies to a change made by the terminal while the browser is open.
+
+The Recommended and Showcase setup presets work without a Civitai token. Both leave LoRA off
+until you supply a token and enable it. An existing saved token counts and is preserved.
+A model selected through a popularity rule may still require a login to download.
+
 ## Config tab save checks and presets
 
 The dashboard's **Config** tab is the preferred editor for operator-facing
@@ -92,7 +116,7 @@ no worker process is running. Persistent warnings stay visible above the tabs;
 blocking errors still stop the save and jump to the relevant tab. The guarded
 combinations include inpainting without img2img, SDXL ControlNet without
 ControlNet, post-processing enabled while the post-processing lane is off, LoRA
-without a CivitAI token, both worker roles disabled, extra-slow mode combined
+without a CivitAI token, all three worker roles disabled, extra-slow mode combined
 with incompatible throughput settings, and exact model names present in both
 load and skip lists. A `TOP`/`BOTTOM`/`ALL` model rule without a CivitAI token is
 a warning: the worker downloads without one, and only a selected Civitai-hosted

@@ -298,3 +298,10 @@ def diff_preset(preset: ConfigPreset, current: dict[str, Any]) -> list[PresetDif
         )
         for change in preset.changes
     ]
+
+
+def initially_selected(change: PresetChange, current: dict[str, Any]) -> bool:
+    """Apply the hardware preset's default selection and withhold LoRA until credentials exist."""
+    return change.default_selected and not (
+        change.key == "allow_lora" and change.value is True and not str(current.get("civitai_api_token") or "").strip()
+    )

@@ -29,6 +29,16 @@ class ConfigValidationIssue:
 _META_PREFIXES = ("top", "bottom", "all")
 
 
+def blocks_save(issue: ConfigValidationIssue, saved_issues: frozenset[ConfigValidationIssue]) -> bool:
+    """Whether an interlock finding blocks the save: an error the pending edits introduce.
+
+    An error the file already has is not made worse by this save, and refusing the save would strand an
+    operator who cannot fix it from here, such as a missing Civitai token on a remote dashboard, which
+    withholds the token field. Such an error is reported beside the warnings instead.
+    """
+    return issue.severity is ConfigValidationSeverity.ERROR and issue not in saved_issues
+
+
 def _field_default(key: str) -> Any:  # noqa: ANN401 - defaults are heterogeneous by field kind
     """The value a form field takes when the key is absent from the file, read from the field's own row."""
     return next(field for field in CONFIG_FIELDS if field.key == key).default()

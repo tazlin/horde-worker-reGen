@@ -43,7 +43,7 @@ from horde_worker_regen.benchmark.progress_channel import (
     SuggestionDecisionRow,
 )
 from horde_worker_regen.process_management.lifecycle.owned_process_registry import kill_process_tree
-from horde_worker_regen.tui.config_form import DEFAULT_CONFIG_PATH, load_config, save_config
+from horde_worker_regen.tui.config_form import DEFAULT_CONFIG_PATH, load_revision, save_config
 
 if TYPE_CHECKING:
     from horde_worker_regen.benchmark.capabilities.result import CapabilityReport, SuggestedBridgeData
@@ -572,18 +572,27 @@ def suggested_config_overrides(suggested: SuggestedBridgeData) -> dict[str, obje
     return overrides
 
 
-def apply_suggested_to_config(suggested: SuggestedBridgeData, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+def apply_suggested_to_config(
+    suggested: SuggestedBridgeData, config_path: Path = DEFAULT_CONFIG_PATH, *, expected_revision: str | None = None
+) -> None:
     """Write the benchmark's recommended values into ``bridgeData.yaml``, preserving comments."""
-    apply_known_good_to_config(suggested_config_overrides(suggested), config_path)
+    apply_known_good_to_config(suggested_config_overrides(suggested), config_path, expected_revision=expected_revision)
 
 
-def apply_known_good_to_config(config_snapshot: Mapping[str, object], config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+def apply_known_good_to_config(
+    config_snapshot: Mapping[str, object],
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    expected_revision: str | None = None,
+) -> None:
     """Write a configuration snapshot back into ``bridgeData.yaml``, preserving comments and other keys.
 
     Reuses the config editor's ruamel read/write so untouched keys and comments survive. Shared by applying a
     fresh benchmark recommendation and restoring a previously known-good configuration.
     """
-    data = load_config(config_path)
+    data, revision = load_revision(config_path)
+    if expected_revision is not None and expected_revision != revision:
+        raise FileExistsError("The configuration changed since this assessment was opened.")
     removals = config_snapshot.get("clear_card_fields", {})
     cards = data.get("gpu_overrides", {})
     if isinstance(removals, dict) and isinstance(cards, dict):
@@ -618,7 +627,7 @@ def apply_known_good_to_config(config_snapshot: Mapping[str, object], config_pat
                 if key == "allow_painting":
                     data.pop("allow_inpainting", None)
                 data[key] = value
-    save_config(data, config_path)
+    save_config(data, config_path, expected_revision=revision)
 
 
 def record_suggested_as_known_good(suggested: SuggestedBridgeData, *, worker_version: str) -> None:

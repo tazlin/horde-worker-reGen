@@ -13,10 +13,14 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
+import io
+import math
 from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
 from horde_model_reference.text_backend_names import TEXT_BACKENDS
 from pydantic import TypeAdapter, ValidationError
 from ruamel.yaml import YAML
@@ -226,6 +230,28 @@ SECTIONS = (
 
 # Sub-tab grouping for the config editor: each tab bundles related sections so no single page
 # requires long scrolling. Order is the tab order; "Models" is its own tab (the unified panel).
+SIMPLE_SUBTABS: frozenset[str] = frozenset(
+    {"Essentials", "Models", "Content", "Features", "Alchemy", "Text", "LoRA & Downloads"},
+)
+"""Sub-tab labels offered in the Simple experience.
+
+These include the decisions a contributor makes about their own worker: its identity, the models and forms
+it offers, and the content it accepts. Alchemy belongs here because an alchemist is a worker role in the
+same sense a dreamer is; its role switch, name, and offered forms answer the same questions the dreamer
+settings on Essentials and Features do, and Simple is the level an alchemist lands in by default. Text
+follows the same reasoning for the scribe, whose normal-tier fields are its role switch, its name and
+which model it serves; the tuning its backend takes is tiered out of this level per field.
+
+LoRA & Downloads belongs here for a different reason: bandwidth, cache size and the disk floor decide
+how much of a contributor's machine the worker consumes, which they have a direct stake in whatever they
+know about inference.
+
+The remaining pages are tuning surfaces. Their settings are interpretable only alongside the
+measurements that would justify changing them, so this level does not offer them. The Dashboard page is
+always offered, since it is the route to a fuller view.
+"""
+
+
 CONFIG_SUBTABS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Essentials", ("Connection", "Identity", "Roles")),
     ("Models", ("Models", "Workload policy")),
@@ -2242,21 +2268,50 @@ def _yaml() -> YAML:
     return yaml
 
 
+def load_revision(path: Path = DEFAULT_CONFIG_PATH) -> tuple[MutableMapping[str, Any], str]:
+    """Read a comment-preserving document and an opaque version from the exact same bytes."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = b""
+    data = _yaml().load(raw.decode("utf-8"))
+    if data is None:
+        data = _yaml().load("{}")
+    if not isinstance(data, MutableMapping):
+        raise ValueError("Expected a YAML mapping in the worker configuration.")
+    return data, hashlib.sha256(raw).hexdigest()
+
+
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Any:  # noqa: ANN401 - ruamel CommentedMap
-    """Load the YAML config (preserving comments). Returns an empty mapping if the file is absent."""
-    if not path.exists():
-        return _yaml().load("{}\n")
-    with path.open("r", encoding="utf-8") as handle:
-        data = _yaml().load(handle)
-    return data if data is not None else _yaml().load("{}\n")
+    """Load the YAML config (preserving comments). Return an empty mapping if the file is absent."""
+    return load_revision(path)[0]
 
 
-def save_config(data: Any, path: Path = DEFAULT_CONFIG_PATH) -> None:  # noqa: ANN401 - ruamel CommentedMap
-    """Write the YAML config back to ``path`` (atomic replace), preserving comments."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        _yaml().dump(data, handle)
-    tmp.replace(path)
+def save_config(
+    data: Any,  # noqa: ANN401 - ruamel CommentedMap
+    path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    expected_revision: str | None = None,
+) -> str:
+    """Serialize dashboard writers and return the revision of the atomically replaced file."""
+    path = path.resolve()
+    lock_dir = path.parent / ".horde_worker_regen" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    buffer = io.StringIO()
+    _yaml().dump(data, buffer)
+    raw = buffer.getvalue().encode("utf-8")
+    with FileLock(lock_dir / f"{path.name}.lock", timeout=3):
+        if expected_revision is not None:
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                current = b""
+            if hashlib.sha256(current).hexdigest() != expected_revision:
+                raise FileExistsError("Settings changed elsewhere. Reload before saving.")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def coerce_value(field: ConfigField, raw: object) -> object:
@@ -2274,6 +2329,8 @@ def coerce_value(field: ConfigField, raw: object) -> object:
         except ValueError as error:
             noun = "a whole number" if is_int else "a number"
             raise ValueError(f"{field.label} must be {noun}") from error
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{field.label} must be finite")
         minimum = field.minimum
         below_minimum = minimum is not None and value < minimum
         at_excluded_minimum = minimum is not None and field.exclusive_minimum and value == minimum
@@ -2360,6 +2417,7 @@ def coerce_value(field: ConfigField, raw: object) -> object:
 def validate_identity_names(
     dreamer_name: str,
     *,
+    dreamer_enabled: bool = True,
     alchemist_enabled: bool,
     alchemist_name: str,
     scribe_enabled: bool = False,
@@ -2375,8 +2433,8 @@ def validate_identity_names(
     in a role the operator does not serve blocks nothing; an empty list means the names are valid.
     """
     errors: list[tuple[str, str]] = []
-    dreamer = dreamer_name.strip()
-    if not dreamer:
+    dreamer = dreamer_name.strip() if dreamer_enabled else ""
+    if dreamer_enabled and not dreamer:
         errors.append(("dreamer_name", "Dreamer name is required (it is your worker's unique horde-wide name)"))
     elif dreamer == DREAMER_NAME_RESERVED_DEFAULT:
         errors.append(
@@ -2508,8 +2566,6 @@ def format_yaml_value(value: object) -> str:
     """Render a value into a compact YAML block for YAML text-area fields."""
     if value in (None, [], {}):
         return ""
-    import io
-
     buffer = io.StringIO()
     _yaml().dump(value, buffer)
     return buffer.getvalue().strip()

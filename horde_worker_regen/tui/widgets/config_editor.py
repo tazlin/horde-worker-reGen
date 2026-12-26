@@ -35,6 +35,7 @@ from horde_worker_regen.app_state import (
     KnownGpuInventory,
     OverviewViewMode,
 )
+from horde_worker_regen.dashboard.configuration import custom_model_draft
 from horde_worker_regen.tui.config_form import (
     CONFIG_FIELDS,
     CONFIG_SUBTABS,
@@ -43,6 +44,7 @@ from horde_worker_regen.tui.config_form import (
     MODELS_TO_LOAD_KEY,
     MODELS_TO_SKIP_KEY,
     SECTION_GUIDANCE,
+    SIMPLE_SUBTABS,
     ConfigField,
     FieldKind,
     coerce_value,
@@ -52,16 +54,23 @@ from horde_worker_regen.tui.config_form import (
     field_key_present,
     format_number,
     format_yaml_value,
-    load_config,
+    load_revision,
     read_gpu_device_indices,
     save_config,
     set_field_value,
     validate_identity_names,
 )
-from horde_worker_regen.tui.config_presets import BUILT_IN_PRESETS, ConfigPreset, PresetChange, diff_preset
+from horde_worker_regen.tui.config_presets import (
+    BUILT_IN_PRESETS,
+    ConfigPreset,
+    PresetChange,
+    diff_preset,
+    initially_selected,
+)
 from horde_worker_regen.tui.config_validation import (
     ConfigValidationIssue,
     ConfigValidationSeverity,
+    blocks_save,
     validate_config_interlocks,
 )
 from horde_worker_regen.tui.responsive import ResponsiveModalScreen
@@ -101,37 +110,6 @@ _SECTION_TO_SUBTAB: dict[str, str] = {section: label for label, sections in CONF
 _ADVANCED_SECTIONS: set[str] = {
     section for label, sections in CONFIG_SUBTABS if label == "Advanced" for section in sections
 }
-
-_SIMPLE_SUBTABS: frozenset[str] = frozenset(
-    {"Essentials", "Models", "Content", "Features", "Alchemy", "Text", "LoRA & Downloads"},
-)
-"""Sub-tab labels offered in the Simple experience.
-
-These include the decisions a contributor makes about their own worker: its identity, the models and forms
-it offers, and the content it accepts. Alchemy belongs here because an alchemist is a worker role in the
-same sense a dreamer is; its role switch, name, and offered forms answer the same questions the dreamer
-settings on Essentials and Features do, and Simple is the level an alchemist lands in by default. Text
-follows the same reasoning for the scribe, whose normal-tier fields are its role switch, its name and
-which model it serves; the tuning its backend takes is tiered out of this level per field.
-
-LoRA & Downloads belongs here for a different reason: bandwidth, cache size and the disk floor decide
-how much of a contributor's machine the worker consumes, which they have a direct stake in whatever they
-know about inference.
-
-The remaining pages are tuning surfaces. Their settings are interpretable only alongside the
-measurements that would justify changing them, so this level does not offer them. The Dashboard page is
-always offered, since it is the route to a fuller view.
-"""
-
-
-def _blocks_save(issue: ConfigValidationIssue, saved_issues: frozenset[ConfigValidationIssue]) -> bool:
-    """Whether an interlock finding blocks the save: an error the pending edits introduce.
-
-    An error the file already has is not made worse by this save, and refusing the save would strand an
-    operator who cannot fix it from here, such as a missing Civitai token on a remote dashboard, which
-    withholds the token field. Such an error is reported beside the warnings instead.
-    """
-    return issue.severity is ConfigValidationSeverity.ERROR and issue not in saved_issues
 
 
 def _sentence(message: str) -> str:
@@ -345,13 +323,7 @@ class ConfigPresetModal(ResponsiveModalScreen[dict[str, object] | None]):
     def _preset_checkbox(self, preset: ConfigPreset, change: PresetChange) -> Checkbox:
         """Create one selectable row for a preset change."""
         current = self._current.get(change.key)
-        selected = change.default_selected
-        if (
-            change.key == "allow_lora"
-            and change.value is True
-            and not str(self._current.get("civitai_api_token") or "")
-        ):
-            selected = False
+        selected = initially_selected(change, self._current)
         restart = " (needs restart)" if change.requires_restart else ""
         field = _FIELD_BY_KEY.get(change.key)
         label_key = field.label if field is not None else change.key
@@ -528,7 +500,7 @@ class ConfigEditorView(Vertical):
         """
         super().__init__()
         self._config_path = config_path
-        self._data = load_config(config_path)
+        self._data, self._revision = load_revision(config_path)
         self._mode = OverviewViewMode.NORMAL
         self._experience_level = experience_level
         self._display_density = display_density
@@ -567,7 +539,7 @@ class ConfigEditorView(Vertical):
         if self._mode is OverviewViewMode.THIN:
             return {_subtab_id(CONFIG_SUBTABS[0][0])}
         if self._experience_level is ExperienceLevel.SIMPLE:
-            return {_subtab_id(label) for label in _SIMPLE_SUBTABS} | {DASHBOARD_SUBTAB_ID}
+            return {_subtab_id(label) for label in SIMPLE_SUBTABS} | {DASHBOARD_SUBTAB_ID}
         return every_id | {DASHBOARD_SUBTAB_ID}
 
     def _apply_subtab_visibility(self) -> None:
@@ -999,7 +971,7 @@ class ConfigEditorView(Vertical):
 
     def _reload_from_disk(self) -> None:
         """Re-read the file and push values back into the widgets."""
-        self._data = load_config(self._config_path)
+        self._data, self._revision = load_revision(self._config_path)
         for field in _RENDERED_FIELDS:
             value = current_value(field, self._data)
             if field.kind is FieldKind.MODEL_LIST:
@@ -1093,10 +1065,10 @@ class ConfigEditorView(Vertical):
         interlock_errors = [
             (_FIELD_BY_KEY.get(issue.field_key, _FIELD_BY_KEY["dreamer"]), issue.message)
             for issue in validation_issues
-            if _blocks_save(issue, saved_issues)
+            if blocks_save(issue, saved_issues)
         ]
         validation_warnings = [
-            _advisory_text(issue) for issue in validation_issues if not _blocks_save(issue, saved_issues)
+            _advisory_text(issue) for issue in validation_issues if not blocks_save(issue, saved_issues)
         ]
 
         if errors or identity_errors or gpu_errors or interlock_errors:
@@ -1118,7 +1090,7 @@ class ConfigEditorView(Vertical):
                 set_field_value(field, self._data, value)
 
         try:
-            save_config(self._data, self._config_path)
+            self._revision = save_config(self._data, self._config_path, expected_revision=self._revision)
         except OSError as error:
             self._set_status(f"Failed to write {self._config_path}: {error}", "red")
             return False
@@ -1207,15 +1179,12 @@ class ConfigEditorView(Vertical):
         """Append a custom model record and optionally add it to the offer list."""
         if result is None:
             return
-        field = _FIELD_BY_KEY["custom_models"]
+        editor = self.query_one("#cfg-custom_models", TextArea)
         try:
-            current = coerce_value(field, self.query_one("#cfg-custom_models", TextArea).text)
+            editor.text = custom_model_draft(editor.text, result.record)
         except ValueError as error:
-            self._set_status(f"Fix Custom models YAML before adding another entry: {error}", "red")
+            self._set_status(f"Could not add custom model: {error}", "red")
             return
-        entries = list(current) if isinstance(current, list) else []
-        entries.append(result.record)
-        self.query_one("#cfg-custom_models", TextArea).text = format_yaml_value(entries)
         if result.add_to_models_to_load:
             with contextlib.suppress(Exception):
                 self.query_one(f"#mle-root-{MODELS_TO_LOAD_KEY}", ModelListEditor).add_entry(result.record["name"])
@@ -1282,6 +1251,7 @@ class ConfigEditorView(Vertical):
             (_FIELD_BY_KEY[key], message)
             for key, message in validate_identity_names(
                 dreamer,
+                dreamer_enabled=self._bool_widget_value("dreamer"),
                 alchemist_enabled=alchemist_enabled,
                 alchemist_name=alchemist,
                 scribe_enabled=scribe_enabled,
@@ -1502,8 +1472,8 @@ class ConfigEditorView(Vertical):
             return
         target.display = True
         saved_issues = frozenset(validate_config_interlocks(self._merged_config_state([])))
-        errors = [issue.message for issue in issues if _blocks_save(issue, saved_issues)]
-        warnings = [_advisory_text(issue) for issue in issues if not _blocks_save(issue, saved_issues)]
+        errors = [issue.message for issue in issues if blocks_save(issue, saved_issues)]
+        warnings = [_advisory_text(issue) for issue in issues if not blocks_save(issue, saved_issues)]
         shown = errors[:3] if errors else warnings[:3]
         prefix = "Fix before saving"
         style = "bold red"
