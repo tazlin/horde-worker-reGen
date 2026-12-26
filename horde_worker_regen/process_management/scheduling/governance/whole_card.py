@@ -49,7 +49,7 @@ from horde_worker_regen.process_management.resources.resource_budget import Stre
 from horde_worker_regen.process_management.scheduling.scheduler_budget import SchedulerBudget
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from horde_worker_regen.process_management.lifecycle.process_info import HordeProcessInfo
     from horde_worker_regen.process_management.scheduling.card_earning import CardEarningRate
@@ -69,6 +69,7 @@ __all__ = [
     "PopClaimHoldReason",
     "PopClaimValue",
     "PopClaimValueVerdict",
+    "ReleasedTeardownCopies",
     "WholeCardClaimPolicy",
     "RateBand",
     "WholeCardGovernor",
@@ -117,15 +118,17 @@ HEAVY_HEAD_LOAD_GRACE_SECONDS = 120.0
 the supervisor reads a wedge. Such a head bypasses the establish grace yet holds the queue the same way."""
 
 _MIN_HOLD_SECONDS = 90.0
-"""How long a fresh whole-card residency is immune to early release by a ready different-model head.
+"""How long a whole-card residency that has not run a job is immune to early release by a head of another model.
 
 Releasing a residency is not free: every sibling inference process the establishment stopped has to be
 respawned (~20s each, plus the preload that follows) and the safety process cycled back on-GPU, and the
 next heavy head then pays the whole teardown again. A residency released seconds after it was granted
 therefore buys one lighter job at the price of two full pool rebuilds, and a queue that alternates heavy
-and light heads can repeat that indefinitely. This floor amortizes the actuation already paid over at
-least a few jobs' worth of holding; it is deliberately shorter than the establish grace window so it can
-never be the thing that keeps a residency alive past the point the recovery supervisor is watching."""
+and light heads can repeat that indefinitely. This floor keeps a fresh teardown from being undone for another
+head. On a host where the released model's return to the card is paced, a residency that has run a job of its
+model has been paid for with work, so the floor stops applying to it
+(:meth:`WholeCardResidencyLedger.min_hold_active`). The floor is deliberately shorter than the establish grace
+window so it can never keep a residency alive past the point the recovery supervisor is watching."""
 
 _ESTABLISH_WINDOW_SECONDS = 240.0
 """Rolling window over which a card's whole-card establishments are counted by the rate limiter.
@@ -539,11 +542,18 @@ class WholeCardResidency:
     on-GPU); 0.0 when none. The restore churn also briefly makes the queue unservable, so the wedge grace must
     cover it too. A restore on a card whose allowance is spent does not open a window and does not touch this stamp."""
     min_hold_until: float = 0.0
-    """Wall-clock time before which this residency may not be released early for a different-model head.
+    """Wall-clock time before which this residency may not be released early for a head of another model.
 
-    Distinct from ``cooldown_until``, which is an operator-configured hold that a ready different-model head
-    may preempt: this floor is not preemptable, because the point of it is to amortize the teardown and
-    regrowth the establishment has already paid for. 0.0 when no residency is held."""
+    Distinct from ``cooldown_until``, the operator-configured hold, which ends when a head of another model is
+    queued. This floor is not preemptable, because the teardown and the regrowth would otherwise be paid for
+    little or no work. Where the released model's return is paced, a residency that has run a job
+    (``jobs_dispatched``) is no longer held by it. 0.0 when no residency is held."""
+    jobs_dispatched: int = 0
+    """How many jobs of the held model have been dispatched on this card since the establishment.
+
+    Written by :meth:`WholeCardResidencyLedger.note_job_dispatched`. The release path reads it only once the
+    model does not have a job pending or in progress, so a count above zero there means that a job ran under the grant
+    and has ended."""
     structural_complete_at: float = 0.0
     """When this residency's teardown first satisfied every structural leg (process count, safety, lanes).
 
@@ -596,6 +606,25 @@ class WholeCardResidency:
     The gate prices the head only once the teardown has done all it can, so such a hold means the card cannot seat
     the head whatever the residency does. The residency then can never converge, and the release path lets it go
     at once, inside its establish grace and its cooldown."""
+    released_teardown_model: str | None = None
+    """The model whose rung-2 grant on this card was released by a restore, or None once the card is granted again.
+
+    A restore leaves the model's weights on its lane, and a job for the model there needs a new establishment.
+    The job popper uses this to separate such a copy from one that can serve a job in place."""
+
+
+@dataclass(frozen=True)
+class ReleasedTeardownCopies:
+    """Represents what released rung-2 residencies left behind, as read by the job popper.
+
+    Attributes:
+        process_ids: The lanes whose loaded model was left there by a rung-2 residency released on the lane's
+            card, where that card has not been granted again.
+        releases_by_model: How many rung-2 residencies have been released for each model.
+    """
+
+    process_ids: frozenset[int]
+    releases_by_model: Mapping[str, int]
 
 
 class WholeCardGrantKind(StrEnum):
@@ -631,6 +660,7 @@ class WholeCardResidencyLedger:
     def __init__(self) -> None:
         """Initialize an empty ledger (no card holds a residency)."""
         self._residencies: dict[int | None, WholeCardResidency] = {}
+        self._teardown_releases: dict[str, int] = {}
 
     def state_for(self, device_index: int | None) -> WholeCardResidency:
         """Return the (lazily-created) residency state for ``device_index``.
@@ -684,6 +714,18 @@ class WholeCardResidencyLedger:
         state = self._residencies.get(device_index)
         return state is not None and state.model == model
 
+    def released_teardown_model(self, device_index: int | None) -> str | None:
+        """Return the model whose rung-2 grant on ``device_index`` was released and not granted again, or None."""
+        state = self._residencies.get(device_index)
+        return state.released_teardown_model if state is not None else None
+
+    def teardown_release_counts(self) -> dict[str, int]:
+        """Return how many rung-2 residencies have been released for each model, over every card.
+
+        A count only rises, so a polling reader can detect a release that happened between two of its reads.
+        """
+        return dict(self._teardown_releases)
+
     def record_grant(
         self,
         device_index: int | None,
@@ -725,6 +767,9 @@ class WholeCardResidencyLedger:
         the run's establishment does not open a minimum hold and is not counted by the rate limiter. A rung-2
         ask for the model a run holds is the teardown starting, so it is an establishment and restarts every
         clock. A rung-1 ask never demotes a held rung-2 grant.
+
+        A grant of either rung ends the card's record of a released rung-2 grant
+        (:meth:`released_teardown_model`), since the card's lanes then belong to the new grant.
         """
         state = self.state_for(device_index)
         promoting_run = (
@@ -747,6 +792,7 @@ class WholeCardResidencyLedger:
             tears_down = rung is DominanceRung.CANNOT_CO_RESIDE
             state.established_at = now
             state.min_hold_until = now + _MIN_HOLD_SECONDS if tears_down else now
+            state.jobs_dispatched = 0
             state.structural_complete_at = 0.0
             state.drain_reference_at = 0.0
             state.drain_reference_mb = 0.0
@@ -768,6 +814,7 @@ class WholeCardResidencyLedger:
             state.rung = rung
         state.model = model
         state.cooldown_until = cooldown_until
+        state.released_teardown_model = None
         return kind
 
     def record_restore(self, device_index: int | None, *, now: float, restore_grace_seconds: float = 0.0) -> None:
@@ -782,10 +829,21 @@ class WholeCardResidencyLedger:
         The window is granted for churn, so a caller that finds it had none to do withdraws the grant with
         :meth:`close_restore_window`. That is a narrower grant, not a shortened one: a window this card is
         genuinely inside still runs its full duration and nothing cuts it short.
+
+        The released model is recorded for the card until the card's next grant or until a job is dispatched
+        there without a grant (:meth:`note_job_dispatched`), and the release is counted for
+        the model (:meth:`released_teardown_model`, :meth:`teardown_release_counts`). The restore does not unload
+        the model, so its weights stay on a lane where a job for it would need a new establishment.
         """
         state = self.state_for(device_index)
         model = state.model
+        released_teardown_model = model if state.rung is DominanceRung.CANNOT_CO_RESIDE else None
         _clear_grant(state)
+        state.released_teardown_model = released_teardown_model
+        if released_teardown_model is not None:
+            self._teardown_releases[released_teardown_model] = (
+                self._teardown_releases.get(released_teardown_model, 0) + 1
+            )
         opened = self.grace_seconds_to_open(device_index, window_seconds=restore_grace_seconds, now=now)
         if restore_grace_seconds > 0.0 and opened == 0.0:
             self._disclose_grace_withheld(device_index, model=model, action="restore", now=now)
@@ -822,28 +880,73 @@ class WholeCardResidencyLedger:
         if state.grace_charges and state.grace_charges[-1][0] == granted_at:
             state.grace_charges.pop()
 
-    def min_hold_active(self, device_index: int | None, *, now: float) -> bool:
-        """Return whether this card's residency is still inside its non-preemptable minimum hold."""
+    def note_job_dispatched(self, device_index: int | None, *, model: str | None) -> None:
+        """Record that a job for ``model`` was dispatched on ``device_index``.
+
+        A job of the model that holds the card is counted for the grant, and :meth:`min_hold_active` reads that
+        count. A job of the model left on the card by a released rung-2 grant ends the record of that release
+        (:meth:`released_teardown_model`). A grant of either rung clears the record, so such a job was
+        dispatched without a grant, and the copy has then served a job in place.
+        """
         state = self._residencies.get(device_index)
-        if state is None or state.model is None:
-            return False
-        return now < state.min_hold_until
+        if state is None or model is None:
+            return
+        if state.model == model:
+            state.jobs_dispatched += 1
+        if state.released_teardown_model == model:
+            state.released_teardown_model = None
 
-    def min_hold_disclosure(self, device_index: int | None, *, now: float) -> str | None:
-        """Return what the minimum hold is withholding right now, or None when it is not in force.
+    def min_hold_active(
+        self,
+        device_index: int | None,
+        *,
+        now: float,
+        served_work_ends_hold: bool = False,
+    ) -> bool:
+        """Return whether the minimum hold keeps a head of another model from releasing this card's residency.
 
-        The stamp names :attr:`SchedulerBudget.WHOLE_CARD_MIN_HOLD`, which is the only runtime surface the
-        floor has: it holds a ready head without returning an admission verdict, so a reader who sees a
-        different-model head waiting behind a drained residency has nothing else to attribute it to. The
-        figures tick, so this belongs to a formatted line and never to a compared reason.
+        The hold is in force inside its window. A release seconds after the grant would otherwise pay two pool
+        rebuilds for one lighter job.
+
+        Args:
+            device_index: The ledger key of the card.
+            now: The current time.
+            served_work_ends_hold: Whether a job dispatched under the grant ends the hold. A release after served
+                work can be followed at once by a job that re-establishes the teardown, so the caller passes True
+                only on a host where the released model's return to the card is paced.
         """
         state = self._residencies.get(device_index)
         if state is None or state.model is None or now >= state.min_hold_until:
+            return False
+        return not (served_work_ends_hold and state.jobs_dispatched > 0)
+
+    def min_hold_disclosure(
+        self,
+        device_index: int | None,
+        *,
+        now: float,
+        served_work_ends_hold: bool = False,
+    ) -> str | None:
+        """Return what the minimum hold is withholding right now, or None when it is not in force.
+
+        The stamp names :attr:`SchedulerBudget.WHOLE_CARD_MIN_HOLD`, which is the only runtime surface of the
+        floor. The floor holds a queued head without returning an admission verdict, so a reader who sees a
+        head of another model waiting behind a drained residency cannot attribute the wait to anything else. The
+        figures tick, so this belongs to a formatted line and never to a compared reason.
+        ``served_work_ends_hold`` has the same meaning as in :meth:`min_hold_active`.
+        """
+        state = self._residencies.get(device_index)
+        if state is None or not self.min_hold_active(
+            device_index,
+            now=now,
+            served_work_ends_hold=served_work_ends_hold,
+        ):
             return None
+        served = ", has not run a job since" if state.jobs_dispatched == 0 else ""
         return (
             f"{SchedulerBudget.WHOLE_CARD_MIN_HOLD.value}: {state.model} took the card "
-            f"{now - state.established_at:.0f}s ago and is not preemptable for a further "
-            f"{state.min_hold_until - now:.0f}s"
+            f"{now - state.established_at:.0f}s ago{served} and is not preemptable for a "
+            f"further {state.min_hold_until - now:.0f}s"
         )
 
     def pop_claim(
@@ -1640,6 +1743,7 @@ def _clear_grant(state: WholeCardResidency) -> None:
     state.established_at = 0.0
     state.establish_grace_withheld = False
     state.min_hold_until = 0.0
+    state.jobs_dispatched = 0
     state.structural_complete_at = 0.0
     state.drain_reference_at = 0.0
     state.drain_reference_mb = 0.0

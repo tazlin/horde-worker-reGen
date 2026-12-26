@@ -16,6 +16,7 @@ from horde_worker_regen.process_management.jobs.large_model_pop_governor import 
 _FLUX = "Flux.1-Schnell fp8 (Compact)"
 _ZIMAGE = "Z-Image-Turbo"
 _CASCADE = "Stable Cascade 1.0"
+_KREA = "Krea2-Turbo_fp8"
 
 
 def _evaluate(
@@ -28,6 +29,8 @@ def _evaluate(
     reentry: float = 0.0,
     residency_active: bool = False,
     idle_escape: bool = False,
+    released: set[str] | None = None,
+    teardown_releases: int = 0,
 ) -> frozenset[str]:
     """Drive one governor cycle and return the withheld set."""
     decision = governor.evaluate(
@@ -38,6 +41,8 @@ def _evaluate(
         switch_min_seconds=switch,
         reentry_cooldown_seconds=reentry,
         idle_escape=idle_escape,
+        released_teardown_incumbents=frozenset(released or ()),
+        teardown_releases=teardown_releases,
     )
     return decision.withheld
 
@@ -155,6 +160,332 @@ class TestReentryCooldown:
         # A large model comes back into play (e.g. via the idle escape elsewhere): the cooldown is cleared.
         _evaluate(governor, candidate={_FLUX}, incumbent={_FLUX}, now=15.0, reentry=45.0)
         assert _evaluate(governor, candidate={_FLUX}, incumbent={_FLUX}, now=16.0, reentry=45.0) == frozenset()
+
+
+class TestReentryAfterATeardownRelease:
+    """A released teardown residency opens the re-entry window while its model's weights stay on a lane.
+
+    A job for the released model needs a new establishment, so the copy on the lane does not count as a large
+    model in play. ``_KREA`` stands for a model on a card that holds it only under a teardown.
+    """
+
+    def test_the_window_opens_at_the_release_with_the_weights_still_on_a_lane(self) -> None:
+        """The released model is withheld from the first cycle after the release, for the whole cooldown."""
+        governor = LargeModelPopGovernor()
+        _evaluate(governor, candidate={_KREA}, incumbent={_KREA}, now=0.0, reentry=180.0, residency_active=True)
+
+        after_release = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=100.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+        late_in_the_cooldown = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=279.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+        past_the_cooldown = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=281.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        assert after_release == frozenset({_KREA})
+        assert late_in_the_cooldown == frozenset({_KREA})
+        assert past_the_cooldown == frozenset()
+
+    def test_a_loaded_model_without_a_release_keeps_the_window_closed(self) -> None:
+        """Control: a model that can serve a job in place is not paced after its grant ends."""
+        governor = LargeModelPopGovernor()
+        _evaluate(governor, candidate={_FLUX}, incumbent={_FLUX}, now=0.0, reentry=180.0, residency_active=True)
+
+        withheld = _evaluate(governor, candidate={_FLUX}, incumbent={_FLUX}, now=100.0, reentry=180.0)
+
+        assert withheld == frozenset()
+
+    def test_the_window_does_not_restart_when_the_weights_later_leave_the_lane(self) -> None:
+        """The cooldown runs from the release. A later displacement of the model does not extend it."""
+        governor = LargeModelPopGovernor()
+        _evaluate(governor, candidate={_KREA}, incumbent={_KREA}, now=0.0, reentry=180.0, residency_active=True)
+        _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=100.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        displaced = _evaluate(
+            governor, candidate={_KREA}, incumbent=set(), now=116.0, reentry=180.0, teardown_releases=1
+        )
+        past_the_cooldown = _evaluate(
+            governor, candidate={_KREA}, incumbent=set(), now=281.0, reentry=180.0, teardown_releases=1
+        )
+
+        assert displaced == frozenset({_KREA})
+        assert past_the_cooldown == frozenset()
+
+    def test_a_release_between_two_cycles_opens_the_window_without_the_model_seen_in_play(self) -> None:
+        """A residency granted and released between two offer-building cycles still opens the window.
+
+        The governor only observes a cycle that builds an offer. The release count records a release that falls
+        between such cycles, whether the weights are on a lane or already displaced.
+        """
+        for released, incumbent in (({_KREA}, {_KREA}), (set(), set())):
+            governor = LargeModelPopGovernor()
+            _evaluate(governor, candidate={_KREA}, incumbent=set(), now=0.0, reentry=180.0)
+
+            withheld = _evaluate(
+                governor,
+                candidate={_KREA, _FLUX},
+                incumbent=incumbent,
+                now=60.0,
+                reentry=180.0,
+                released=released,
+                teardown_releases=1,
+            )
+
+            assert withheld == frozenset({_KREA, _FLUX}), (released, incumbent)
+
+    def test_a_second_release_opens_a_new_window_after_the_first_expired(self) -> None:
+        """Each release opens a separate window, including when no cycle observed the grant between the two."""
+        governor = LargeModelPopGovernor()
+        _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=0.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+        expired = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=200.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        second = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=400.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=2,
+        )
+
+        assert expired == frozenset()
+        assert second == frozenset({_KREA})
+
+    def test_an_expired_window_does_not_reopen_while_the_weights_stay_on_the_lane(self) -> None:
+        """One release opens one window. The copy that stays on the lane does not open another."""
+        governor = LargeModelPopGovernor()
+        _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=0.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        for now in (181.0, 400.0, 900.0):
+            withheld = _evaluate(
+                governor,
+                candidate={_KREA},
+                incumbent={_KREA},
+                now=now,
+                reentry=180.0,
+                released={_KREA},
+                teardown_releases=1,
+            )
+            assert withheld == frozenset(), now
+
+    def test_a_large_model_in_play_elsewhere_holds_the_window_closed(self) -> None:
+        """A large model that is queued or can serve a job in place stays in play after a release."""
+        governor = LargeModelPopGovernor()
+
+        withheld = _evaluate(
+            governor,
+            candidate={_KREA, _FLUX},
+            incumbent={_KREA, _FLUX},
+            now=100.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+        once_it_drains = _evaluate(
+            governor,
+            candidate={_KREA, _FLUX},
+            incumbent={_KREA},
+            now=130.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        assert withheld == frozenset()
+        assert once_it_drains == frozenset({_KREA, _FLUX})
+
+    def test_a_job_for_the_released_model_is_a_model_in_play(self) -> None:
+        """The released set does not include a model with a queued job, so the window closes for that model."""
+        governor = LargeModelPopGovernor()
+        _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=0.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        withheld = _evaluate(
+            governor, candidate={_KREA}, incumbent={_KREA}, now=5.0, reentry=180.0, teardown_releases=1
+        )
+
+        assert withheld == frozenset()
+
+    def test_a_held_grant_keeps_the_window_closed_after_a_release(self) -> None:
+        """A grant that followed the release holds the window closed until that grant is released too."""
+        governor = LargeModelPopGovernor()
+
+        while_held = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent=set(),
+            now=10.0,
+            reentry=180.0,
+            residency_active=True,
+            teardown_releases=1,
+        )
+        after_the_second_release = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=50.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=2,
+        )
+
+        assert while_held == frozenset()
+        assert after_the_second_release == frozenset({_KREA})
+
+    def test_the_idle_escape_offers_the_released_model(self) -> None:
+        """A worker that does not hold any work is offered every model inside the window."""
+        governor = LargeModelPopGovernor()
+
+        withheld = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=10.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+            idle_escape=True,
+        )
+
+        assert withheld == frozenset()
+
+    def test_a_zero_duration_does_not_withhold_the_released_model(self) -> None:
+        """A re-entry cooldown of zero is off after a release as it is after any drain."""
+        governor = LargeModelPopGovernor()
+
+        withheld = _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=10.0,
+            reentry=0.0,
+            switch=30.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        assert withheld == frozenset()
+
+    def test_the_released_model_stays_an_incumbent_for_the_switch_throttle(self) -> None:
+        """The switch throttle reads the whole incumbent set, so it still withholds a different large model."""
+        governor = LargeModelPopGovernor()
+        _evaluate(governor, candidate={_KREA}, incumbent={_KREA}, now=0.0, switch=30.0, residency_active=True)
+
+        withheld = _evaluate(
+            governor,
+            candidate={_KREA, _FLUX},
+            incumbent={_KREA},
+            now=10.0,
+            switch=30.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        assert withheld == frozenset({_FLUX})
+
+    def test_describe_reports_the_window_open_for_the_whole_cooldown(self) -> None:
+        """The status reads active from the release to the end of the cooldown, with the weights on the lane."""
+        governor = LargeModelPopGovernor()
+        _evaluate(
+            governor,
+            candidate={_KREA},
+            incumbent={_KREA},
+            now=100.0,
+            reentry=180.0,
+            released={_KREA},
+            teardown_releases=1,
+        )
+
+        def _status(now: float, *, displaced: bool = False) -> tuple[bool, float | None]:
+            status = governor.describe(
+                incumbent_large_models=frozenset() if displaced else frozenset({_KREA}),
+                released_teardown_incumbents=frozenset() if displaced else frozenset({_KREA}),
+                residency_active=False,
+                now=now,
+                switch_min_seconds=0.0,
+                reentry_cooldown_seconds=180.0,
+            )
+            return status.reentry_active, status.reentry_remaining_seconds
+
+        assert _status(100.0) == (True, 180.0)
+        assert _status(190.0) == (True, 90.0)
+        assert _status(279.0, displaced=True) == (True, 1.0)
+        assert _status(281.0) == (False, None)
+
+    def test_describe_without_the_released_set_reads_the_copy_as_in_play(self) -> None:
+        """Control: the status stays inactive for a loaded model that was not left behind by a release."""
+        governor = LargeModelPopGovernor()
+        _evaluate(governor, candidate={_FLUX}, incumbent={_FLUX}, now=100.0, reentry=180.0)
+
+        status = governor.describe(
+            incumbent_large_models=frozenset({_FLUX}),
+            residency_active=False,
+            now=110.0,
+            switch_min_seconds=0.0,
+            reentry_cooldown_seconds=180.0,
+        )
+
+        assert status.reentry_active is False
 
 
 class TestDescribe:

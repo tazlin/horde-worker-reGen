@@ -256,7 +256,11 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
             "device-level free VRAM on the target card is under the soft floor, so bringing another model to "
             "it would grow a footprint already near the paging cliff"
         ),
-        released_by="the card's measured free VRAM recovering, by reclaim or by foreign pressure easing",
+        released_by=(
+            "the card's measured free VRAM recovering, by reclaim or by foreign pressure easing. On a host with one "
+            "card, when the hold declines the head's preload, the scheduler unloads the retained copy that a "
+            "released whole-card residency left on the card"
+        ),
         bound_seconds=None,
         bound_source="",
         backstop=(
@@ -1315,10 +1319,14 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
         kind=GateKind.HOLD,
         subsystem="process_management.scheduling.governance.whole_card",
         engaged_by=(
-            "a different-model head asks to release a residency that was granted within the minimum hold, "
-            "which would buy one lighter job at the price of two full pool rebuilds"
+            "a queued head of another model would release a drained residency that was granted within the "
+            "minimum hold, and the release would pay two full pool rebuilds for little or no work"
         ),
-        released_by="the minimum hold elapsing from the grant",
+        released_by=(
+            "the minimum hold elapsing from the grant, or, on a host with one card, a job of the residency's "
+            "model being dispatched under the grant, after which the head releases the residency once that "
+            "model has drained"
+        ),
         bound_seconds=90.0,
         bound_source="whole_card._MIN_HOLD_SECONDS",
         backstop=(
@@ -1326,9 +1334,9 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
             "keeping a residency alive past the point the recovery supervisor is watching"
         ),
         observable_at=(
-            "WholeCardResidency.min_hold_until and the residency status snapshot; and, when a ready "
-            "different-model head is actually held off, the once-per-episode line that "
-            "WholeCardResidencyLedger.min_hold_disclosure stamps with SchedulerBudget.WHOLE_CARD_MIN_HOLD"
+            "WholeCardResidency.min_hold_until, WholeCardResidency.jobs_dispatched and the residency status "
+            "snapshot. When a queued head of another model is actually held off, also the once-per-episode line "
+            "stamped by WholeCardResidencyLedger.min_hold_disclosure with SchedulerBudget.WHOLE_CARD_MIN_HOLD"
         ),
     ),
     # endregion

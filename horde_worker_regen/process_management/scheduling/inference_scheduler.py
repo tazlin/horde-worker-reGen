@@ -259,6 +259,7 @@ from horde_worker_regen.process_management.scheduling.governance.whole_card impo
     PopClaimHoldReason,
     PopClaimValue,
     PopClaimValueVerdict,
+    ReleasedTeardownCopies,
     WholeCardClaimPolicy,
     WholeCardGrantKind,
     convergence_blockers,
@@ -1081,7 +1082,7 @@ class InferenceScheduler:
         # What the pop claim last disclosed and why the last claim ended; the claim itself is live from the ledger.
         self._pop_claim_tracker = WholeCardPopClaimTracker()
         # Per-card edge-trigger latch for the whole-card minimum hold's disclosure: the residency model whose
-        # floor was last reported as holding a ready different-model head off that card. Cleared when the
+        # floor was last reported as holding a queued head of another model off that card. Cleared when the
         # residency restores, so each episode's floor is stated once.
         self._min_hold_disclosed: dict[int | None, str | None] = {}
         # The job each inference lane last reported sampling for, so a rung-1 run is granted once per job at its
@@ -3817,10 +3818,12 @@ class InferenceScheduler:
         jobs reuses one residency. The operator's maximum hold and the empty-pop release end that retention. A
         rung-1 run also ends, with its own work still pending or in progress, once the card's undispatched head
         (:meth:`_undispatched_head_for_card`) is for a different model and has waited past the anti-starvation
-        bound. A ready different-model head may cut a
-        rung-2 cooldown short once the minimum hold has amortised the teardown. A residency that can never converge
-        is released without waiting for either. Each pass also releases the pending exclusive admits whose card does
-        not hold a residency for the admit's model.
+        bound. A drained rung-2 residency is released for a queued head of another model
+        (:meth:`_head_ending_drained_residency`) once the minimum hold allows it. Where the released model's return
+        is paced (:meth:`_released_model_return_is_paced`), that head need not have its model loaded, and the
+        minimum hold keeps it out only while the residency has not run a job of the residency's model. A residency
+        that can never converge is released without waiting for the cooldown or the minimum hold. Each pass also
+        releases the pending exclusive admits whose card does not hold a residency for the admit's model.
         The restore's wedge-grace window is granted before the churn is ordered and withdrawn again when the
         release turns out to have changed nothing, so the supervisor is never told to ignore a wedge for free.
         """
@@ -3906,24 +3909,31 @@ class InferenceScheduler:
                 if never_converges and model is not None:
                     self._job_tracker.release_pending_exclusive_admits(model, device_index=device_index)
                 continue
-            # A ready head for a different model may cut the cooldown short, but not before the residency has
-            # held long enough to amortize the teardown and the regrowth the release itself will pay for;
-            # otherwise a queue alternating heavy and light heads rebuilds the pool on every job.
+            # The cooldown holds the card for the next job of the residency's model. A queued head of another
+            # model is work available to the card now, so the head ends the cooldown. The minimum hold keeps the head
+            # out of a fresh teardown, since a release would then pay for the teardown and the regrowth with
+            # little or no work in between. Where the released model's return is paced, a residency that has
+            # run a job is no longer held by it.
             # A residency that can never converge is released without waiting for the cooldown or the minimum
             # hold. Jobs of the residency's model cannot reach the card, so a longer hold only idles the card.
-            ready_different_model_head = not never_converges and self._ready_different_model_head_on_device(
-                residency_model=model,
-                device_index=device_index,
+            head_of_another_model = (
+                None
+                if never_converges
+                else self._head_ending_drained_residency(residency_model=model, device_index=device_index)
             )
             min_hold_disclosure = (
-                self._whole_card_ledger.min_hold_disclosure(device_index, now=now)
-                if ready_different_model_head
+                self._whole_card_ledger.min_hold_disclosure(
+                    device_index,
+                    now=now,
+                    served_work_ends_hold=self._released_model_return_is_paced(),
+                )
+                if head_of_another_model is not None
                 else None
             )
             if min_hold_disclosure is not None:
                 self._disclose_whole_card_min_hold(device_index, model, min_hold_disclosure)
-            preempt_cooldown = ready_different_model_head and min_hold_disclosure is None
-            cooldown_waived = preempt_cooldown or retention_ended or never_converges
+            head_ends_cooldown = head_of_another_model is not None and min_hold_disclosure is None
+            cooldown_waived = head_ends_cooldown or retention_ended or never_converges
             if self._clock() < state.cooldown_until and not cooldown_waived:
                 # Drained, but hold the residency through the cooldown so an imminent heavy job reuses it.
                 continue
@@ -4045,17 +4055,17 @@ class InferenceScheduler:
         model: str | None,
         disclosure: str,
     ) -> None:
-        """State once per residency episode that the minimum hold is what kept a ready head off the card.
+        """State once per residency episode that the minimum hold is what kept a queued head off the card.
 
-        The floor holds a different-model head without returning any admission verdict, so silence leaves the
-        wait attributable only to the cooldown, which a ready head is otherwise allowed to cut short. Keyed to
-        the card and the residency's model so one episode speaks once however many cycles it holds for, and a
-        later residency speaks for itself; cleared when the residency restores.
+        The floor holds a head of another model without returning any admission verdict, so without this line the
+        wait would be attributable only to the cooldown, which such a head otherwise ends. Keyed to the card and
+        the residency's model, so one episode is reported once however many cycles the hold lasts, and a later
+        residency is reported separately. The key is cleared when the residency restores.
         """
         if self._min_hold_disclosed.get(device_index) == model:
             return
         self._min_hold_disclosed[device_index] = model
-        logger.info(f"A ready different-model head may not release this residency yet: {disclosure}.")
+        logger.info(f"A queued head of another model may not release this residency yet: {disclosure}.")
 
     def _whole_card_governor_defers(
         self,
@@ -4323,6 +4333,40 @@ class InferenceScheduler:
         when this returns False (no card holds a grant).
         """
         return self._whole_card_ledger.any_held()
+
+    def _released_model_return_is_paced(self) -> bool:
+        """Return whether the large-model re-entry cooldown paces a released rung-2 model's return to its card.
+
+        The cooldown and its idle escape are worker-wide, so the pacing acts only on a host with one card
+        (:meth:`released_teardown_copies`). An early release of a drained residency is safe only where the pacing
+        acts, because elsewhere the released model's next job can re-establish the teardown at once.
+        """
+        return not self._multi_gpu_routing_active
+
+    def released_teardown_copies(self) -> ReleasedTeardownCopies:
+        """Return the lanes holding a model left behind by a released rung-2 residency, and the release counts.
+
+        The job popper's large-model re-entry cooldown reads this. A restore keeps the released model's weights on
+        its lane, and a job for that model needs a new establishment, so the cooldown does not count such a copy
+        as a very-large model in play. Each counted release also opens the cooldown.
+
+        On a host with more than one card the returned lanes and counts are empty. The cooldown and its idle escape are
+        worker-wide, so a card whose only offered work is the released model would wait for the whole cooldown while
+        another card keeps the worker busy.
+        """
+        if not self._released_model_return_is_paced():
+            return ReleasedTeardownCopies(process_ids=frozenset(), releases_by_model={})
+        left_behind = frozenset(
+            process_info.process_id
+            for process_info in self._process_map.values()
+            if process_info.loaded_horde_model_name is not None
+            and process_info.loaded_horde_model_name
+            == self._whole_card_ledger.released_teardown_model(self._routing_device_index(process_info))
+        )
+        return ReleasedTeardownCopies(
+            process_ids=left_behind,
+            releases_by_model=self._whole_card_ledger.teardown_release_counts(),
+        )
 
     def whole_card_pop_claim(self) -> WholeCardPopClaim | None:
         """Return the standing whole-card claim over the pop offer, or None when the pool is unclaimed.
@@ -4798,20 +4842,37 @@ class InferenceScheduler:
         """
         return self._ram_reclaim.cycle_grace_active()
 
-    def _ready_different_model_head_on_device(
+    def _head_ending_drained_residency(
         self,
         *,
         residency_model: str | None,
         device_index: int | None,
-    ) -> bool:
-        """Return whether a ready queue head on this card should preempt a drained residency cooldown."""
+    ) -> ImageGenerateJobPopResponse | None:
+        """Return the queued job of another model that a drained teardown residency on the card yields to, or None.
+
+        Where the released model's return is paced (:meth:`_released_model_return_is_paced`), the job is the card's
+        undispatched head (:meth:`_undispatched_head_for_card`), the first job in pop order that could take a lane
+        on the card now. Whether its model is loaded does not matter. A model that is not loaded cannot load while
+        the residency holds the card, so the head does not become ready by waiting. A job that waits for its
+        auxiliary files is passed over, because it could not be dispatched after the release, and the residency's
+        model can still be popped and served meanwhile.
+
+        Elsewhere a job for the released model can re-establish the teardown as soon as it is popped, so the
+        residency yields only to a head that can be served as soon as the card is released. That is the worker's
+        undispatched head with its model on a lane of this card that can accept a job.
+        """
+        if self._released_model_return_is_paced():
+            card_head = self._undispatched_head_for_card(device_index)
+            if card_head is None or card_head.model is None or card_head.model == residency_model:
+                return None
+            return card_head
         head = self._job_tracker.undispatched_head()
         if head is None or head.model is None or head.model == residency_model:
-            return False
-        process_info = self.resident_process_for_job(head)
-        if process_info is None or not process_info.can_accept_job():
-            return False
-        return device_index is None or process_info.device_index == device_index
+            return None
+        seat = self.resident_process_for_job(head)
+        if seat is None or not seat.can_accept_job():
+            return None
+        return head if device_index is None or seat.device_index == device_index else None
 
     def _reconcile_worker_shed_to_pool(self) -> None:
         """Realign the RAM governor's worker-wide shed record with the live inference-process count.
@@ -11028,7 +11089,9 @@ class InferenceScheduler:
 
         The decision recorded is the final one: a plan the gates admit can still defer at the budget, lose its
         target to a whole-card scale-down during admission, or fail its send. The card returned is the one the
-        preload was last aimed at, which is what a card-scoped stop is a statement about.
+        preload was last aimed at, which is what a card-scoped stop is a statement about. When the growth hold
+        declines the head's preload, the scheduler unloads the copy that a released whole-card residency left on
+        that card (:meth:`_return_released_teardown_copies_for_head`).
         """
         self.executor.execute_commands(plan.commands)
         job = snapshot.queue.payloads[plan.job_id]
@@ -11045,6 +11108,11 @@ class InferenceScheduler:
         elif decision is AdmissionDecision.DEFER_RAM_PRESSURE and not self._ram_pressure_notified:
             logger.opt(colors=True).warning("<fg #ff8c69>{}</>", plan.notice)
             self._ram_pressure_notified = True
+        elif decision is AdmissionDecision.DEFER_VRAM_GROWTH_HOLD and plan.is_head_blocker and process is not None:
+            # The hold releases when the card's measured free VRAM recovers. A copy left by a released whole-card
+            # residency can be what holds the card under the soft floor, and the reclaim behind this gate does
+            # not run for a preload that the gate declined.
+            self._return_released_teardown_copies_for_head(job, device_index=self._routing_device_index(process))
         if plan.records_admission:
             self._record_preload_admission(decision, job=job, process=process, reason=reason)
         return PreloadPassStep(
@@ -13537,6 +13605,47 @@ class InferenceScheduler:
                 f"back for those weights in {retention.RETENTION_STALE_HOLD_SECONDS:.0f}s.",
             )
 
+    def _return_released_teardown_copies_for_head(
+        self,
+        head_job: ImageGenerateJobPopResponse,
+        *,
+        device_index: int | None,
+    ) -> bool:
+        """Unload a released rung-2 residency's retained copies from the card and report whether any unload issued.
+
+        Called when the growth hold declines the preload of the queue head. A holder's copy is retained past the
+        governor gate because the next job popped is the holder's while its pop claim stands, and such a copy can
+        hold the card under the governor's soft floor for as long as it is loaded. After the release the claim has
+        ended and the re-entry cooldown keeps the model out of the offer, so the copy does not have a next job.
+        The growth hold still declines every other model's preload for the pressure that the copy causes, and the
+        budget step that reclaims idle weights runs only for a preload that passed the hold. Unloading the copy
+        here lets the hold release on the card's next healthy readings.
+
+        The lanes come from :meth:`released_teardown_copies`, which does not report any lane on a host with more
+        than one card. The released model's return is not paced there, so its next job can arrive at once and
+        reuse the copy. A retained copy that was not left by a released residency is not returned here. It stays
+        until its slot is asked for or the stale-hold sweep takes it
+        (:meth:`_revoke_stale_retentions_under_pressure`). :meth:`_issue_retention_eviction` skips a lane that
+        cannot accept a job, and the lane is tried again on a later pass.
+        """
+        issued = False
+        for process_id in sorted(self.released_teardown_copies().process_ids):
+            process_info = self._process_map.get(process_id)
+            if process_info is None or self._routing_device_index(process_info) != device_index:
+                continue
+            retained_model = process_info.retained_resident_model
+            if retained_model is None or retained_model == head_job.model:
+                continue
+            if not self._issue_retention_eviction(process_info, device_index=device_index):
+                continue
+            issued = True
+            logger.info(
+                f"Unloading the retained copy of {retained_model} on process {process_id} from the card. Its "
+                f"whole-card residency was released, and the growth hold declined the preload of queued job "
+                f"{str(head_job.id_)[:8]} ({head_job.model}).",
+            )
+        return issued
+
     def evict_retained_resident_for_model_change(
         self,
         process_info: HordeProcessInfo,
@@ -15790,6 +15899,9 @@ class InferenceScheduler:
             dispatched_device_index=dispatched_device_index,
             degraded_dispatch=degraded_dispatch,
         )
+        if next_job in self._job_tracker.jobs_in_progress:
+            # A start command that did not reach the lane faults the job, and such a job has not run on the card.
+            self._whole_card_ledger.note_job_dispatched(dispatched_device_index, model=next_job.model)
 
         self._pending_line_skip = None
 

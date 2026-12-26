@@ -1580,8 +1580,12 @@ class reGenBridgeData(CombinedHordeBridgeData):
     process), so back-to-back heavy jobs should reuse one residency rather than each triggering a fresh
     teardown/restore. During the cooldown the worker stays in single-residency mode, so a subsequent
     whole-card job runs immediately with no churn and refreshes the cooldown. Only after this many seconds
-    with no whole-card job pending or in progress does the worker restore full concurrency. 0 restores
-    immediately (maximum responsiveness, maximum churn). Only used when `enable_vram_budget` is true."""
+    without a pending or in-progress whole-card job does the worker restore full concurrency. On a single-card
+    host a queued job for another model ends the wait, so the card does not sit idle with accepted work waiting.
+    It ends the wait at once when the residency has run a job, and otherwise 90 seconds after the residency took
+    the card. On a host with more than one card only a job whose model is already loaded on that card ends the
+    wait, and not before those 90 seconds. 0 restores immediately (maximum responsiveness, maximum churn). Only
+    used when `enable_vram_budget` is true."""
 
     whole_card_residency_max_hold_seconds: int = Field(default=180, ge=0, le=1800)
     """Longest a whole-card residency may claim the pop offer and be retained, measured from its grant.
@@ -1654,7 +1658,9 @@ class reGenBridgeData(CombinedHordeBridgeData):
 
     Once the whole-card residency lease is up and no very-large model remains loaded or queued, the worker
     stops offering *any* very-large model for this long, so it does ordinary work in between instead of
-    reloading large models back to back. -1 (the default) inherits
+    reloading large models back to back. On a single-card host, a model whose whole-card residency was just
+    released does not count as loaded while a job for it would stop the other processes again, so the cooldown
+    starts at that release. -1 (the default) inherits
     `whole_card_residency_cooldown_seconds`, tying it to the residency lease it complements; 0 disables it; a
     positive value overrides. As with the switch throttle, an idle worker with an empty local queue offers
     large models again regardless, so it never sits idle. Independent of `whole_card_exclusive_residency`."""

@@ -868,7 +868,10 @@ starved_head_utilities_pause: true
 # concurrency and safety-on-GPU. A whole-card event is disruptive (stops processes, cycles safety), so a
 # burst of heavy jobs should reuse one residency rather than each churning a teardown/restore. During the
 # cooldown the worker stays in single-residency mode, so a follow-on heavy job runs immediately with no
-# churn. 0 restores immediately (most responsive, most churn). Only used with enable_vram_budget.
+# churn. On a single-card host a queued job for another model that is ready to run ends the wait, so the
+# card does not sit idle with accepted work waiting. A residency that has not yet run a job is still kept
+# for its first 90 seconds. 0 restores immediately (most responsive, most churn). Only used with
+# enable_vram_budget.
 whole_card_residency_cooldown_seconds: 45
 
 # Longest a whole-card residency may limit the offer to its model, measured from when the card was granted.
@@ -916,9 +919,11 @@ large_model_switch_min_seconds: 0
 
 # Seconds to avoid *any* very-large model after the last one drains. Once the whole-card residency lease is
 # up and no very-large model remains loaded or queued, the worker does ordinary work for this long before
-# it is allowed back into large-model territory, instead of immediately re-thrashing. -1 (the default)
-# inherits whole_card_residency_cooldown_seconds; 0 disables; a positive value overrides. Independent of
-# whole_card_exclusive_residency.
+# it is allowed back into large-model territory, instead of immediately re-thrashing. On a single-card host,
+# a model whose whole-card residency was just released does not count as loaded while a job for it would
+# stop the other processes again, so the cooldown starts at that release. -1 (the default) inherits
+# whole_card_residency_cooldown_seconds. 0 disables. A positive value overrides. An idle worker with an
+# empty queue offers large models again regardless. Independent of whole_card_exclusive_residency.
 large_model_reentry_cooldown_seconds: -1
 
 # Per-step hang timeout (seconds) for a job admitted against the VRAM budget. Such a heavy job can

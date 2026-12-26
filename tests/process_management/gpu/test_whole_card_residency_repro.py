@@ -18,8 +18,14 @@ from unittest.mock import Mock
 
 import pytest
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
+from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse, LorasPayloadEntry
 
-from horde_worker_regen.process_management.ipc.messages import HordeControlFlag, HordeProcessState
+from horde_worker_regen.process_management.ipc.messages import (
+    HordeControlFlag,
+    HordeControlModelMessage,
+    HordeProcessState,
+)
+from horde_worker_regen.process_management.jobs.job_models import NextJobAndProcess
 from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
 from horde_worker_regen.process_management.lifecycle.process_info import HordeProcessInfo
@@ -34,7 +40,9 @@ from horde_worker_regen.process_management.resources.resource_budget import (
     predict_job_weight_mb,
 )
 from horde_worker_regen.process_management.scheduling.admission import pricing
+from horde_worker_regen.process_management.scheduling.governance.preload_admission import AdmissionDecision
 from horde_worker_regen.process_management.scheduling.governance.whole_card import (
+    _ESTABLISH_WINDOW_LIMIT,
     _POP_CLAIM_EMPTY_POP_RUN,
     _POP_CLAIM_EMPTY_POP_WINDOW_SECONDS,
     HEAVY_HEAD_LOAD_GRACE_SECONDS,
@@ -43,6 +51,7 @@ from horde_worker_regen.process_management.scheduling.governance.whole_card impo
     WHOLE_CARD_RESTORE_GRACE_SECONDS,
     DominanceRung,
     WholeCardPopClaimRelease,
+    WholeCardResidency,
 )
 from horde_worker_regen.process_management.scheduling.inference_scheduler import InferenceScheduler
 from horde_worker_regen.process_management.scheduling.ledgers.safety_placement import SAFETY_GPU_LOAD_CHARGE_MB
@@ -51,8 +60,10 @@ from tests.process_management.conftest import (
     make_mock_bridge_data,
     make_mock_model_reference_record,
     make_mock_process_info,
+    make_test_card_runtimes,
     make_test_model_metadata,
     make_testable_process_manager,
+    mark_job_aux_prepared,
     track_popped_job_async,
 )
 from tests.process_management.scheduling.test_inference_scheduling import _make_inference_scheduler
@@ -455,6 +466,137 @@ def _build_context_overcommit_scheduler(
     return scheduler, process_map, job_tracker
 
 
+_DRAINED_COOLDOWN_SECONDS = 180
+"""The residency cooldown of the drained-residency tests, longer than the minimum hold."""
+_INSIDE_THE_MINIMUM_HOLD_SECONDS = 30.0
+"""An age at which a rung-2 grant is still inside its minimum hold window."""
+_PAST_THE_MINIMUM_HOLD_SECONDS = 100.0
+"""An age at which a rung-2 grant is past its minimum hold window and inside the tests' cooldown."""
+_SECOND_WHOLE_CARD_MODEL = "a second model that needs the whole card"
+_OTHER_CARD_MODEL = "a model that only the other card serves"
+
+
+def _grant_drained_teardown(
+    scheduler: InferenceScheduler,
+    *,
+    granted_seconds_ago: float,
+    jobs_dispatched: int,
+    device_index: int | None = None,
+) -> WholeCardResidency:
+    """Record a rung-2 grant for the Flux model with its cooldown running, as after the model's jobs have drained.
+
+    ``jobs_dispatched`` jobs of the model are recorded as dispatched under the grant, as the dispatch commit
+    records them.
+    """
+    scheduler._runtime_config.bridge_data.whole_card_residency_cooldown_seconds = _DRAINED_COOLDOWN_SECONDS
+    now = time.time()
+    ledger = scheduler._whole_card_ledger
+    ledger.record_grant(
+        device_index,
+        model=_FLUX_MODEL,
+        forecast=None,
+        cooldown_until=now + _DRAINED_COOLDOWN_SECONDS,
+        now=now - granted_seconds_ago,
+        rung=DominanceRung.CANNOT_CO_RESIDE,
+    )
+    for _ in range(jobs_dispatched):
+        ledger.note_job_dispatched(device_index, model=_FLUX_MODEL)
+    return ledger.state_for(device_index)
+
+
+def _retain_a_released_teardown_copy(
+    scheduler: InferenceScheduler,
+    lane: HordeProcessInfo,
+    *,
+    device_index: int | None = None,
+) -> HordeProcessInfo:
+    """Leave the Flux model on ``lane`` as the retained copy of a rung-2 residency that has been released."""
+    lane.loaded_horde_model_name = _FLUX_MODEL
+    lane.retained_resident_model = _FLUX_MODEL
+    _grant_drained_teardown(
+        scheduler,
+        granted_seconds_ago=_PAST_THE_MINIMUM_HOLD_SECONDS,
+        jobs_dispatched=1,
+        device_index=device_index,
+    )
+    scheduler._whole_card_ledger.record_restore(device_index, now=time.time())
+    return lane
+
+
+def _vram_unloads_sent_to(lane: HordeProcessInfo) -> list[HordeControlModelMessage]:
+    """Return the VRAM unload commands sent down ``lane``'s pipe, in order."""
+    return [
+        call.args[0]
+        for call in lane.pipe_connection.send.call_args_list
+        if isinstance(call.args[0], HordeControlModelMessage)
+        and call.args[0].control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM
+    ]
+
+
+def _fail_unless_the_growth_hold_declined(scheduler: InferenceScheduler, head: ImageGenerateJobPopResponse) -> None:
+    """Fail the test's precondition unless the latest preload pass declined ``head`` for the growth hold."""
+    admission = scheduler.preload_admission_for_job(head)
+    if admission is None or admission.decision is not AdmissionDecision.DEFER_VRAM_GROWTH_HOLD:
+        pytest.fail(f"precondition: the growth hold declined the head's preload, not {admission}")
+
+
+def _card_serving(models: list[str]) -> Mock:
+    """Return a card config that serves ``models`` and does not exclude a job on any other axis."""
+    config = make_mock_bridge_data(max_threads=1)
+    config.image_models_to_load = models
+    config.max_pixels = 5_000_000
+    config.nsfw = True
+    return config
+
+
+def _build_two_card_scheduler(
+    *,
+    second_card_models: list[str],
+    first_card_sibling_model: str | None = None,
+) -> tuple[InferenceScheduler, ProcessMap, JobTracker]:
+    """Build a two-card scheduler whose card 0 serves Flux and the SDXL model, with one idle lane on each card.
+
+    Card 0's lane holds the Flux model. Card 1 serves ``second_card_models``, and its lane does not hold a model. With
+    ``first_card_sibling_model``, card 0 has a second idle lane that holds that model.
+    """
+    card_runtimes = {
+        0: make_test_card_runtimes(
+            device_indices=(0,),
+            config=_card_serving([_FLUX_MODEL, _RESIDENT_SDXL]),
+            total_vram_mb=float(_DEVICE_TOTAL_VRAM_MB),
+        )[0],
+        1: make_test_card_runtimes(
+            device_indices=(1,),
+            config=_card_serving(second_card_models),
+            total_vram_mb=float(_DEVICE_TOTAL_VRAM_MB),
+        )[1],
+    }
+    process_map = ProcessMap(
+        {
+            1: make_mock_process_info(1, model_name=_FLUX_MODEL, device_index=0),
+            2: make_mock_process_info(2, model_name=None, device_index=1),
+        },
+    )
+    if first_card_sibling_model is not None:
+        process_map[3] = make_mock_process_info(3, model_name=first_card_sibling_model, device_index=0)
+    job_tracker = JobTracker()
+    scheduler = _make_inference_scheduler(
+        process_map=process_map,
+        job_tracker=job_tracker,
+        bridge_data=make_mock_bridge_data(
+            enable_vram_budget=True,
+            whole_card_exclusive_residency=True,
+            image_models_to_load=[_FLUX_MODEL, _RESIDENT_SDXL, *second_card_models],
+            max_threads=1,
+        ),
+        max_concurrent=2,
+        max_inference=4,
+        card_runtimes=card_runtimes,
+    )
+    scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+    return scheduler, process_map, job_tracker
+
+
 class TestWholeCardSiblingTeardown:
     """When sibling process *contexts* (not their models) over-commit the card, stop idle siblings."""
 
@@ -639,6 +781,459 @@ class TestWholeCardSiblingTeardown:
         scheduler._restore_siblings_after_whole_card()
         scheduler._process_lifecycle.scale_inference_processes.assert_called_once_with(4, device_index=None)
         assert scheduler._whole_card_ledger.state_for(None).model is None
+
+    async def test_a_drained_residency_yields_to_a_waiting_head_whose_model_is_not_loaded(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A drained residency past its minimum hold is released for a queued head whose model is not loaded.
+
+        The head's model cannot load while the residency stands, so the head never becomes resident by waiting.
+        Holding the card through the cooldown for it idles the card with an accepted job in the queue.
+        """
+        monkeypatch.setattr(resource_budget, "predict_job_weight_mb", lambda job, baseline: _FLUX_WEIGHTS_MB)
+
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        scheduler._runtime_config.bridge_data.whole_card_residency_cooldown_seconds = 180
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response("CyberRealistic Pony"))
+        now = time.time()
+        state = scheduler._whole_card_ledger.state_for(None)
+        state.model = _FLUX_MODEL
+        state.established_at = now - 120.0
+        state.min_hold_until = now - 30.0
+        state.cooldown_until = now + 180.0
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_called_once_with(2, device_index=None)
+        assert scheduler._whole_card_ledger.state_for(None).model is None
+
+    async def test_a_drained_residency_inside_its_minimum_hold_keeps_a_waiting_head_out(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Control: inside the minimum hold a waiting head of another model does not end the residency."""
+        monkeypatch.setattr(resource_budget, "predict_job_weight_mb", lambda job, baseline: _FLUX_WEIGHTS_MB)
+
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        scheduler._runtime_config.bridge_data.whole_card_residency_cooldown_seconds = 180
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response("CyberRealistic Pony"))
+        now = time.time()
+        state = scheduler._whole_card_ledger.state_for(None)
+        state.model = _FLUX_MODEL
+        state.established_at = now - 30.0
+        state.min_hold_until = now + 60.0
+        state.cooldown_until = now + 180.0
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert scheduler._whole_card_ledger.state_for(None).model == _FLUX_MODEL
+
+    async def test_a_drained_residency_without_a_waiting_head_keeps_its_cooldown(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Control: when the queue is empty a drained residency past its minimum hold is held through the cooldown."""
+        monkeypatch.setattr(resource_budget, "predict_job_weight_mb", lambda job, baseline: _FLUX_WEIGHTS_MB)
+
+        scheduler, process_map, _job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        scheduler._runtime_config.bridge_data.whole_card_residency_cooldown_seconds = 180
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        now = time.time()
+        state = scheduler._whole_card_ledger.state_for(None)
+        state.model = _FLUX_MODEL
+        state.established_at = now - 120.0
+        state.min_hold_until = now - 30.0
+        state.cooldown_until = now + 180.0
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert scheduler._whole_card_ledger.state_for(None).model == _FLUX_MODEL
+
+    async def test_a_drained_residency_that_ran_a_job_yields_inside_the_minimum_hold_window(self) -> None:
+        """A residency that ran a job and drained is released for a queued head whose model is not loaded.
+
+        The grant is still inside the minimum hold window. The window protects a teardown that has not served
+        a job, and this one has run a job, so the head does not wait for the window or the cooldown.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        _grant_drained_teardown(scheduler, granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS, jobs_dispatched=1)
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_called_once_with(2, device_index=None)
+        assert scheduler._whole_card_ledger.state_for(None).model is None
+
+    async def test_a_drained_residency_that_ran_a_job_yields_to_a_head_loaded_on_the_sibling_lane(self) -> None:
+        """A residency that ran a job and drained is released for a head whose model the sibling lane holds.
+
+        The grant is inside the minimum hold window. The residency has run a job, so the head does not wait for the
+        rest of the window.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=2, max_inference=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        process_map[2].loaded_horde_model_name = _RESIDENT_SDXL
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        _grant_drained_teardown(scheduler, granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS, jobs_dispatched=1)
+
+        scheduler._restore_siblings_after_whole_card()
+
+        assert scheduler._whole_card_ledger.state_for(None).model is None
+
+    async def test_a_drained_residency_that_ran_no_job_is_held_for_its_minimum_hold_then_released(self) -> None:
+        """A residency that has not run a job keeps a queued head out for the minimum hold, and no longer.
+
+        The hold is disclosed once while it is what keeps the head out.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=0,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+        assert scheduler._min_hold_disclosed == {None: _FLUX_MODEL}
+
+        state.min_hold_until = time.time() - 1.0
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_called_once_with(2, device_index=None)
+        assert state.model is None
+        assert scheduler._min_hold_disclosed == {}
+
+    async def test_a_drained_residency_that_ran_a_job_keeps_its_cooldown_with_nothing_queued(self) -> None:
+        """Control: without a queued head a residency that ran a job is held through its cooldown.
+
+        The minimum hold is not disclosed, since the hold does not keep a head out.
+        """
+        scheduler, process_map, _job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+        assert scheduler._min_hold_disclosed == {}
+
+    async def test_a_residency_still_serving_keeps_a_head_of_another_model_out(self) -> None:
+        """Control: a residency with a job of its model still queued is kept, and its cooldown is refreshed."""
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        await track_popped_job_async(job_tracker, make_job_pop_response(_FLUX_MODEL))
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+        )
+        state.cooldown_until = time.time() + 1.0
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+        assert state.cooldown_until >= time.time() + _DRAINED_COOLDOWN_SECONDS - 5.0
+
+    async def test_a_head_waiting_for_its_auxiliary_files_does_not_release_a_drained_residency(self) -> None:
+        """A queued head that still waits for a LoRA is passed over, and releases the residency once it is ready.
+
+        Such a job cannot take a lane when the card is released, so the release would only idle the card. The
+        residency's own model can still be popped and served while the files download.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        head = make_job_pop_response(_RESIDENT_SDXL, loras=[LorasPayloadEntry(name="a LoRA still downloading")])
+        await track_popped_job_async(job_tracker, head)
+        if not job_tracker.job_requires_aux_preparation(head):
+            pytest.fail("precondition: the head waits for its auxiliary files")
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+
+        mark_job_aux_prepared(job_tracker, head)
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_called_once_with(2, device_index=None)
+        assert state.model is None
+
+    async def test_on_two_cards_a_head_whose_model_is_not_loaded_does_not_release_a_drained_residency(self) -> None:
+        """On two cards a drained residency is held through its cooldown for a head whose model is not loaded.
+
+        The re-entry cooldown does not pace the released model's return on such a host, so a release for a head
+        that still has to load could be followed at once by a job that tears the card down again. The residency
+        has run a job and is past its minimum hold, and neither ends the cooldown there.
+        """
+        scheduler, _process_map, job_tracker = _build_two_card_scheduler(second_card_models=[_OTHER_CARD_MODEL])
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_PAST_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+            device_index=0,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+
+    async def test_on_two_cards_a_head_loaded_on_the_cards_lane_releases_only_after_the_minimum_hold(self) -> None:
+        """On two cards a head loaded on a free lane of the residency's card releases it after the minimum hold.
+
+        Inside the hold the residency is kept although it has run a job, and the hold is disclosed. A job
+        dispatched under the grant ends the hold only where the released model's return is paced.
+        """
+        scheduler, _process_map, job_tracker = _build_two_card_scheduler(
+            second_card_models=[_OTHER_CARD_MODEL],
+            first_card_sibling_model=_RESIDENT_SDXL,
+        )
+        await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+            device_index=0,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        assert state.model == _FLUX_MODEL
+        assert scheduler._min_hold_disclosed == {0: _FLUX_MODEL}
+
+        state.min_hold_until = time.time() - 1.0
+        scheduler._restore_siblings_after_whole_card()
+
+        assert state.model is None
+        assert scheduler._min_hold_disclosed == {}
+
+    async def test_on_two_cards_a_head_loaded_on_another_card_does_not_release_this_cards_residency(self) -> None:
+        """On two cards a head that only the other card serves, loaded on that card's free lane, is served there."""
+        scheduler, process_map, job_tracker = _build_two_card_scheduler(second_card_models=[_OTHER_CARD_MODEL])
+        process_map[2].loaded_horde_model_name = _OTHER_CARD_MODEL
+        await track_popped_job_async(job_tracker, make_job_pop_response(_OTHER_CARD_MODEL))
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_PAST_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=1,
+            device_index=0,
+        )
+
+        scheduler._restore_siblings_after_whole_card()
+
+        scheduler._process_lifecycle.scale_inference_processes.assert_not_called()
+        assert state.model == _FLUX_MODEL
+
+    async def test_a_queued_head_that_demands_the_card_releases_the_residency_and_is_rate_limited(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A drained residency yields to a head of another whole-card model, and the limiter bounds the rotation.
+
+        The head's establishment starts from a card without a grant, so the establish-rate limiter applies to it.
+        The second establishment in the window is granted and the third is deferred.
+        """
+        monkeypatch.setattr(resource_budget, "predict_job_weight_mb", lambda job, baseline: _FLUX_WEIGHTS_MB)
+        monkeypatch.setattr(
+            resource_budget,
+            "predict_job_sampling_vram_mb",
+            lambda job, baseline: _FLUX_WEIGHTS_MB + 2500,
+        )
+        scheduler, _process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=4)
+        scheduler.set_measured_marginal_overhead_mb(_PER_PROCESS_OVERHEAD_MB)
+        scale = Mock(return_value=1)
+        scheduler._process_lifecycle.scale_inference_processes = scale
+        scheduler._runtime_config.bridge_data.whole_card_residency_cooldown_seconds = _DRAINED_COOLDOWN_SECONDS
+        ledger = scheduler._whole_card_ledger
+
+        async def serve_the_head_then_queue(next_model: str) -> None:
+            """Record the head's job as dispatched and finished, then queue a job for ``next_model``."""
+            head = job_tracker.undispatched_head()
+            if head is None or not ledger.holds_model_on_card(head.model, None):
+                pytest.fail(f"precondition: the card is held for the head's model. {ledger.state_for(None)}")
+            ledger.note_job_dispatched(None, model=head.model)
+            await job_tracker.drop_pending_inference(head)
+            await track_popped_job_async(job_tracker, make_job_pop_response(next_model))
+
+        await track_popped_job_async(job_tracker, make_job_pop_response(_FLUX_MODEL))
+        scheduler.preload_models()
+        if len(ledger.state_for(None).establishments) != 1:
+            pytest.fail("precondition: the first head established the residency")
+        await serve_the_head_then_queue(_SECOND_WHOLE_CARD_MODEL)
+        scale.reset_mock()
+
+        scheduler.preload_models()
+
+        assert ledger.state_for(None).model == _SECOND_WHOLE_CARD_MODEL
+        assert len(ledger.state_for(None).establishments) == _ESTABLISH_WINDOW_LIMIT
+        assert ledger.teardown_release_counts() == {_FLUX_MODEL: 1}
+        # The release regrows the pool and the head's establishment shrinks it again in the same pass.
+        assert [call.args[0] for call in scale.call_args_list] == [4, 1]
+
+        await serve_the_head_then_queue(_FLUX_MODEL)
+        scheduler.preload_models()
+
+        assert ledger.state_for(None).model is None, "the third establishment in the window is deferred"
+        assert ledger.governor_deferred_head(None, now=time.time()) == _FLUX_MODEL
+        assert len(ledger.state_for(None).establishments) == _ESTABLISH_WINDOW_LIMIT
+        assert ledger.teardown_release_counts() == {_FLUX_MODEL: 1, _SECOND_WHOLE_CARD_MODEL: 1}
+
+    async def test_a_dispatch_under_the_grant_is_recorded_on_the_ledger(self) -> None:
+        """The dispatch commit records a job of the held model against the grant, and not a job of another model."""
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=2, max_inference=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        process_map[2].loaded_horde_model_name = _RESIDENT_SDXL
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=0,
+        )
+        other_job = await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+        flux_job = await track_popped_job_async(job_tracker, make_job_pop_response(_FLUX_MODEL))
+
+        await scheduler._commit_dispatch(NextJobAndProcess(next_job=other_job, process_with_model=process_map[2]))
+
+        assert state.jobs_dispatched == 0
+
+        await scheduler._commit_dispatch(NextJobAndProcess(next_job=flux_job, process_with_model=process_map[1]))
+
+        assert flux_job in job_tracker.jobs_in_progress
+        assert state.jobs_dispatched == 1
+
+    async def test_a_dispatch_that_fails_to_send_is_not_recorded_on_the_ledger(self) -> None:
+        """A job whose start command does not reach the lane has not run, so the minimum hold still applies."""
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        process_map[1] = make_mock_process_info(1, model_name=_FLUX_MODEL, safe_send_returns=False)
+        state = _grant_drained_teardown(
+            scheduler,
+            granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS,
+            jobs_dispatched=0,
+        )
+        flux_job = await track_popped_job_async(job_tracker, make_job_pop_response(_FLUX_MODEL))
+
+        await scheduler._commit_dispatch(NextJobAndProcess(next_job=flux_job, process_with_model=process_map[1]))
+
+        assert flux_job not in job_tracker.jobs_in_progress
+        assert state.jobs_dispatched == 0
+
+    async def test_a_dispatch_without_a_grant_ends_the_released_teardown_record(self) -> None:
+        """A job of a released teardown's model that is dispatched without a new grant ends the release record.
+
+        The record marks a copy usable by a job only after a new establishment. A dispatch without a grant
+        shows that the copy serves a job in place, so the lane is not reported as holding a left-behind copy.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=1, max_inference=2)
+        process_map[1].loaded_horde_model_name = _FLUX_MODEL
+        ledger = scheduler._whole_card_ledger
+        _grant_drained_teardown(scheduler, granted_seconds_ago=_INSIDE_THE_MINIMUM_HOLD_SECONDS, jobs_dispatched=1)
+        ledger.record_restore(None, now=time.time())
+        if scheduler.released_teardown_copies().process_ids != frozenset({1}):
+            pytest.fail("precondition: the lane holds the copy left by the released residency")
+        flux_job = await track_popped_job_async(job_tracker, make_job_pop_response(_FLUX_MODEL))
+
+        await scheduler._commit_dispatch(NextJobAndProcess(next_job=flux_job, process_with_model=process_map[1]))
+
+        assert ledger.released_teardown_model(None) is None
+        assert scheduler.released_teardown_copies().process_ids == frozenset()
+        assert ledger.state_for(None).model is None
+
+    async def test_a_growth_hold_on_the_heads_preload_asks_back_a_released_residencys_copy(self) -> None:
+        """When the growth hold declines the head's preload, the released residency's retained copy is unloaded.
+
+        The copy leaves the device through the retention eviction, so the ledger counts it as returned unused and
+        tracks the unload until the card shows the room. The lane still records the model, which stays in host RAM, so
+        the lane is still reported as holding a left-behind copy.
+        """
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=2, max_inference=2)
+        copy_lane = _retain_a_released_teardown_copy(scheduler, process_map[1])
+        scheduler.set_vram_growth_hold(0, True)
+        head = await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+
+        scheduler.preload_models()
+
+        _fail_unless_the_growth_hold_declined(scheduler, head)
+        unloads = _vram_unloads_sent_to(copy_lane)
+        assert [message.horde_model_name for message in unloads] == [_FLUX_MODEL]
+        assert copy_lane.retained_resident_model is None
+        assert scheduler.retention.pending_eviction_process_ids() == frozenset({copy_lane.process_id})
+        assert scheduler.retention.evicted_unused == 1
+        assert scheduler.retention.revokes == 0
+        assert scheduler.released_teardown_copies().process_ids == frozenset({copy_lane.process_id})
+
+        scheduler.preload_models()
+
+        assert len(_vram_unloads_sent_to(copy_lane)) == 1, "a later pass does not unload the same copy again"
+
+    async def test_a_released_residencys_copy_stays_while_nothing_is_queued(self) -> None:
+        """With nothing queued the released copy stays on the card, so the model's next job does not reload it."""
+        scheduler, process_map, _job_tracker = _build_context_overcommit_scheduler(num_processes=2, max_inference=2)
+        copy_lane = _retain_a_released_teardown_copy(scheduler, process_map[1])
+        scheduler.set_vram_growth_hold(0, True)
+
+        scheduler.preload_models()
+
+        assert _vram_unloads_sent_to(copy_lane) == []
+        assert copy_lane.retained_resident_model == _FLUX_MODEL
+        assert scheduler.retention.evicted_unused == 0
+
+    async def test_a_growth_hold_does_not_ask_back_a_copy_that_no_released_residency_left(self) -> None:
+        """A retained copy without a release record is left to the stale-hold sweep under a growth hold."""
+        scheduler, process_map, job_tracker = _build_context_overcommit_scheduler(num_processes=2, max_inference=2)
+        copy_lane = process_map[1]
+        copy_lane.loaded_horde_model_name = _FLUX_MODEL
+        copy_lane.retained_resident_model = _FLUX_MODEL
+        scheduler.set_vram_growth_hold(0, True)
+        head = await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+
+        scheduler.preload_models()
+
+        _fail_unless_the_growth_hold_declined(scheduler, head)
+        assert _vram_unloads_sent_to(copy_lane) == []
+        assert copy_lane.retained_resident_model == _FLUX_MODEL
+
+    async def test_on_two_cards_a_growth_hold_does_not_ask_back_a_released_residencys_copy(self) -> None:
+        """On a host with more than one card the released copy stays, since the model's next job can reuse it."""
+        scheduler, process_map, job_tracker = _build_two_card_scheduler(second_card_models=[_OTHER_CARD_MODEL])
+        copy_lane = _retain_a_released_teardown_copy(scheduler, process_map[1], device_index=0)
+        scheduler.set_vram_growth_hold(0, True)
+        head = await track_popped_job_async(job_tracker, make_job_pop_response(_RESIDENT_SDXL))
+
+        scheduler.preload_models()
+
+        _fail_unless_the_growth_hold_declined(scheduler, head)
+        assert _vram_unloads_sent_to(copy_lane) == []
+        assert copy_lane.retained_resident_model == _FLUX_MODEL
 
     def test_forecast_stops_charging_safety_once_paused(self) -> None:
         """Once safety is paused off-GPU, the forecast must stop charging it.

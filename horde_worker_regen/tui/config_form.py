@@ -1603,7 +1603,9 @@ CONFIG_FIELDS: list[ConfigField] = [
         FieldKind.INT,
         "Exclusive residency",
         "Seconds to hold single-residency mode after the last whole-card job finishes, so back-to-back "
-        "heavy jobs share one teardown/restore cycle instead of each churning it.",
+        "heavy jobs share one teardown/restore cycle instead of each churning it. On a single-card host a "
+        "queued job for another model that is ready to run ends the wait. A residency that has not yet run "
+        "a job is still kept for its first 90 seconds.",
         minimum=0,
         maximum=600,
         unit="s",
@@ -1657,8 +1659,9 @@ CONFIG_FIELDS: list[ConfigField] = [
         FieldKind.INT,
         "Exclusive residency",
         "Seconds to avoid any very-large model after the last one drains, so the worker does ordinary work "
-        "in between instead of reloading large models back to back. -1 (default) inherits the whole-card "
-        "cooldown. 0 disables.",
+        "in between instead of reloading large models back to back. On a single-card host the cooldown "
+        "starts when a whole-card residency is released, even while that model's weights stay loaded. "
+        "-1 (default) inherits the whole-card cooldown. 0 disables.",
         minimum=-1,
         maximum=600,
         unit="s",

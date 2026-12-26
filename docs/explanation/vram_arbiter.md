@@ -1599,6 +1599,18 @@ eviction record a dispatch-time eviction does, so a dispatch priced against thos
 to evidence the free rather than for the request to have been sent. A busy slot, or one that owns a dispatched
 job, is never touched.
 
+One kind of retained copy does not wait for the sweep. A model that holds a rung-2 residency is granted
+retention past the governor gate, because the next job popped is for that model while its pop claim stands, and
+that copy can hold the card under the soft floor by itself. After the residency is released the claim has ended and, on a host with one
+card, the re-entry cooldown keeps the model out of the offer. The growth hold still declines every other
+model's preload for the pressure that the copy causes, and the budget step's reclaim runs only for a preload
+that passed the hold. So when the growth hold declines the queue head's preload and a lane of that card holds such a
+copy, the scheduler unloads the copy through the same retention eviction
+(`_return_released_teardown_copies_for_head`), and the head loads once the governor reads the card healthy.
+With nothing queued the copy stays. A host with more than one card keeps the copy, since the released model's
+return is not paced there. The owner and the conditions are in the
+[runs and residency map](../reference/responsibility-map-runs-and-residency.md#teardown-residencies-rung-2).
+
 ### Reading retention back
 
 Retention decides on evidence that is only visible in aggregate, so the counters are what say whether the

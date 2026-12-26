@@ -1045,12 +1045,15 @@ def _decide_preload_gate_ladder(
 
     # While the target card's device-level free VRAM sits below the soft floor, bringing a model to a slot that
     # does not already hold it would grow a footprint already near the WDDM paging cliff. A job already in
-    # progress is exempt: its preload is part of live work the card is committed to.
+    # progress is exempt, because its preload is part of live work on the card. The plan records whether the
+    # declined job is the pass's head, and a cold copy of the head does not count as the head. When the head is
+    # declined, the scheduler unloads the retained copy of a released whole-card residency.
     if scope_card.growth_held and not job.in_progress:
         return plan(
             AdmissionDecision.DEFER_VRAM_GROWTH_HOLD,
             "device-free governor holding VRAM growth (device near paging cliff)",
             target=target,
+            is_head_blocker=is_head_blocker,
         )
 
     if (

@@ -76,7 +76,11 @@ from horde_worker_regen.process_management.ipc.messages import (
     ModelLoadState,
 )
 from horde_worker_regen.process_management.jobs.job_models import HordeJobInfo
-from horde_worker_regen.process_management.jobs.job_popper import JobPopper
+from horde_worker_regen.process_management.jobs.job_popper import (
+    JobPopper,
+    large_teardown_releases,
+    released_teardown_incumbents,
+)
 from horde_worker_regen.process_management.jobs.job_tracker import JobStage, JobTracker
 from horde_worker_regen.process_management.jobs.large_model_pop_governor import (
     LargeModelPopDecision,
@@ -3008,9 +3012,19 @@ class _DispatchWorld:
         models = self._apply_low_earning_pacing(models)
         if self.large_model_switch_min_seconds <= 0 and self.large_model_reentry_cooldown_seconds <= 0:
             return models
+        released_copies = self._scheduler.released_teardown_copies()
         decision = self._large_model_pop_governor.evaluate(
             candidate_large_models=frozenset(model for model in models if self._is_large_model(model)),
             incumbent_large_models=self._large_models_loaded_or_queued(),
+            released_teardown_incumbents=released_teardown_incumbents(
+                released_copies,
+                loaded_model_by_process_id={
+                    lane.process_id: lane.loaded_horde_model_name for lane in self._process_map.values()
+                },
+                queued_models=(job.model for job in self._job_tracker.jobs_pending_inference),
+                is_large_model=self._is_large_model,
+            ),
+            teardown_releases=large_teardown_releases(released_copies, is_large_model=self._is_large_model),
             residency_active=self._scheduler.is_whole_card_residency_active(),
             now=self.now,
             switch_min_seconds=self.large_model_switch_min_seconds,
@@ -3114,6 +3128,7 @@ class _DispatchWorld:
             card_runtimes=self._card_runtimes,
             model_metadata=self._model_metadata,
             whole_card_residency_active=scheduler.is_whole_card_residency_active,
+            released_teardown_copies=scheduler.released_teardown_copies,
             whole_card_pop_claim=scheduler.whole_card_pop_claim,
             whole_card_pop_outcome=scheduler.note_whole_card_pop_outcome,
             withheld_pop_claim_model=scheduler.withheld_pop_claim_model,

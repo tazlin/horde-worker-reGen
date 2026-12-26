@@ -2225,6 +2225,7 @@ class HordeWorkerProcessManager:
             card_runtimes=self._card_runtimes,
             model_metadata=self._model_metadata,
             whole_card_residency_active=self._inference_scheduler.is_whole_card_residency_active,
+            released_teardown_copies=self._inference_scheduler.released_teardown_copies,
             whole_card_pop_claim=self._inference_scheduler.whole_card_pop_claim,
             whole_card_pop_outcome=self._inference_scheduler.note_whole_card_pop_outcome,
             withheld_pop_claim_model=self._inference_scheduler.withheld_pop_claim_model,

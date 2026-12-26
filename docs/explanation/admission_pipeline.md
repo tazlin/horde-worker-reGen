@@ -284,7 +284,7 @@ already recorded against it. One preload per cycle is still the ceiling
 | `STOP_PASS` | worker-wide | a preload send failed, so the pool's state is no longer trusted |
 | `NO_TARGET` for the head | worker-wide | the head-room fallback is spent, so every remaining slot is one the head still needs |
 | `DEFER_BUDGET` for the head | worker-wide | the head's reclaim ladder is evicting on its behalf, and a later load would spend what it frees |
-| `DEFER_VRAM_GROWTH_HOLD` | card | the target card sits near its paging cliff |
+| `DEFER_VRAM_GROWTH_HOLD` | card | the target card sits near its paging cliff. When the declined job is the head, the scheduler unloads the retained copy that a released whole-card residency left on that card |
 | `EXCLUSIVE_IN_PROGRESS` | card, held for the exclusive admit | an exclusive job holds the target card to itself, and the pass goes on over that card for that job alone |
 | `DEFER_POST_PROCESSING` | card | the post-processing lane's card is owed a drain window |
 | `DEFER_CONCURRENCY` | card | loads are serialized per device, not worker-wide |

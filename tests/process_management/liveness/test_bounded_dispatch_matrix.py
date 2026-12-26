@@ -583,7 +583,9 @@ def _rows() -> tuple[_Row, ...]:
             _CARD_16GB,
             _FLUX,
             _Residency.ABSENT,
-            _QueueShape.HEAD_PLUS_SKIPPERS,
+            # A job for another model is not queued here. On one card such a job ends a drained residency
+            # before the cap, and the row would then measure that release.
+            _QueueShape.SINGLE_HEAD,
             tick_bound=8,
             run_ticks=16,
             claim=_ClaimScenario.CAP_RETURNS_THE_POOL,

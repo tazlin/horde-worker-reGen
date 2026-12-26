@@ -1273,9 +1273,15 @@ bounded admission aging, and ultimately SOS remain the liveness backstops.
 
 Whole-card release ordering preserves that priority. Accepted post-processing prevents a residency completion
 from restoring safety onto the GPU until the lane drains. Separately, once the residency model has no pending
-or active inference, a ready different-model queue head already resident on the same card preempts the
-speculative residency cooldown. The cooldown still batches an imminent repeat of the heavy model, but it never
-turns a ready resident head into idle-card time.
+or active inference, a queued head of another model ends the speculative residency cooldown. On a host with
+one card the head need not have its model loaded, and the minimum hold keeps it out only while the residency
+has not run a job. On a host with more than one card, where the re-entry cooldown does not pace the released
+model's return, the head must have its model loaded on a free lane of the residency's card, and the minimum
+hold runs for its whole window. The cooldown still batches an imminent repeat of the heavy model while the queue is
+otherwise empty. The release leaves the residency model's retained copy on its lane. When that copy holds the
+card under the governor's soft floor, the growth hold declines the head's preload. On a host with one card the
+scheduler then unloads the copy, so the head loads once the card reads healthy, without waiting for the
+stale-hold sweep.
 
 ### The per-step floor: fast crawl detection
 
@@ -1846,8 +1852,10 @@ exactly the set that would claim the card.
   cooldown, so the worker does ordinary work for a beat instead of immediately re-thrashing. `-1` inherits
   `whole_card_residency_cooldown_seconds` (the lease it complements); `0` disables it. A rung-1 run counts as
   a held lease, so the cooldown opens between runs as it does between teardowns. A restore does not unload the
-  resident model, so while its weights stay on a lane the cooldown does not open and does not pace that model's
-  return (see [Resource governance](resource_governance.md)).
+  resident model. On a single-card host the copy left on a lane by a released teardown residency does not
+  count as loaded, because a job for that model would tear the card down again. The cooldown opens at that
+  release and paces the model's return. A model that can serve a job in place, such as a rung-1 run's model,
+  stays in play while it is loaded (see [Resource governance](resource_governance.md)).
 
 - **The paced return** (`whole_card_low_earning_return_seconds`, default 180): a model whose whole-card pop
   claim is withheld, because it earns below the rest of its card, leaves the offer. It keys on the withheld

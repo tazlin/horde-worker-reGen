@@ -349,7 +349,7 @@ class TestNeverConvergeReleaseSkipsCooldown:
         assert scheduler._whole_card_ledger.state_for(None).model == _CARD_DEMANDING_MODEL
 
     async def test_a_drained_residency_still_honours_its_minimum_hold(self, job_tracker: JobTracker) -> None:
-        """A ready different-model head does not cut a fresh residency's cooldown short inside the minimum hold."""
+        """The minimum hold keeps a head of another model from releasing a residency that has not run a job."""
         clock = _ManualClock(10_000.0)
         scheduler = _make_scheduler(job_tracker, clock=clock, cooldown_seconds=45)
         scheduler._process_lifecycle.scale_inference_processes = Mock(return_value=2)
@@ -364,10 +364,10 @@ class TestNeverConvergeReleaseSkipsCooldown:
             now=granted_at,
             establish_grace_seconds=WHOLE_CARD_ESTABLISH_GRACE_SECONDS,
         )
-        assert scheduler._ready_different_model_head_on_device(
-            residency_model=_CARD_DEMANDING_MODEL,
-            device_index=None,
-        ), "precondition: the head is ready on a resident lane"
+        assert (
+            scheduler._head_ending_drained_residency(residency_model=_CARD_DEMANDING_MODEL, device_index=None)
+            is ready_head
+        ), "precondition: the head is the queued job to which a drained residency yields"
 
         clock.now = granted_at + 10.0
         scheduler._restore_siblings_after_whole_card()

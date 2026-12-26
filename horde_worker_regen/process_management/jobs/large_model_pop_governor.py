@@ -16,7 +16,9 @@ Two independent mechanisms, each disabled by a zero duration:
 * **Re-entry cooldown** (``reentry_cooldown_seconds``): once the whole-card residency lease is up *and* no
   large model remains loaded or queued, *any* large model is withheld for this long, so the worker does
   ordinary work for a beat before it is allowed back into large-model territory rather than immediately
-  re-thrashing.
+  re-thrashing. A copy left on a lane by a released teardown residency does not count as loaded, because a
+  job for that model would tear the card down again. The release itself opens the cooldown, whether or not a
+  pop cycle recorded the model as in play.
 
 Both yield to an idle escape: when the worker is genuinely idle with an empty local queue, nothing is
 withheld, so a limiter never leaves the worker sitting idle when the only work it could take is a large model.
@@ -30,8 +32,8 @@ no work. Without the window, jobs for other models taken while the model holds t
 stream of its own jobs.
 
 The governor is pure and time-injectable (no clock, no I/O): the caller passes the current large-model
-incumbents, the residency-lease flag, and ``now`` each pop cycle, and the governor tracks the timing state
-needed to decide what to withhold.
+incumbents, the residency-lease flag, what released teardown residencies left behind, and ``now`` each pop
+cycle, and the governor tracks the timing state needed to decide what to withhold.
 """
 
 from __future__ import annotations
@@ -155,6 +157,8 @@ class LargeModelPopGovernor:
         self._had_large_since_reentry: bool = False
         # When the post-large window opened (no large model in play and no lease held), or None when not open.
         self._reentry_started_at: float | None = None
+        # The count of released teardown residencies at the last evaluation. A rise is a release in between.
+        self._seen_teardown_releases: int = 0
         # The models the pacing window keeps out of the offer, by name.
         self._paced: dict[str, _PacedModel] = {}
         # The models the last pacing evaluation left out, which an empty answer to that pop returns.
@@ -292,6 +296,8 @@ class LargeModelPopGovernor:
         switch_min_seconds: float,
         reentry_cooldown_seconds: float,
         idle_escape: bool,
+        released_teardown_incumbents: frozenset[str] = frozenset(),
+        teardown_releases: int = 0,
     ) -> LargeModelPopDecision:
         """Return which of ``candidate_large_models`` to withhold from this pop, updating timing state.
 
@@ -304,8 +310,21 @@ class LargeModelPopGovernor:
             switch_min_seconds: Minimum seconds between introducing distinct large models; 0 disables.
             reentry_cooldown_seconds: Seconds to withhold all large models after the last drains; 0 disables.
             idle_escape: When True (worker fully idle, local queue empty), nothing is withheld.
+            released_teardown_incumbents: The incumbents present only as a copy left on a lane by a released
+                teardown residency. They stay incumbents for the switch throttle and do not hold the
+                re-entry window closed.
+            teardown_releases: How many teardown residencies for large models have been released so far. A rise
+                since the last evaluation opens the re-entry window once every large model is out of play and every
+                lease is released.
         """
-        self._update_state(incumbent_large_models, residency_active=residency_active, now=now)
+        in_play = incumbent_large_models - released_teardown_incumbents
+        self._update_state(
+            incumbent_large_models,
+            in_play=in_play,
+            residency_active=residency_active,
+            teardown_releases=teardown_releases,
+            now=now,
+        )
 
         if idle_escape:
             return LargeModelPopDecision(withheld=frozenset(), reason=None)
@@ -314,7 +333,7 @@ class LargeModelPopGovernor:
         # applies, the switch throttle is moot.
         if (
             reentry_cooldown_seconds > 0
-            and not incumbent_large_models
+            and not in_play
             and not residency_active
             and self._reentry_started_at is not None
             and (now - self._reentry_started_at) < reentry_cooldown_seconds
@@ -344,13 +363,14 @@ class LargeModelPopGovernor:
         now: float,
         switch_min_seconds: float,
         reentry_cooldown_seconds: float,
+        released_teardown_incumbents: frozenset[str] = frozenset(),
     ) -> LargeModelGovernorStatus:
         """Report whether each limiter window is open right now, and how much longer, without mutating state.
 
         Reads the timing state the last :meth:`evaluate` recorded (the pop loop calls evaluate every cycle, so
         it is current) and applies the same gate conditions read-only, so a status poll never perturbs the
-        throttle. ``incumbent_large_models`` and ``residency_active`` are the live observations the caller
-        already has; the windows themselves are anchored on the recorded timers.
+        throttle. ``incumbent_large_models``, ``released_teardown_incumbents`` and ``residency_active`` are the
+        caller's live observations. The windows are anchored on the recorded timers.
         """
         switch_active = False
         switch_remaining: float | None = None
@@ -367,7 +387,7 @@ class LargeModelPopGovernor:
         reentry_reason: str | None = None
         if (
             reentry_cooldown_seconds > 0
-            and not incumbent_large_models
+            and not (incumbent_large_models - released_teardown_incumbents)
             and not residency_active
             and self._reentry_started_at is not None
         ):
@@ -390,18 +410,31 @@ class LargeModelPopGovernor:
         self,
         incumbent_large_models: frozenset[str],
         *,
+        in_play: frozenset[str],
         residency_active: bool,
+        teardown_releases: int,
         now: float,
     ) -> None:
-        """Fold this cycle's observation into the switch-anchor and re-entry-window timers."""
+        """Fold this cycle's observation into the switch-anchor and re-entry-window timers.
+
+        ``in_play`` is the incumbents less the copies left behind by released teardown residencies.
+        """
         # Switch anchor: stamp when any large model not previously in play appears.
         if incumbent_large_models - self._known_large_incumbents:
             self._last_distinct_large_introduced_at = now
         self._known_large_incumbents = incumbent_large_models
 
+        # A teardown residency for a large model was released since the last evaluation. The release counts as
+        # large-model activity by itself, because a residency can be granted and released between two pop cycles
+        # that build an offer, and the window would then never open for it.
+        if teardown_releases != self._seen_teardown_releases:
+            self._seen_teardown_releases = teardown_releases
+            self._had_large_since_reentry = True
+            self._reentry_started_at = None
+
         # Re-entry window: open it only when a large model has been in play and both conditions (no large
         # model in play, no lease held) are now true; a held lease or a resident large model resets it.
-        if incumbent_large_models:
+        if in_play:
             self._had_large_since_reentry = True
             self._reentry_started_at = None
         elif residency_active:

@@ -9,7 +9,7 @@ import hashlib
 import random
 import time
 from asyncio import CancelledError
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
@@ -90,6 +90,7 @@ from horde_worker_regen.process_management.resources.resource_budget import (
     models_held_for_offer,
 )
 from horde_worker_regen.process_management.scheduling.governance.whole_card import (
+    ReleasedTeardownCopies,
     WholeCardPopClaim,
     offer_under_pop_claim,
 )
@@ -394,6 +395,42 @@ _MAX_IDLE_FILL_RUNG = 3
 count for a worker that has no model for some tier."""
 
 
+def released_teardown_incumbents(
+    copies: ReleasedTeardownCopies,
+    *,
+    loaded_model_by_process_id: Mapping[int, str | None],
+    queued_models: Iterable[str | None],
+    is_large_model: Callable[[str | None], bool],
+) -> frozenset[str]:
+    """Return the very-large models present only as a copy left on a lane by a released teardown residency.
+
+    A job for such a model needs a new establishment, so the re-entry cooldown does not count the model as in
+    play. A model with a queued job, or with a copy on a lane not left there by a released residency, stays in
+    play.
+
+    Args:
+        copies: The lanes that hold a released residency's model, as reported by the scheduler.
+        loaded_model_by_process_id: Each process's loaded model, or None for a process without one.
+        queued_models: The model of each job pending inference.
+        is_large_model: A test of whether a model is in the very-large tier, on which the pop limiters act.
+    """
+    left_behind: set[str] = set()
+    servable_in_place: set[str] = set()
+    for process_id, model in loaded_model_by_process_id.items():
+        if model is None or not is_large_model(model):
+            continue
+        if process_id in copies.process_ids:
+            left_behind.add(model)
+        else:
+            servable_in_place.add(model)
+    return frozenset(left_behind - servable_in_place - set(queued_models))
+
+
+def large_teardown_releases(copies: ReleasedTeardownCopies, *, is_large_model: Callable[[str | None], bool]) -> int:
+    """Return how many teardown residencies have been released for very-large models."""
+    return sum(count for model, count in copies.releases_by_model.items() if is_large_model(model))
+
+
 def _serviceability_held_back_models(
     models: set[str],
     *,
@@ -510,6 +547,7 @@ class JobPopper:
     _vram_pressure_provider: Callable[[], bool]
     _withheld_pop_claim_model: Callable[[], str | None]
     _pop_claim_pacing_exempt: Callable[[str], bool]
+    _released_teardown_copies: Callable[[], ReleasedTeardownCopies]
 
     def __init__(
         self,
@@ -528,6 +566,7 @@ class JobPopper:
         card_runtimes: dict[int, CardRuntime] | None = None,
         model_metadata: ModelMetadata | None = None,
         whole_card_residency_active: Callable[[], bool] | None = None,
+        released_teardown_copies: Callable[[], ReleasedTeardownCopies] | None = None,
         whole_card_pop_claim: Callable[[], WholeCardPopClaim | None] | None = None,
         whole_card_pop_outcome: Callable[..., None] | None = None,
         withheld_pop_claim_model: Callable[[], str | None] | None = None,
@@ -567,6 +606,12 @@ class JobPopper:
         `whole_card_residency_active` is queried by the large-model re-entry cooldown to know whether a
         whole-card residency lease is still held; it defaults to "never held" so a worker wired without it
         (and the tests) behaves as if no lease is ever active.
+
+        `released_teardown_copies` returns the lanes holding a model left behind by a released teardown residency,
+        and how many teardown residencies have been released for each model. The re-entry cooldown reads both, so the
+        cooldown opens when such a residency is released while its model's weights stay on a lane. It defaults to
+        an empty set of lanes and empty release counts, so a popper wired without it counts every loaded
+        very-large model as in play.
 
         `whole_card_pop_claim` returns the residency's standing claim over the offer, which narrows this
         cycle's advertised models to the resident one; `whole_card_pop_outcome` reports back whether the
@@ -676,6 +721,11 @@ class JobPopper:
         """The ``max_power`` the pop being built went out at when the constrained lane lowered it, else None."""
         self._whole_card_residency_active = (
             whole_card_residency_active if whole_card_residency_active is not None else (lambda: False)
+        )
+        self._released_teardown_copies = (
+            released_teardown_copies
+            if released_teardown_copies is not None
+            else (lambda: ReleasedTeardownCopies(process_ids=frozenset(), releases_by_model={}))
         )
         self._whole_card_pop_claim = whole_card_pop_claim if whole_card_pop_claim is not None else (lambda: None)
         self._whole_card_pop_outcome = whole_card_pop_outcome
@@ -1255,6 +1305,26 @@ class JobPopper:
                 in_play.add(job.model)
         return frozenset(in_play)
 
+    def _released_teardown_incumbents(self, copies: ReleasedTeardownCopies) -> frozenset[str]:
+        """Return the very-large models present only as a copy left on a lane by a released teardown residency.
+
+        A job for such a model needs a new establishment, so the re-entry cooldown does not count the model as in
+        play. A model with a queued job, or with a copy on a lane not left there by a released residency, stays in
+        play.
+        """
+        return released_teardown_incumbents(
+            copies,
+            loaded_model_by_process_id={
+                process.process_id: process.loaded_horde_model_name for process in self._process_map.values()
+            },
+            queued_models=(job.model for job in self._job_tracker.jobs_pending_inference),
+            is_large_model=self._is_large_model,
+        )
+
+    def _large_teardown_releases(self, copies: ReleasedTeardownCopies) -> int:
+        """Return how many teardown residencies have been released for very-large models."""
+        return large_teardown_releases(copies, is_large_model=self._is_large_model)
+
     @staticmethod
     def _coerce_seconds(value: object, *, default: float) -> float:
         """Coerce a config duration to float, falling back to ``default`` for a non-numeric (e.g. mocked) value."""
@@ -1363,9 +1433,12 @@ class JobPopper:
             return models
 
         candidate_large = frozenset(model for model in models if self._is_large_model(model))
+        released_copies = self._released_teardown_copies()
         decision = self._large_model_pop_governor.evaluate(
             candidate_large_models=candidate_large,
             incumbent_large_models=self._large_models_loaded_or_queued(),
+            released_teardown_incumbents=self._released_teardown_incumbents(released_copies),
+            teardown_releases=self._large_teardown_releases(released_copies),
             residency_active=bool(self._whole_card_residency_active()),
             now=self._clock(),
             switch_min_seconds=switch_min,
@@ -1712,6 +1785,7 @@ class JobPopper:
         switch_min, reentry = self._resolve_large_model_pop_durations(bridge_data)
         return self._large_model_pop_governor.describe(
             incumbent_large_models=self._large_models_loaded_or_queued(),
+            released_teardown_incumbents=self._released_teardown_incumbents(self._released_teardown_copies()),
             residency_active=residency_active,
             now=now,
             switch_min_seconds=switch_min,

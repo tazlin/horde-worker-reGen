@@ -1185,3 +1185,213 @@ class TestTerminalFaultClaimEnd:
         tracker.note_terminal_fault_release()
         tracker.disclose_edge(ledger.pop_claim(None, now=_NOW + 5.0, max_hold_seconds=self._MAX_HOLD), now=_NOW + 5.0)
         assert tracker.recent_release(_NOW + 6.0) is WholeCardPopClaimRelease.TERMINAL_FAULT
+
+
+class TestReleasedTeardownRecord:
+    """A restore records the released rung-2 model for its card until the card's next grant, and counts it."""
+
+    def test_a_restore_records_the_released_model_and_counts_the_release(self) -> None:
+        """The record holds the model for the released card only, and the model's count rises by one."""
+        ledger = _granted_ledger(0, model="krea")
+        assert ledger.released_teardown_model(0) is None
+        assert ledger.teardown_release_counts() == {}
+
+        ledger.record_restore(0, now=_NOW + 100.0)
+
+        assert ledger.released_teardown_model(0) == "krea"
+        assert ledger.released_teardown_model(1) is None
+        assert ledger.teardown_release_counts() == {"krea": 1}
+        assert not ledger.any_held()
+
+    def test_a_restore_on_a_card_whose_grace_allowance_is_spent_still_records_the_release(self) -> None:
+        """The record does not depend on the restore opening a grace window."""
+        ledger = WholeCardResidencyLedger()
+        grants_to_spend_the_allowance = int(_GRACE_BUDGET_SECONDS // _ESTABLISH_GRACE) + 1
+        for index in range(grants_to_spend_the_allowance):
+            ledger.record_grant(
+                None,
+                model=f"model-{index}",
+                forecast=None,
+                cooldown_until=_NOW,
+                now=_NOW + index,
+                establish_grace_seconds=_ESTABLISH_GRACE,
+            )
+        if not ledger.grace_budget_exhausted(None, now=_NOW + grants_to_spend_the_allowance):
+            raise AssertionError("precondition: the card's grace allowance is spent")
+
+        ledger.record_restore(
+            None,
+            now=_NOW + grants_to_spend_the_allowance,
+            restore_grace_seconds=_RESTORE_GRACE,
+        )
+
+        released = f"model-{grants_to_spend_the_allowance - 1}"
+        assert ledger.released_teardown_model(None) == released
+        assert ledger.teardown_release_counts() == {released: 1}
+
+    def test_the_next_grant_of_either_rung_ends_the_record_and_keeps_the_count(self) -> None:
+        """The card's lanes belong to the new grant, so the record ends. The count is kept."""
+        for rung in (DominanceRung.CANNOT_CO_RESIDE, DominanceRung.CANNOT_CO_SAMPLE):
+            ledger = _granted_ledger(model="krea")
+            ledger.record_restore(None, now=_NOW + 100.0)
+
+            ledger.record_grant(
+                None,
+                model="sdxl",
+                forecast=None,
+                cooldown_until=_NOW + 400.0,
+                now=_NOW + 110.0,
+                rung=rung,
+            )
+
+            assert ledger.released_teardown_model(None) is None, rung
+            assert ledger.teardown_release_counts() == {"krea": 1}, rung
+
+    def test_a_second_release_of_the_same_model_raises_its_count(self) -> None:
+        """Each release is counted, so a polling reader can detect a release that happened between two reads."""
+        ledger = _granted_ledger(model="krea")
+        ledger.record_restore(None, now=_NOW + 100.0)
+        ledger.record_grant(None, model="krea", forecast=None, cooldown_until=_NOW + 400.0, now=_NOW + 110.0)
+        assert ledger.released_teardown_model(None) is None
+
+        ledger.record_restore(None, now=_NOW + 200.0)
+
+        assert ledger.released_teardown_model(None) == "krea"
+        assert ledger.teardown_release_counts() == {"krea": 2}
+
+    def test_a_run_end_does_not_record_or_count_a_release(self) -> None:
+        """A rung-1 run did not tear anything down, and its model can serve its next job in place."""
+        ledger = WholeCardResidencyLedger()
+        ledger.record_grant(
+            None,
+            model="flux",
+            forecast=None,
+            cooldown_until=_NOW + 300.0,
+            now=_NOW,
+            rung=DominanceRung.CANNOT_CO_SAMPLE,
+        )
+
+        ledger.record_run_end(None)
+
+        assert ledger.released_teardown_model(None) is None
+        assert ledger.teardown_release_counts() == {}
+
+    def test_a_run_end_keeps_an_earlier_release_record_off_the_card(self) -> None:
+        """The run's grant already ended the record, and the run's end does not bring it back."""
+        ledger = _granted_ledger(model="krea")
+        ledger.record_restore(None, now=_NOW + 100.0)
+        ledger.record_grant(
+            None,
+            model="flux",
+            forecast=None,
+            cooldown_until=_NOW + 400.0,
+            now=_NOW + 110.0,
+            rung=DominanceRung.CANNOT_CO_SAMPLE,
+        )
+
+        ledger.record_run_end(None)
+
+        assert ledger.released_teardown_model(None) is None
+
+
+class TestJobsDispatchedUnderAGrant:
+    """A job dispatched under a grant ends the minimum hold. One dispatched without a grant ends a release record."""
+
+    def test_a_dispatched_job_of_the_held_model_ends_the_minimum_hold_where_the_caller_says_so(self) -> None:
+        """A job dispatched under the grant ends the hold only for a caller on a host that paces the model's return."""
+        ledger = _granted_ledger(0)
+        assert ledger.min_hold_active(0, now=_NOW + 10.0, served_work_ends_hold=True) is True
+        disclosure = ledger.min_hold_disclosure(0, now=_NOW + 10.0, served_work_ends_hold=True)
+        assert disclosure is not None
+        assert "has not run a job since" in disclosure
+
+        ledger.note_job_dispatched(0, model="heavy-model")
+
+        assert ledger.state_for(0).jobs_dispatched == 1
+        assert ledger.min_hold_active(0, now=_NOW + 10.0, served_work_ends_hold=True) is False
+        assert ledger.min_hold_disclosure(0, now=_NOW + 10.0, served_work_ends_hold=True) is None
+
+    def test_a_dispatched_job_does_not_end_the_minimum_hold_by_default(self) -> None:
+        """Unless the caller passes ``served_work_ends_hold``, served jobs do not shorten the hold."""
+        ledger = _granted_ledger(0)
+        ledger.note_job_dispatched(0, model="heavy-model")
+
+        assert ledger.min_hold_active(0, now=_NOW + 10.0) is True
+        disclosure = ledger.min_hold_disclosure(0, now=_NOW + 10.0)
+        assert disclosure is not None
+        assert "has not run a job since" not in disclosure
+        assert ledger.min_hold_active(0, now=_NOW + _MIN_HOLD_SECONDS) is False
+
+    def test_a_job_of_another_model_or_on_another_card_does_not_count(self) -> None:
+        """Only a job of the held model on the residency's own card counts toward the grant."""
+        ledger = _granted_ledger(0)
+
+        ledger.note_job_dispatched(0, model="light-model")
+        ledger.note_job_dispatched(1, model="heavy-model")
+        ledger.note_job_dispatched(0, model=None)
+
+        assert ledger.state_for(0).jobs_dispatched == 0
+        assert ledger.min_hold_active(0, now=_NOW + 10.0, served_work_ends_hold=True) is True
+
+    def test_a_new_establishment_starts_the_count_again(self) -> None:
+        """A restore and a later establishment each start from zero, and a reuse keeps the count."""
+        ledger = _granted_ledger(0)
+        ledger.note_job_dispatched(0, model="heavy-model")
+        reuse = ledger.record_grant(
+            0, model="heavy-model", forecast=None, cooldown_until=_NOW + 400.0, now=_NOW + 20.0
+        )
+        assert reuse is WholeCardGrantKind.REUSE
+        assert ledger.state_for(0).jobs_dispatched == 1
+
+        ledger.record_restore(0, now=_NOW + 30.0)
+        assert ledger.state_for(0).jobs_dispatched == 0
+
+        ledger.record_grant(0, model="heavy-model", forecast=None, cooldown_until=_NOW + 400.0, now=_NOW + 40.0)
+        assert ledger.state_for(0).jobs_dispatched == 0
+        assert ledger.min_hold_active(0, now=_NOW + 41.0, served_work_ends_hold=True) is True
+
+    def test_a_grant_for_another_model_on_a_held_card_starts_the_count_again(self) -> None:
+        """A grant that replaces the held model is an establishment, so the previous model's jobs are not counted."""
+        ledger = _granted_ledger(0)
+        ledger.note_job_dispatched(0, model="heavy-model")
+
+        kind = ledger.record_grant(0, model="other-heavy", forecast=None, cooldown_until=_NOW + 400.0, now=_NOW + 20.0)
+
+        assert kind is WholeCardGrantKind.ESTABLISH
+        assert ledger.state_for(0).jobs_dispatched == 0
+        assert ledger.min_hold_active(0, now=_NOW + 21.0, served_work_ends_hold=True) is True
+
+    def test_a_dispatch_without_a_grant_ends_the_released_teardown_record(self) -> None:
+        """A job of the released model dispatched without a grant ends the record and keeps the count."""
+        ledger = _granted_ledger(0, model="krea")
+        ledger.record_restore(0, now=_NOW + 100.0)
+
+        ledger.note_job_dispatched(0, model="another-model")
+        assert ledger.released_teardown_model(0) == "krea"
+
+        ledger.note_job_dispatched(0, model="krea")
+
+        assert ledger.released_teardown_model(0) is None
+        assert ledger.teardown_release_counts() == {"krea": 1}
+        assert ledger.state_for(0).jobs_dispatched == 0
+
+    def test_the_establish_rate_limiter_bounds_releases_that_follow_served_work(self) -> None:
+        """A card that is released after each served job is deferred at its third establishment in the window.
+
+        The minimum hold does not keep a residency that has run a job, so the establish-rate limiter is what
+        bounds how often such a card is torn down and restored.
+        """
+        ledger = WholeCardResidencyLedger()
+        for index in range(_ESTABLISH_WINDOW_LIMIT):
+            granted_at = _NOW + index * 30.0
+            assert ledger.governor_hold(0, now=granted_at) is None
+            ledger.record_grant(
+                0, model="heavy-model", forecast=None, cooldown_until=granted_at + 45.0, now=granted_at
+            )
+            ledger.note_job_dispatched(0, model="heavy-model")
+            assert ledger.min_hold_active(0, now=granted_at + 20.0, served_work_ends_hold=True) is False
+            ledger.record_restore(0, now=granted_at + 20.0)
+
+        third_ask_at = _NOW + _ESTABLISH_WINDOW_LIMIT * 30.0
+        assert ledger.governor_hold(0, now=third_ask_at) is not None
+        assert ledger.governor_hold(0, now=_NOW + _ESTABLISH_WINDOW_SECONDS + 1.0) is None

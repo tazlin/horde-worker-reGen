@@ -18,6 +18,7 @@ from horde_worker_regen.process_management.ipc.messages import HordeProcessState
 from horde_worker_regen.process_management.jobs.job_popper import JobPopper
 from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
+from horde_worker_regen.process_management.scheduling.governance.whole_card import ReleasedTeardownCopies
 from tests.process_management.conftest import (
     make_job_pop_response,
     make_mock_bridge_data,
@@ -40,6 +41,8 @@ def _make_popper(
     whole_card_residency_active: Callable[[], bool] | None = None,
     withheld_pop_claim_model: Callable[[], str | None] | None = None,
     pop_claim_pacing_exempt: Callable[[str], bool] | None = None,
+    released_teardown_copies: Callable[[], ReleasedTeardownCopies] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> JobPopper:
     """A JobPopper with mostly-mocked dependencies, for exercising the large-model offer filter."""
     return JobPopper(
@@ -54,6 +57,8 @@ def _make_popper(
         whole_card_residency_active=whole_card_residency_active,
         withheld_pop_claim_model=withheld_pop_claim_model,
         pop_claim_pacing_exempt=pop_claim_pacing_exempt,
+        released_teardown_copies=released_teardown_copies,
+        clock=clock,
     )
 
 
@@ -194,6 +199,190 @@ class TestIdleEscapeAtPopper:
         result = popper._apply_large_model_pop_limits({_SMALL, _CASCADE, _FLUX}, bridge_data)
 
         assert result == {_SMALL, _CASCADE, _FLUX}
+
+
+_REENTRY_SECONDS = 180
+
+
+class _Clock:
+    """A settable clock for the popper."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _released(*process_ids: int, model: str = _FLUX, count: int = 1) -> Callable[[], ReleasedTeardownCopies]:
+    """Return a provider that reports ``model`` released ``count`` times and left on the lanes ``process_ids``."""
+    copies = ReleasedTeardownCopies(process_ids=frozenset(process_ids), releases_by_model={model: count})
+    return lambda: copies
+
+
+class TestReentryAfterATeardownRelease:
+    """A released teardown residency opens the re-entry cooldown while its model's weights stay on a lane.
+
+    The re-entry cooldown inherits the residency cooldown, and the switch throttle is off, as by default.
+    """
+
+    @staticmethod
+    def _bridge_data() -> Mock:
+        return make_mock_bridge_data(whole_card_residency_cooldown_seconds=_REENTRY_SECONDS)
+
+    @staticmethod
+    async def _tracker_with_a_job_for(model: str) -> JobTracker:
+        job_tracker = JobTracker()
+        await track_popped_job_async(job_tracker, make_job_pop_response(model))
+        return job_tracker
+
+    async def test_the_released_model_leaves_the_offer_while_other_work_is_queued(self) -> None:
+        """With the weights still on a lane, every very-large model is withheld until the cooldown passes."""
+        bridge_data = self._bridge_data()
+        clock = _Clock()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_FLUX),
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=clock,
+        )
+
+        at_the_release = popper._apply_large_model_pop_limits({_SMALL, _FLUX, _CASCADE}, bridge_data)
+        clock.now += _REENTRY_SECONDS - 1
+        late_in_the_cooldown = popper._apply_large_model_pop_limits({_SMALL, _FLUX, _CASCADE}, bridge_data)
+        clock.now += 2
+        past_the_cooldown = popper._apply_large_model_pop_limits({_SMALL, _FLUX, _CASCADE}, bridge_data)
+
+        assert at_the_release == {_SMALL}
+        assert late_in_the_cooldown == {_SMALL}
+        assert past_the_cooldown == {_SMALL, _FLUX, _CASCADE}
+
+    async def test_a_loaded_model_that_no_release_left_stays_in_the_offer(self) -> None:
+        """Control: without a release the loaded model is in play, and the cooldown does not open."""
+        bridge_data = self._bridge_data()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_FLUX),
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL, _FLUX}
+
+    def test_an_idle_worker_is_offered_the_released_model(self) -> None:
+        """A worker that does not hold any work is offered everything at the release."""
+        bridge_data = self._bridge_data()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_FLUX),
+            job_tracker=JobTracker(),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL, _FLUX}
+
+    async def test_a_queued_job_for_the_released_model_keeps_the_model_in_the_offer(self) -> None:
+        """A queued job taken before the release keeps its model in play, so later jobs for it join its residency."""
+        bridge_data = self._bridge_data()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_FLUX),
+            job_tracker=await self._tracker_with_a_job_for(_FLUX),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL, _FLUX}
+
+    async def test_a_copy_on_a_lane_that_no_release_left_keeps_the_model_in_play(self) -> None:
+        """A model released on one lane and loaded on another lane can serve a job in place there."""
+        bridge_data = self._bridge_data()
+        process_map = ProcessMap(
+            {
+                0: make_mock_process_info(0, model_name=_FLUX, state=HordeProcessState.WAITING_FOR_JOB),
+                1: make_mock_process_info(1, model_name=_FLUX, state=HordeProcessState.WAITING_FOR_JOB),
+            },
+        )
+        popper = _make_popper(
+            process_map=process_map,
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL, _FLUX}
+
+    async def test_another_very_large_model_in_play_holds_the_cooldown_closed(self) -> None:
+        """A different very-large model loaded on its own lane stays in play after a release."""
+        bridge_data = self._bridge_data()
+        process_map = ProcessMap(
+            {
+                0: make_mock_process_info(0, model_name=_FLUX, state=HordeProcessState.WAITING_FOR_JOB),
+                1: make_mock_process_info(1, model_name=_CASCADE, state=HordeProcessState.WAITING_FOR_JOB),
+            },
+        )
+        popper = _make_popper(
+            process_map=process_map,
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX, _CASCADE}, bridge_data) == {
+            _SMALL,
+            _FLUX,
+            _CASCADE,
+        }
+
+    async def test_a_release_of_a_model_outside_the_very_large_tier_does_not_open_the_cooldown(self) -> None:
+        """The limiters act on the very-large tier, so a smaller model's teardown release is not counted."""
+        bridge_data = self._bridge_data()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_SMALL),
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0, model=_SMALL),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL, _FLUX}
+
+    async def test_a_release_opens_the_cooldown_after_the_weights_have_left_the_lane(self) -> None:
+        """A release still opens the cooldown when no pop cycle observed it and the model is off every lane."""
+        bridge_data = self._bridge_data()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_SMALL),
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(),
+            clock=_Clock(),
+        )
+
+        assert popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data) == {_SMALL}
+
+    async def test_the_status_reads_the_cooldown_as_open_while_the_weights_stay_on_the_lane(self) -> None:
+        """The governor status reports the re-entry cooldown as active for its whole duration."""
+        bridge_data = self._bridge_data()
+        clock = _Clock()
+        popper = _make_popper(
+            process_map=_process_map_with_loaded(_FLUX),
+            job_tracker=await self._tracker_with_a_job_for(_SMALL),
+            bridge_data=bridge_data,
+            released_teardown_copies=_released(0),
+            clock=clock,
+        )
+        popper._apply_large_model_pop_limits({_SMALL, _FLUX}, bridge_data)
+
+        midway = popper.large_model_governor_status(now=clock.now + 60, residency_active=False)
+        afterwards = popper.large_model_governor_status(now=clock.now + _REENTRY_SECONDS + 1, residency_active=False)
+
+        assert midway.reentry_active is True
+        assert midway.reentry_remaining_seconds == _REENTRY_SECONDS - 60
+        assert afterwards.reentry_active is False
 
 
 class TestReentryDurationResolution:

@@ -550,11 +550,19 @@ call sites, bound that churn. Only the establish-rate limiter defers a head
 (`WholeCardResidencyLedger.governor_hold`). The minimum hold and the grace budget shape what a residency
 does once taken:
 
-- **Minimum hold.** A ready queue head for a *different* model may cut a drained residency's cooldown short,
-  but not before the grant has held long enough to amortize the teardown and the regrowth the release itself
-  will pay for. Without the floor, a queue alternating heavy and light heads turns into a continuous pool
-  rebuild. The floor is shorter than the establish grace window, so it can never keep a residency alive past
-  the point the recovery supervisor is watching.
+- **Minimum hold.** On a host with one card, a queued head for a *different* model ends a drained residency's
+  cooldown, whether or not that head's model is loaded. Its model cannot load while the residency holds the
+  card, so holding the card through the cooldown would idle it with an accepted job waiting. The floor keeps
+  such a head out for 90 seconds from the grant only while the residency has not run a job of the residency's model,
+  since a release then would pay for the teardown and the regrowth without any work in between. Once a job has run
+  under the grant and the model has drained, the head releases the residency on the next pass. A head that
+  waits for its auxiliary files does not release it. After served work the floor no longer applies, so the
+  establishment rate limit below and the large-model re-entry cooldown bound how often the card is torn down
+  and restored. The early release is safe only because the re-entry cooldown paces the released model's return.
+  On a host with more than one card the re-entry cooldown does not act. There, only a head whose model is
+  already loaded on a free lane of the residency's card ends the residency's cooldown, and not before the
+  floor's 90 seconds, whatever the residency has served. The floor is shorter than the establish grace window, so it
+  can never keep a residency alive past the point the recovery supervisor is watching.
 - **Establishment rate limit.** Establishments are counted per card over a short rolling window. Past the
   allowance the head is **deferred** rather than immediately declined, keeping it on the whole-card path so
   it re-asks the next cycle. The window is deliberately far shorter than the pop-gate structural-wedge
@@ -666,12 +674,22 @@ the worker has no work at all. The governor reads two things from the scheduler 
 model's claim is withheld now (`InferenceScheduler.withheld_pop_claim_model`) and whether the policy or an
 exemption holds the card for a paced model (`pop_claim_pacing_exempt`). It does not read the scheduler itself.
 
-The large-model re-entry cooldown sits beneath all of this, and it does not pace the return of the model that
-just held the card. It arms only once no card holds a grant and no very-large model is loaded or queued. A
-restore does not unload the resident model's weights, so after a release whose model stays on a lane the
-cooldown does not arm. The model's next job can then re-establish the residency as soon as it reaches the head,
-subject only to the establish-rate limiter, and a rung-1 run is not subject to that limiter either. Only the paced
-return above paces such a model, and only when its claim is withheld.
+The large-model re-entry cooldown sits beneath all of this. It arms once every grant is released and every very-large
+model is out of play. A very-large model is in play while a job for it is queued, or while it is loaded on a lane
+where a job could run without a new establishment. A restore does not unload the resident model's weights. On a
+single-card host the whole-card ledger records the released rung-2 model until the card's next grant, or until
+a job for the model is dispatched there without one, and the job popper does not count the copy left on the lane
+as in play. The cooldown therefore opens at the release, and
+the worker does not request the model again until the cooldown has passed or the worker runs out of work. A job
+for the model that was popped before the release re-establishes the residency once, subject to the establish-rate
+limiter. A rung-1 run's model can serve its next job in place, so it stays in play while it is loaded, and this
+cooldown does not pace its return. Neither the establish-rate limiter nor this cooldown applies to a rung-1 run.
+
+On a host with more than one card the released copy still counts as in play, so the cooldown does not arm while
+the weights stay on a lane. The cooldown and its idle escape are worker-wide. A card whose only offered work is
+the released model would otherwise wait for the whole cooldown while another card keeps the worker busy. There
+the model's next job can re-establish the residency as soon as it reaches the head, subject only to the
+establish-rate limiter. The paced return above paces a model whose claim is withheld, on a single-card host.
 
 The rate limiter brakes how fast the card may be rotated; it is never a finding that the head cannot be
 served. The held head keeps asking every cycle and is never admitted co-resident. A model whose verdict is
