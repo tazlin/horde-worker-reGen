@@ -106,6 +106,7 @@ line is registered, update the pattern, the sample, and any detector in the same
 | A pop claim holding intake with nothing queued | none yet | after `Whole-card pop claim engaged for`, look for `Advertising models in pop request` and `No job available`. When both are absent until `released for`, every pop was withheld | `bridge.log` |
 | One card idle while the queue holds only jobs for another card | `card_idle_behind_other_card_work` | `horde-log diagnose --last`, then `horde-log duty --stats <bundle>/stats --logs <bundle>/logs` for each card's seconds by state and the intake gate behind them | `bridge.log`, `stats/*.jsonl` |
 | Card idle between every job on a one-lane card | none yet | check `standby_job_when_busy` and grep `Requesting a standby job`, then compare each pop (`Advertising models in pop request`) with the previous job's `Inference finished for job` | `bridge.log` |
+| A whole-card model's LoRA job waits about 10 s (a `defer`, the probe delay) or 60 s (a `deny`, the lease-acquire timeout) for its sample grant | none yet | pair `Clearance held for process` (`defer` or `deny`) with `attempting a measured load` and `cleared process`, and read `sole_residency_holder` on the `clearance` decision rows | `bridge.log`, `stats/*.jsonl` |
 
 **Reading duty.** The duty report's "GPU time lost" labels are an order of precedence over what was outstanding
 (a pending submit outranks a pending safety check, which outranks every lane state), not costs; the costs are the

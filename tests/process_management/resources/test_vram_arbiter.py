@@ -12,6 +12,7 @@ import pytest
 from loguru import logger
 
 from horde_worker_regen.process_management.resources.admission_identity import (
+    TenantLane,
     admission_noise_buffer_mb,
 )
 from horde_worker_regen.process_management.resources.vram_arbiter import (
@@ -26,6 +27,7 @@ from horde_worker_regen.process_management.resources.vram_arbiter import (
     VramDisposition,
     VramRequest,
     VramRequestKind,
+    VramVerdict,
     card_can_seat,
 )
 
@@ -1486,6 +1488,139 @@ class TestMeasuredAttemptEscapeHatch:
         assert verdict.disposition == VramDisposition.DEFER
         assert verdict.measured_attempt is False
         assert verdict.reserve_shortfall_mb == pytest.approx(635.0)
+
+
+class TestSoleResidencyHolderProbe:
+    """The measured-load probe of a staged waiter that alone holds its card under a teardown residency.
+
+    The probe delay lets churn on the card settle. When the card does not have another inference process or
+    anything left to reclaim, the reading at the end of the delay is the reading at its start, so the waiter's one
+    real load is due at once. Any other request keeps the delay.
+    """
+
+    _CARD_FREE_MB = 14868.0
+    """The default 512 MB noise buffer leaves 14356 MB available."""
+    _CANDIDATE_MB = 14573.0
+    """217 MB above the available room, a within-band shortfall."""
+
+    def _card(self, **overrides: object) -> DeviceVramState:
+        """A converged-empty card whose reading misses the candidate by a few hundred megabytes."""
+        defaults: dict[str, object] = {"device_free_mb": self._CARD_FREE_MB}
+        defaults.update(overrides)
+        return _roomy_state(**defaults)
+
+    def _holder(self, **overrides: object) -> VramRequest:
+        """The sole holder's staged job on its first clearance pass."""
+        defaults: dict[str, object] = {
+            "kind": VramRequestKind.MONOLITHIC_DISPATCH,
+            "target_process_id": 2,
+            "candidate_delta_mb": self._CANDIDATE_MB,
+            "is_head_of_queue": True,
+            "head_job_id": "job-1",
+            "starved_seconds": 0.0,
+            "lease_wait_seconds": 0.0,
+            "attempt_deadline_seconds": 50.0,
+            "sole_residency_holder": True,
+        }
+        defaults.update(overrides)
+        return _preload(**defaults)
+
+    @staticmethod
+    def _evaluate(state: DeviceVramState, request: VramRequest) -> VramVerdict:
+        arbiter = VramArbiter()
+        arbiter.begin_cycle(_snapshot(state))
+        return arbiter.evaluate(request)
+
+    @pytest.mark.parametrize("candidate_mb", [_CANDIDATE_MB, 14356.0 + 1100.0], ids=["within_band", "beyond_band"])
+    def test_the_probe_is_due_at_zero_starved_seconds(self, candidate_mb: float) -> None:
+        """The first evaluation grants the measured attempt, at any shortfall that permits a staged waiter's probe."""
+        verdict = self._evaluate(self._card(), self._holder(candidate_delta_mb=candidate_mb))
+        assert verdict.disposition == VramDisposition.FITS
+        assert verdict.measured_attempt is True
+        assert verdict.measured.fits is False
+
+    def test_any_other_staged_waiter_keeps_the_delay(self) -> None:
+        """Without the sole-holder fact the staged waiter defers up to the probe delay and probes after it."""
+        waiting = self._evaluate(self._card(), self._holder(sole_residency_holder=False))
+        assert waiting.disposition == VramDisposition.DEFER
+        assert waiting.measured_attempt is False
+        starved = self._holder(sole_residency_holder=False, starved_seconds=_FIRST_PARTY_TEARDOWN_GRACE_SECONDS + 1.0)
+        assert self._evaluate(self._card(), starved).measured_attempt is True
+
+    def test_an_undispatched_head_keeps_its_delay_and_its_long_horizon(self) -> None:
+        """A head without an attempt deadline is not a staged waiter, so the fact does not shorten its wait."""
+
+        def head(**overrides: object) -> VramRequest:
+            return self._holder(attempt_deadline_seconds=None, lease_wait_seconds=None, **overrides)
+
+        assert self._evaluate(self._card(), head()).measured_attempt is False
+        beyond_band = head(
+            candidate_delta_mb=14356.0 + 1100.0, starved_seconds=_FIRST_PARTY_TEARDOWN_GRACE_SECONDS + 1.0
+        )
+        assert self._evaluate(self._card(), beyond_band).measured_attempt is False
+
+    @pytest.mark.parametrize(
+        "reclaimable",
+        ["has_reclaimable_idle_model", "has_reclaimable_idle_tenancy", "idle_contexts_teardownable"],
+    )
+    def test_a_card_with_something_to_reclaim_is_not_probed(self, reclaimable: str) -> None:
+        """The reclaim still comes first. A card that is not converged-empty holds the sole holder too."""
+        verdict = self._evaluate(self._card(), self._holder(**{reclaimable: True}))
+        assert verdict.disposition == VramDisposition.DEFER
+        assert verdict.measured_attempt is False
+
+    def test_a_lane_rung_that_would_close_the_shortfall_is_not_pre_empted(self) -> None:
+        """A pausable post-processing lane whose return covers the shortfall keeps the probe waiting."""
+        state = self._card(
+            per_process_reserved_mb={1: 808.0, 2: 100.0},
+            lane_by_process_id={1: TenantLane.POST_PROCESS, 2: TenantLane.INFERENCE_IDLE},
+            marginal_mb=487.0,
+            post_process_context_count=1,
+            post_process_reclaim_allowed=True,
+        )
+        verdict = self._evaluate(state, self._holder())
+        assert verdict.room is not None and verdict.room.closable
+        assert verdict.disposition == VramDisposition.DEFER
+        assert verdict.measured_attempt is False
+
+    def test_a_process_still_starting_on_the_card_keeps_the_probe_waiting(self) -> None:
+        """A starting process's booked context is an outstanding reservation, so the card has not converged."""
+        verdict = self._evaluate(self._card(planned_unmaterialized_mb=487.0), self._holder())
+        assert verdict.disposition == VramDisposition.DEFER
+        assert verdict.measured_attempt is False
+
+    def test_the_attempt_stays_one_shot(self) -> None:
+        """A second evaluation of the same job defers, and so does a job that spent its attempt earlier."""
+        arbiter = VramArbiter()
+        arbiter.begin_cycle(_snapshot(self._card()))
+        assert arbiter.evaluate(self._holder()).measured_attempt is True
+        assert arbiter.evaluate(self._holder()).measured_attempt is False
+        assert arbiter.measured_attempts == 1
+        spent = self._evaluate(self._card(), self._holder(measured_attempt_already_spent=True))
+        assert spent.disposition == VramDisposition.DEFER
+
+    def test_a_free_reading_below_the_reserve_holds_without_spending_the_attempt(self) -> None:
+        """A reading taken while the previous job still holds memory holds the waiter, and the next one grants it."""
+        arbiter = VramArbiter()
+        arbiter.begin_cycle(_snapshot(self._card(device_free_mb=1024.0)))
+        held = arbiter.evaluate(self._holder(sampling_reserve_mb=1659.0))
+        assert held.disposition == VramDisposition.DEFER
+        assert held.reserve_shortfall_mb == pytest.approx(635.0)
+        arbiter.begin_cycle(_snapshot(self._card(device_free_mb=1659.0)))
+        assert arbiter.evaluate(self._holder(sampling_reserve_mb=1659.0)).measured_attempt is True
+
+    def test_a_candidate_over_the_ceiling_is_decided_as_before(self) -> None:
+        """The fact does not change a ceiling refusal, on a paging card or past the overshoot allowance."""
+        ceiling_mb = 16375.0 - 512.0 - 1912.0
+        state = self._card(total_vram_mb=16375.0, foreign_floor_mb=1912.0, device_free_mb=13000.0)
+        paging = self._evaluate(state, self._holder(candidate_delta_mb=ceiling_mb + 95.0, wddm_paging_active=True))
+        assert paging.disposition == VramDisposition.DENY
+        assert paging.measured_attempt is False
+        beyond = self._evaluate(
+            state, self._holder(candidate_delta_mb=ceiling_mb + _CEILING_ATTEMPT_OVERSHOOT_CAP_MB + 100.0)
+        )
+        assert beyond.disposition == VramDisposition.DENY
+        assert beyond.measured_attempt is False
 
 
 class TestCeilingMeasuredAttempt:

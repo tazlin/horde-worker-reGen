@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,7 @@ from horde_worker_regen.process_management.resources.resource_budget import pred
 from horde_worker_regen.process_management.resources.vram_arbiter import VramRequest, VramRequestKind
 from horde_worker_regen.process_management.scheduling.admission import pricing
 from horde_worker_regen.process_management.scheduling.admission.materialization import (
+    StagedWaiterTerms,
     build_materialization_request,
 )
 from horde_worker_regen.process_management.scheduling.inference_scheduler import InferenceScheduler
@@ -143,6 +145,35 @@ async def test_a_job_standing_in_for_the_head_is_timed_by_the_heads_clock() -> N
 
     assert starved_seconds(None) == pytest.approx(0.0)
     assert starved_seconds(str(head.id_)) == pytest.approx(30.0)
+
+
+async def test_only_the_staged_terms_make_a_request_the_sole_residency_holders() -> None:
+    """The request takes the sole-holder fact from clearance's terms, and an undispatched head never has it."""
+    clock_value = [5_000.0]
+    scheduler, head, _target = await _worker(clock_value)
+    scheduler._whole_card_ledger.record_grant(  # type: ignore[attr-defined]
+        None, model="stable_diffusion", forecast=None, cooldown_until=6_000.0, now=clock_value[0]
+    )
+    arbiter = scheduler._ensure_preload_arbiter()  # type: ignore[attr-defined]
+    snapshot = scheduler.snapshot()
+
+    def request(staged_waiter: StagedWaiterTerms | None) -> VramRequest:
+        return build_materialization_request(
+            snapshot,
+            str(head.id_),
+            0,
+            arbiter=arbiter,
+            is_head_of_queue=True,
+            head_outstanding_mb=None,
+            staged_waiter=staged_waiter,
+        ).request
+
+    assert request(None).sole_residency_holder is False
+    terms = StagedWaiterTerms(held_mb=0.0, starved_seconds=0.0, attempt_deadline_seconds=50.0)
+    assert request(terms).sole_residency_holder is False
+    held_alone = request(replace(terms, sole_residency_holder=True))
+    assert held_alone.sole_residency_holder is True
+    assert held_alone.probe_after_seconds == float(snapshot.config_for(None).measured_load_probe_seconds)
 
 
 async def test_core_evaluates_the_built_request_against_one_freeze() -> None:

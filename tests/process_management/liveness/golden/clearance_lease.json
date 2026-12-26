@@ -52,6 +52,7 @@
             "process_id": 0,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "sole_residency_holder": false,
             "starved_seconds": 0.0
           },
           "kind": "clearance",
@@ -163,6 +164,7 @@
             "process_id": 0,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "sole_residency_holder": false,
             "starved_seconds": 0.0
           },
           "kind": "clearance",
@@ -227,6 +229,7 @@
             "process_id": 1,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "sole_residency_holder": false,
             "starved_seconds": 0.0
           },
           "kind": "clearance",

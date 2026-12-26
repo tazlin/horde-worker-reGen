@@ -1543,11 +1543,14 @@ class reGenBridgeData(CombinedHordeBridgeData):
     the worker admits one real load to see whether it fits.
 
     The reclaim rungs and the idle-context teardown run first. Once they have nothing left this is the only
-    wait that remains. 0 probes as soon as the ladder is empty. A job that misses the free-VRAM reading by
-    more than 1024 MB waits at least 60 seconds whatever is set here, unless the worker has already measured
-    that job's peak. A miss that large on a card the worker counts as empty usually means something the
-    worker does not track is holding VRAM, so a real load is unlikely to fit. Overridable per card under
-    `gpu_overrides`."""
+    wait that remains. 0 probes as soon as the ladder is empty. A job already sent to its process does not wait
+    for this delay when its model holds the card's whole-card reservation, that process is the card's only
+    inference process, other work on the card and reclaim steps taken for the job cannot still free room, and
+    the driver is not paging the worker's memory. Waiting cannot change the reading on such a card. A job not
+    yet sent to a process waits at least 60 seconds whatever is set here when it misses the free-VRAM reading
+    by more than 1024 MB, unless the worker has already measured that job's peak. A miss that large on a card
+    counted as empty by the worker usually means that something untracked by the worker is holding VRAM, so a
+    real load is unlikely to fit. Overridable per card under `gpu_overrides`."""
 
     starved_head_lane_reclaim: bool = Field(default=True)
     """Whether a head of queue that has starved past the teardown grace, with every cheaper reclaim exhausted,

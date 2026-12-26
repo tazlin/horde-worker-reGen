@@ -8237,6 +8237,7 @@ class InferenceScheduler:
                     "lease_wait_seconds": _round_or_none(request.lease_wait_seconds),
                     "attempt_deadline_seconds": _round_or_none(request.attempt_deadline_seconds),
                     "probe_after_seconds": round(request.probe_after_seconds, 1),
+                    "sole_residency_holder": request.sole_residency_holder,
                     "measured_attempt_spent": request.measured_attempt_already_spent,
                     "reclaimable_idle_model": request.has_reclaimable_idle_model,
                     "reclaimable_idle_tenancy": request.has_reclaimable_idle_tenancy,
@@ -8321,6 +8322,44 @@ class InferenceScheduler:
             upload_mb_per_second=(
                 self._card_upload_mb_per_second(process_info.device_index) if process_info is not None else None
             ),
+            sole_residency_holder=(
+                process_info is not None
+                and job is not None
+                and lane_rung_grade is LaneRungGrade.NO_RUNG
+                and self._is_sole_residency_holder(process_info, job)
+            ),
+        )
+
+    def _is_sole_residency_holder(self, process_info: HordeProcessInfo, job: ImageGenerateJobPopResponse) -> bool:
+        """Whether the staged job's process holds its card alone and the card cannot still free room.
+
+        To qualify, the card's teardown residency must be for the job's model, and the card must not have another
+        inference process. A process that is ending counts, because its memory has yet to return. A rung-1 run does
+        not qualify, since it leaves the sibling processes running. Unfinished work in another process on the card
+        and a rung whose room has not arrived also disqualify the job, because its shortfall may then close without
+        a load. A job does not qualify while the driver is paging the worker's allocations, since the paging may
+        end within the delay and a native out-of-memory crash can follow a load into a paging card.
+        """
+        if self._retention.wddm_paging_active:
+            return False
+        residency = self._whole_card_ledger.get(self._routing_device_index(process_info))
+        if (
+            residency is None
+            or job.model is None
+            or residency.model != job.model
+            or residency.rung is not DominanceRung.CANNOT_CO_RESIDE
+        ):
+            return False
+        has_sibling = any(
+            other.process_type is HordeProcessType.INFERENCE
+            and other.process_id != process_info.process_id
+            and other.device_index == process_info.device_index
+            for other in self._process_map.values()
+        )
+        return (
+            not has_sibling
+            and str(job.id_) not in self._clearance_rungs_awaiting_room
+            and not self._waiting_can_help_staged_waiter(process_info)
         )
 
     def _expected_seconds_per_step(self, job: ImageGenerateJobPopResponse) -> float | None:

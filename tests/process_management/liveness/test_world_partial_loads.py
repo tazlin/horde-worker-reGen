@@ -16,16 +16,19 @@ from typing import override
 
 import pytest
 from horde_model_reference.meta_consts import KNOWN_IMAGE_GENERATION_BASELINE
-from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse
+from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse, LorasPayloadEntry
 
 from horde_worker_regen.process_management.resources.resource_budget import predict_job_decode_spike_mb
 from horde_worker_regen.process_management.scheduling.admission.pricing import staging_charge_mb
+from horde_worker_regen.process_management.scheduling.governance.whole_card import DominanceRung
 from tests.process_management.conftest import make_job_pop_response
 from tests.process_management.liveness._dispatch_world import (
+    _CARD_16GB,
     _CARD_24GB,
     _CHILD_FREE_MARGIN_MB,
     _FIRST_CONTEXT_MB,
     _FLUX,
+    _KREA2,
     _LOAD_SECONDS_PER_GB,
     _SDXL,
     _DispatchWorld,
@@ -577,3 +580,72 @@ async def test_a_decode_with_too_few_weights_left_takes_the_support_components()
     assert served.window.decode_unloaded_mb == pytest.approx(_DECODE_STATED_WEIGHTS_MB)
     assert not world.card_overcommits, f"the card was over-committed: {world.card_overcommits[:3]}"
     assert served.window.decode_support_released_mb == pytest.approx(support_needed_mb)
+
+
+_LORA_STREAK_JOBS = 3
+"""Enough back-to-back jobs that a delay restarted by each job shows on the jobs after the first."""
+_LORA_STREAK_TICK_SECONDS = 0.5
+"""Short enough to distinguish a grant on a job's first clearance pass from a grant after the probe delay."""
+
+
+async def test_a_residency_holders_lora_streak_does_not_wait_out_the_probe_delay() -> None:
+    """Each LoRA job of a teardown residency's holder is granted without waiting the measured-load probe delay.
+
+    A LoRA job does not have a partial-load seat, so when its whole need misses the card by a few hundred megabytes
+    only the measured-load probe grants it. The probe's delay is counted per job, and the holder is the card's only
+    inference process, so the card does not change during the delay and every job of the streak would idle the card
+    for the whole of it.
+    """
+    world = _DispatchWorld(
+        card=_CARD_16GB,
+        lane_count=2,
+        max_threads=1,
+        queue_depth=_LORA_STREAK_JOBS,
+        closed_loop=True,
+        clearance_lease=True,
+        partial_loads=True,
+        phase_resident_components=True,
+        tick_seconds=_LORA_STREAK_TICK_SECONDS,
+        extra_model_classes=(_KREA2,),
+    )
+    bridge_data = world.scheduler._runtime_config.bridge_data
+    # The pin makes the model a teardown residency whichever rung its footprint alone would give on this card.
+    bridge_data.whole_card_models = [_KREA2.name]  # type: ignore[attr-defined]
+    probe_delay_seconds = float(bridge_data.measured_load_probe_seconds)
+    loras = [LorasPayloadEntry(name="some_lora", model=1.0, clip=1.0)]
+    jobs = [
+        make_job_pop_response(_KREA2.name, width=1024, height=1024, ddim_steps=8, loras=loras)
+        for _ in range(_LORA_STREAK_JOBS)
+    ]
+    for job in jobs:
+        await world.pop(job)
+    held_rungs: set[DominanceRung] = set()
+    lanes_at_grant: set[int] = set()
+    for _ in range(_MAX_TICKS):
+        grants_before = len(world.clearance_grants)
+        await world.step()
+        if len(world.clearance_grants) > grants_before:
+            held_rungs.update(state.rung for _card, state in world.scheduler._whole_card_ledger.held())
+            lanes_at_grant.add(len(world.inference_lane_ids()))
+        if world.completed_jobs == _LORA_STREAK_JOBS:
+            break
+
+    assert world.completed_jobs == _LORA_STREAK_JOBS, f"the streak did not finish. {world.state_dump()}"
+    assert held_rungs == {DominanceRung.CANNOT_CO_RESIDE} and lanes_at_grant == {1}, (
+        f"precondition: every grant must land on a teardown residency's only lane, not rungs {held_rungs} with "
+        f"{lanes_at_grant} lanes. {world.state_dump()}"
+    )
+    assert world.scheduler._ensure_preload_arbiter().measured_attempts == _LORA_STREAK_JOBS, (
+        f"precondition: each job's need must miss the reading, so each is granted by the probe. {world.state_dump()}"
+    )
+    waits: list[float] = []
+    for job in jobs:
+        window = world.job_windows[str(job.id_)]
+        assert window.cleared_at is not None
+        waits.append(window.cleared_at - window.dispatched_at)
+    assert max(waits) <= _LORA_STREAK_TICK_SECONDS, (
+        f"the streak's jobs waited {waits} s from dispatch to grant against a {probe_delay_seconds:.0f} s probe "
+        f"delay, on a card used only by their lane. {world.state_dump()}"
+    )
+    assert not world.clearance_timeouts, f"lane(s) {world.clearance_timeouts} sampled through the lease timeout"
+    assert not world.card_overcommits, f"the card was over-committed: {world.card_overcommits[:3]}"

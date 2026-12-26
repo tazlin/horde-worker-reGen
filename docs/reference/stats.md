@@ -233,7 +233,8 @@ A `clearance` record is one staged job's pass at the clearance lease, the moment
 (`defer`, or `deny` past its deadline on evidence of a native crash) includes the price and the reading it was
 judged on (`candidate_delta_mb`, `candidate_held_mb`, `partial_seat_mb`, `device_free_mb`, `available_mb`,
 `outstanding_reservations_mb`, `noise_buffer_mb`), both clocks against their limits (`starved_seconds` against
-`probe_after_seconds`, `lease_wait_seconds` against `attempt_deadline_seconds`), whether the card still reads as
+`probe_after_seconds`, `lease_wait_seconds` against `attempt_deadline_seconds`), `sole_residency_holder` (whether
+the job skips `probe_after_seconds` because its model holds the card alone), whether the card still reads as
 having something to reclaim (`reclaimable_idle_model`, `reclaimable_idle_tenancy`, `idle_contexts_teardownable`),
 `measured_attempt_spent`, `waiting_can_help` (other work on the card can still free room), any
 `reclaim_applied_kinds`, and the same `room_*`, `tenancy_*` and `rung_*` fields as a dispatch deferral. The

@@ -1207,11 +1207,34 @@ The room is also what the other frames read, so they cannot disagree with the ve
   the tick that rise is seen, so a waiter whose reclaim is working waits a whole probe delay after the room
   arrives. A staged waiter takes `measured_load_probe_seconds` at any shortfall, without
   the longer horizon. At its lease-acquire timeout its child makes the same load unpriced, so the horizon would
-  only idle the card for the same outcome. The scheduler also keeps the waiter's lease wait, seconds since its
+  only idle the card for the same outcome. A waiter that holds its card alone does not wait for the delay, as
+  the next item describes. The scheduler also keeps the waiter's lease wait, seconds since its
   child first asked for clearance, which no reclaim stops. Once that reaches the lease-acquire timeout less the longer
   of the probe delay and the card's measured load seconds, the probe is due while the waiter is starved, however
   often a rung's room restarted its clearance clock. Reclaim keeps its turn, since the probe still needs a converged
   card with no rung left that could close the deficit.
+- **The sole holder of a teardown residency probes at once.** The probe
+  delay gives churn on the card, such as a sibling about to take work, time to settle. The clearance clock starts again with
+  each job, so a streak of jobs would each wait the delay on a card that has not changed between them. Every LoRA
+  job of an extra-large model reaches this path, because it does not have a
+  [partial-load seat](#the-partial-load-seat). The scheduler therefore sets `VramRequest.sole_residency_holder`
+  on a staged waiter that passes `InferenceScheduler._is_sole_residency_holder`, and the probe delay is zero for
+  that request. The waiter qualifies when all of the following hold.
+    - The card's rung-2 residency is for the waiter's model. A rung-1 run leaves the sibling processes running and
+      does not qualify.
+    - The card does not have another inference process. A process that is ending counts, since its memory has yet to
+      return.
+    - Other work on the card, such as a running post-processing chain, cannot still free room.
+    - The room from every rung applied for the waiter has arrived, and a lane rung has not been applied in its
+      starvation episode.
+    - The driver is not paging the worker's allocations. A paging episode can end within the delay, and a load
+      into a paging card can make a LoRA job's patch temporaries run a child out of memory.
+
+  Only the delay changes. The card must still be converged-empty, every rung still available must leave the deficit open,
+  the attempt is still spent once per job and card, and a free reading below the job's non-weight reserve still
+  holds the job without spending it. The booked context of a process that is still starting keeps the card from
+  reading converged-empty, so the probe waits for a service lane or safety returning to the card. Granting the
+  probe books the job's charge, so a process start judged after the grant is priced against it.
 - **A refusal past the deadline holds the waiter unless its sample is known to crash.** The unpriced sample
   at the lease-acquire timeout can succeed, since clearance prices the whole weights and ComfyUI can load
   a checkpoint partially. Two conditions make the refusal terminal: the driver paging the worker's

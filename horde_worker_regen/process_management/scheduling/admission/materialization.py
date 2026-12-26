@@ -70,6 +70,8 @@ class StagedWaiterTerms:
     """Where the waiter's starvation episode stands with the service-lane rungs applied for it."""
     seat_weight_fraction: float = pricing.PARTIAL_SEAT_FALLBACK_WEIGHT_FRACTION
     """The share of the checkpoint's weights a partial-load seat must hold (:func:`pricing.partial_seat_mb`)."""
+    sole_residency_holder: bool = False
+    """Whether the waiter holds its card alone (:attr:`VramRequest.sole_residency_holder`)."""
 
 
 def head_starved_seconds(snapshot: SchedulingSnapshot, job_id: str, *, device_index: int | None = None) -> float:
@@ -257,6 +259,7 @@ def build_materialization_request(
         probe_after_seconds=float(config.measured_load_probe_seconds),
         attempt_deadline_seconds=staged_waiter.attempt_deadline_seconds if staged_waiter is not None else None,
         lease_wait_seconds=staged_waiter.lease_wait_seconds if staged_waiter is not None else None,
+        sole_residency_holder=staged_waiter is not None and staged_waiter.sole_residency_holder,
         lane_rung_grade=staged_waiter.lane_rung_grade if staged_waiter is not None else LaneRungGrade.NO_RUNG,
         has_reclaimable_idle_tenancy=pricing.has_reclaimable_idle_tenancy(
             snapshot,

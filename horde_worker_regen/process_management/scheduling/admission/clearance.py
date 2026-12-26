@@ -163,6 +163,9 @@ class StagedWaiterClock:
     lease_wait_seconds: float | None = None
     """Seconds since the waiter's child first asked for clearance. A reclaim leaves it running, since the child's
     lease-acquire timeout counts from the start of its wait. None for a waiter the caller does not time."""
+    sole_residency_holder: bool = False
+    """Whether the waiter holds its card alone (:attr:`VramRequest.sole_residency_holder`), so its measured-load
+    probe does not wait for the clock."""
 
 
 @dataclass
@@ -412,6 +415,7 @@ def decide_clearance_admit(
                 load_seconds=waiter_clock.load_seconds,
             ),
             lane_rung_grade=waiter_clock.lane_rung_grade,
+            sole_residency_holder=waiter_clock.sole_residency_holder,
             seat_weight_fraction=pricing.partial_seat_weight_fraction(
                 weights_mb=predict_job_weight_mb(snapshot.queue.payloads[job_id], job.baseline),
                 seconds_per_step=waiter_clock.seconds_per_step,

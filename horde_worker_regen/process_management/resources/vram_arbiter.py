@@ -477,7 +477,8 @@ class VramRequest:
     probe_after_seconds: float = _FIRST_PARTY_TEARDOWN_GRACE_SECONDS
     """How long the head must have starved before the measured-load probe may fire at a converged-empty card.
     The teardown grace by default (once the ladder is empty, waiting longer buys nothing); the scheduler sets
-    it from the card's ``measured_load_probe_seconds``."""
+    it from the card's ``measured_load_probe_seconds``. A request with
+    :attr:`sole_residency_holder` set does not wait for it."""
     attempt_deadline_seconds: float | None = None
     """For a staged waiter, the :attr:`lease_wait_seconds` reading by which its measured-load probe must be
     eligible, so it comes before the child's lease-acquire timeout makes the same load unpriced. None for a head
@@ -485,6 +486,13 @@ class VramRequest:
     lease_wait_seconds: float | None = None
     """For a staged waiter, seconds since its child first asked for clearance, the clock its lease-acquire timeout
     runs on. Nothing but the grant stops it. None outside clearance."""
+    sole_residency_holder: bool = False
+    """Whether a staged waiter holds its card alone, so waiting cannot change the reading behind its refusal.
+
+    True when the card's teardown (rung-2) residency is for the waiter's own model, the card does not have another
+    inference process, neither other work on the card nor a rung applied for the waiter can still free room, and
+    the driver is not paging the worker's allocations. Such a waiter does not wait out :attr:`probe_after_seconds`.
+    Only clearance sets it."""
     sampling_peak_mb: float | None = None
     active_sampling_peaks_total_mb: float | None = None
     """The live sum (MB) of the in-flight disaggregated sampling peaks at the moment of this request, for
@@ -1461,7 +1469,7 @@ class VramArbiter:
         """Whether the measured-attempt trigger holds: a starved head at a converged-empty card.
 
         The candidate is already known not to fit and not to be structurally impossible. Two conditions
-        remain: the head has starved past the diagnostic horizon, and the card is converged-empty for
+        remain: the head has waited out its probe delay (:meth:`_probe_due`), and the card is converged-empty for
         make-room.
 
         The shortfall's size is deliberately not one of them. A band expresses how far the arithmetic may be
@@ -1516,10 +1524,12 @@ class VramArbiter:
 
         A staged waiter (one with an :attr:`VramRequest.attempt_deadline_seconds`) takes the probe delay at any
         shortfall. At its lease-acquire timeout its child makes the same load unpriced, so a longer wait only
-        idles the card for the same outcome.
+        idles the card for the same outcome. A staged waiter that holds its card alone
+        (:attr:`VramRequest.sole_residency_holder`) does not wait at all. The delay lets churn settle, and that
+        waiter's card does not have another process to cause any.
         """
         if request.attempt_deadline_seconds is not None:
-            return request.probe_after_seconds
+            return 0.0 if request.sole_residency_holder else request.probe_after_seconds
         headroom = measured.headroom_mb
         shortfall_mb = -headroom if headroom is not None else float("inf")
         if shortfall_mb <= _MEASURED_ATTEMPT_BAND_MB or request.candidate_measured:
@@ -1536,7 +1546,9 @@ class VramArbiter:
         holds an evictable VRAM-resident model), and no idle sibling CUDA context can be torn down
         (``idle_contexts_teardownable``). A busy sibling holding the card is excluded by the caller's
         starvation gate: a head queued behind live work reports zero starved-seconds, so reaching here past the
-        diagnostic horizon already means no busy worker holds the card. In that state every reclaim rung the
+        probe delay already means no busy worker holds the card. The delay is zero for
+        :attr:`VramRequest.sole_residency_holder`, which is set only when the card does not have a sibling or other
+        work on it. In that state every reclaim rung the
         arbiter's ladder and the head escalation offer is exhausted, so a remaining shortfall is held by foreign
         VRAM or is an artefact of the conservative prediction, not by anything the worker can free.
 

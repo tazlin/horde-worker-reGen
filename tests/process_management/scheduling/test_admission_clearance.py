@@ -14,6 +14,7 @@ from horde_sdk.ai_horde_api.apimodels import ImageGenerateJobPopResponse
 from loguru import logger
 
 from horde_worker_regen.bridge_data.data_model import reGenBridgeData
+from horde_worker_regen.process_management.gpu.card_runtime import CardRuntime
 from horde_worker_regen.process_management.ipc.messages import HordeControlFlag, HordeImageResult, HordeProcessState
 from horde_worker_regen.process_management.jobs.job_models import HordeJobInfo
 from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
@@ -28,6 +29,8 @@ from horde_worker_regen.process_management.resources.resource_budget import (
 from horde_worker_regen.process_management.resources.vram_arbiter import (
     _FIRST_PARTY_TEARDOWN_GRACE_SECONDS,
     ActuatorCommandKind,
+    LaneRungGrade,
+    VramRequest,
 )
 from horde_worker_regen.process_management.resources.vram_footprints import (
     FootprintKey,
@@ -58,6 +61,7 @@ from horde_worker_regen.process_management.scheduling.clearance_lease import (
     ClearanceLeaseProxy,
     GrantState,
 )
+from horde_worker_regen.process_management.scheduling.governance.whole_card import DominanceRung
 from horde_worker_regen.process_management.scheduling.inference_scheduler import InferenceScheduler
 from horde_worker_regen.process_management.scheduling.workload_flow import DISPATCH_ADMISSION_FLOW
 from tests.process_management.conftest import (
@@ -66,6 +70,7 @@ from tests.process_management.conftest import (
     make_mock_bridge_data,
     make_mock_model_reference_record,
     make_mock_process_info,
+    make_test_card_runtimes,
     make_test_model_metadata,
     make_testable_process_manager,
     mark_job_in_progress_async,
@@ -90,7 +95,11 @@ def _two_model_metadata() -> ModelMetadata:
 
 
 async def _staged_waiter(
-    *, device_free_mb: float, budget: bool = True, model_metadata: ModelMetadata | None = None
+    *,
+    device_free_mb: float,
+    budget: bool = True,
+    model_metadata: ModelMetadata | None = None,
+    card_runtimes: dict[int, CardRuntime] | None = None,
 ) -> tuple[InferenceScheduler, ImageGenerateJobPopResponse, HordeProcessInfo]:
     """One primed child holding a dispatched job and its encode-only staging reservation."""
     tracker = JobTracker()
@@ -104,6 +113,7 @@ async def _staged_waiter(
         job_tracker=tracker,
         device_free_mb=device_free_mb,
         model_metadata=model_metadata,
+        card_runtimes=card_runtimes,
     )
     waiter = make_mock_process_info(0, model_name=_JOB_MODEL, state=HordeProcessState.INFERENCE_PRIMED)
     waiter.total_vram_mb = 16000
@@ -391,6 +401,176 @@ async def test_the_waiter_clock_times_the_probe_and_its_deadline_precedes_the_le
         CLEARANCE_LEASE_ACQUIRE_TIMEOUT_SECONDS
     )
     assert _decide(scheduler, 0).priced.request.starved_seconds == 0.0  # type: ignore[union-attr]
+
+
+def _hold_residency(
+    scheduler: InferenceScheduler,
+    *,
+    model: str = _JOB_MODEL,
+    device_index: int | None = None,
+    rung: DominanceRung = DominanceRung.CANNOT_CO_RESIDE,
+) -> None:
+    """Record a held residency for ``model`` on the card, on the rung given."""
+    now = scheduler._clock()  # type: ignore[attr-defined]
+    scheduler._whole_card_ledger.record_grant(  # type: ignore[attr-defined]
+        device_index, model=model, forecast=None, cooldown_until=now + 600.0, now=now, rung=rung
+    )
+
+
+def _staged_request(scheduler: InferenceScheduler, waiter: HordeProcessInfo) -> VramRequest:
+    """The request used by clearance to price the waiter's job, timed by the scheduler's clock for it."""
+    plan = decide_clearance_admit(
+        scheduler.snapshot(),
+        waiter.process_id,
+        arbiter=scheduler._ensure_preload_arbiter(),  # type: ignore[attr-defined]
+        post_processing_deferred=False,
+        waiter_clock=scheduler._staged_waiter_clock(waiter, waiter.current_inference_job()),  # type: ignore[attr-defined]
+    )
+    assert plan.priced is not None
+    return plan.priced.request
+
+
+async def test_a_teardown_residencys_only_process_is_its_sole_holder() -> None:
+    """The fact is set for a waiter of the residency's model on its card's only inference process.
+
+    Idle service lanes do not change it, since they do not take inference work.
+    """
+    scheduler, _job, waiter = await _staged_waiter(device_free_mb=100.0)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False, "no residency is held"
+    _hold_residency(scheduler)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+    safety = make_mock_process_info(
+        1, model_name=None, state=HordeProcessState.WAITING_FOR_JOB, process_type=HordeProcessType.SAFETY
+    )
+    scheduler._process_map = ProcessMap({0: waiter, 1: safety})
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+
+@pytest.mark.parametrize(
+    ("model", "rung"),
+    [
+        (_OTHER_MODEL, DominanceRung.CANNOT_CO_RESIDE),
+        (_JOB_MODEL, DominanceRung.CANNOT_CO_SAMPLE),
+    ],
+    ids=["another_models_residency", "rung_one_run"],
+)
+async def test_a_grant_that_is_not_the_waiters_own_teardown_keeps_the_delay(model: str, rung: DominanceRung) -> None:
+    """Another model's residency and a rung-1 run (which does not tear down) do not make the waiter a sole holder."""
+    scheduler, _job, waiter = await _staged_waiter(device_free_mb=100.0)
+    _hold_residency(scheduler, model=model, rung=rung)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+
+
+@pytest.mark.parametrize("sibling_state", [HordeProcessState.WAITING_FOR_JOB, HordeProcessState.PROCESS_ENDING])
+async def test_a_sibling_lane_on_the_card_keeps_the_delay(sibling_state: HordeProcessState) -> None:
+    """An idle sibling can take work, and an ending one is still returning its memory."""
+    scheduler, _job, waiter = await _staged_waiter(device_free_mb=100.0)
+    _hold_residency(scheduler)
+    sibling = make_mock_process_info(1, model_name=None, state=sibling_state)
+    scheduler._process_map = ProcessMap({0: waiter, 1: sibling})
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+
+
+async def test_only_the_waiters_own_card_makes_it_the_sole_holder() -> None:
+    """On a multi-card worker the residency and the process count are both read on the waiter's card."""
+    scheduler, _job, waiter = await _staged_waiter(
+        device_free_mb=100.0, card_runtimes=make_test_card_runtimes(device_indices=(0, 1))
+    )
+    other_card_lane = make_mock_process_info(1, model_name=None, state=HordeProcessState.WAITING_FOR_JOB)
+    other_card_lane.device_index = 1
+    scheduler._process_map = ProcessMap({0: waiter, 1: other_card_lane})
+    _hold_residency(scheduler, device_index=1)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+    _hold_residency(scheduler, device_index=0)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+
+async def test_work_on_the_card_that_can_free_room_keeps_the_delay() -> None:
+    """A post-processing chain running beside the sole holder returns its room when it ends, so the probe waits."""
+    scheduler, _job, waiter = await _staged_waiter(device_free_mb=100.0)
+    _hold_residency(scheduler)
+    chain_lane = make_mock_process_info(
+        1, model_name=None, state=HordeProcessState.POST_PROCESSING, process_type=HordeProcessType.POST_PROCESS
+    )
+    scheduler._process_map = ProcessMap({0: waiter, 1: chain_lane})
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+
+
+async def test_a_paging_card_keeps_the_delay() -> None:
+    """While the driver pages the worker's allocations the sole holder waits the delay, since the paging may end."""
+    scheduler, _job, waiter = await _staged_waiter(device_free_mb=100.0)
+    _hold_residency(scheduler)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+    scheduler.note_wddm_paging({waiter.process_id: 512.0}, active=True)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+
+    scheduler.note_wddm_paging({}, active=False)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+
+async def test_a_rung_applied_for_the_waiter_keeps_the_delay() -> None:
+    """A rung whose room has not arrived may still close the shortfall, and a lane rung holds for its episode."""
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=100.0)
+    _hold_residency(scheduler)
+    scheduler._note_clearance_rung_applied(job, waiter)  # type: ignore[attr-defined]
+    assert _staged_request(scheduler, waiter).sole_residency_holder is False
+
+    scheduler._stop_staged_waiter_clock(job)  # type: ignore[attr-defined]
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+    clock = scheduler._staged_waiter_clock(waiter, job, lane_rung_grade=LaneRungGrade.GRADED)  # type: ignore[attr-defined]
+    assert clock.sole_residency_holder is False
+
+
+async def test_a_safety_process_returning_to_the_card_holds_the_sole_holders_probe() -> None:
+    """The probe waits for a safety process starting on the card, whose booked context is still outstanding."""
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0)
+    ample = _decide(scheduler, 0)
+    assert ample.candidate_delta_mb is not None and ample.verdict is not None
+    short_free_mb = ample.candidate_delta_mb + ample.verdict.measured.noise_buffer_mb - 300.0
+    scheduler.set_device_reading_provider(device_wide_reading_provider(lambda _device_index: short_free_mb))
+    _hold_residency(scheduler)
+    safety = make_mock_process_info(
+        1, model_name=None, state=HordeProcessState.PROCESS_STARTING, process_type=HordeProcessType.SAFETY
+    )
+    scheduler._process_map = ProcessMap({0: waiter, 1: safety})
+    scheduler.book_gpu_start(1, 487.0)
+    assert _staged_request(scheduler, waiter).sole_residency_holder is True
+
+    assert scheduler.clearance_admit_process(0) is False
+    safety.last_process_state = HordeProcessState.WAITING_FOR_JOB
+    assert scheduler.clearance_admit_process(0) is True
+    assert scheduler._job_tracker.is_measured_attempt_on_device(job, None)  # type: ignore[attr-defined]
+
+
+async def test_the_sole_holder_is_granted_its_measured_load_on_the_first_pass() -> None:
+    """The first clearance pass grants the sole holder and does not write a hold, and a sibling restores the wait."""
+
+    async def first_pass(*, sibling: bool) -> tuple[bool, list[str]]:
+        scheduler, _job, waiter = await _staged_waiter(device_free_mb=24000.0)
+        ample = _decide(scheduler, 0)
+        assert ample.candidate_delta_mb is not None and ample.verdict is not None
+        short_free_mb = ample.candidate_delta_mb + ample.verdict.measured.noise_buffer_mb - 300.0
+        scheduler.set_device_reading_provider(device_wide_reading_provider(lambda _device_index: short_free_mb))
+        _hold_residency(scheduler)
+        if sibling:
+            idle = make_mock_process_info(1, model_name=None, state=HordeProcessState.WAITING_FOR_JOB)
+            scheduler._process_map = ProcessMap({0: waiter, 1: idle})
+        lines: list[str] = []
+        sink_id = logger.add(lambda message: lines.append(str(message)), level="INFO", format="{message}")
+        try:
+            granted = scheduler.clearance_admit_process(0)
+        finally:
+            logger.remove(sink_id)
+        return granted, [line for line in lines if line.startswith("Clearance held for process")]
+
+    granted, holds = await first_pass(sibling=False)
+    assert granted is True
+    assert holds == []
+    granted, holds = await first_pass(sibling=True)
+    assert granted is False
+    assert len(holds) == 1
 
 
 async def test_a_held_lone_waiter_is_timed_until_another_lanes_work_can_help() -> None:
