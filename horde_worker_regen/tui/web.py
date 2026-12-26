@@ -47,6 +47,8 @@ from horde_worker_regen.tui.job_object import WorkerJobObject
 if TYPE_CHECKING:
     from aiohttp.web import Application
 
+    from horde_worker_regen.dashboard.admin import AdminServer
+
 
 class _DashboardServer(Protocol):
     """The shutdown surface added to the textual-serve server used by this launcher."""
@@ -178,6 +180,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help=f"Worker-host socket port (default {sp.DEFAULT_HOST_PORT}). Falls back to ${HOST_PORT_ENV_VAR}.",
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open any window automatically.")
+    parser.add_argument("--native-admin-origin", help="Serve authenticated native HTTPS only at https://HOST:PORT.")
+    parser.add_argument("--tls-cert", type=Path, help="PEM certificate chain for --native-admin-origin.")
+    parser.add_argument("--tls-key", type=Path, help="Private PEM key for --native-admin-origin.")
     parser.add_argument(
         "--dashboard",
         choices=("native", "textual"),
@@ -936,7 +941,7 @@ def _print_remote_exposure_warning(host: str, port: int) -> None:
         "  Both dashboards are served: the terminal dashboard at / and the browser dashboard at /native.\n"
         "  Saved keys are never shown, but a visitor can replace them, and a key typed into the page\n"
         "  crosses the network unencrypted.\n"
-        "  Only do this on a network you trust.\n",
+        "  Only do this on a network you trust. For a sign-in over HTTPS, use --native-admin-origin.\n",
         file=sys.stderr,
     )
 
@@ -1006,6 +1011,8 @@ def _spawn_host(host_port: int, web_port: int, args: argparse.Namespace) -> subp
         command.append("-e")
     if args.host_auto_start:
         command.append("--auto-start")
+    if args.native_admin_origin:
+        command.extend(("--admin-dashboard", args.native_admin_origin))
     if args.amd:
         command.append("--amd")
     if args.worker_name:
@@ -1279,6 +1286,25 @@ def _schedule_dashboard_open(host: str, port: int, *, app_window: bool, dashboar
     threading.Timer(1.5, lambda: _open_dashboard(url, app_window=app_window)).start()
 
 
+def _admin_server(args: argparse.Namespace) -> AdminServer | None:
+    """Fail closed on partial admin options and never forward the credential to child processes."""
+    from horde_worker_regen.dashboard.admin import ADMIN_TOKEN_ENV, AdminServer
+
+    token = os.environ.pop(ADMIN_TOKEN_ENV, None)
+    if all(value is None for value in (args.native_admin_origin, args.tls_cert, args.tls_key, token)):
+        return None
+    if not (args.native_admin_origin and args.tls_cert and args.tls_key and token):
+        raise SystemExit(
+            f"Administration requires --native-admin-origin, --tls-cert, --tls-key and {ADMIN_TOKEN_ENV}."
+        )
+    if args.host or args.port is not None or args.dashboard == "textual" or args.browser:
+        raise SystemExit("The native admin origin sets the host and port and serves only the native dashboard.")
+    try:
+        return AdminServer(args.native_admin_origin, args.tls_cert, args.tls_key, token)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot start HTTPS administration. {error}") from None
+
+
 def main(argv: list[str] | None = None) -> None:
     """Console-script entry point (``horde-worker-web``): ensure a host, serve the dashboard, open a browser."""
     args = _parse_args(argv)
@@ -1288,10 +1314,15 @@ def main(argv: list[str] | None = None) -> None:
         control_address = ("127.0.0.1", _resolve_host_port(args.host_port))
         raise SystemExit(_print_host_status(control_address) if args.status else _request_host_stop(control_address))
 
-    dashboard_config = _load_dashboard_config(args.config)
-    web_host = _resolve_host(args.host, dashboard_config)
-    web_port = _resolve_port(args.port, dashboard_config)
-    remote_exposed = not _is_loopback(web_host)
+    admin = _admin_server(args)
+    if admin is not None:
+        web_host, web_port = admin.host, admin.port
+        args.no_browser = True
+    else:
+        dashboard_config = _load_dashboard_config(args.config)
+        web_host = _resolve_host(args.host, dashboard_config)
+        web_port = _resolve_port(args.port, dashboard_config)
+    remote_exposed = admin is None and not _is_loopback(web_host)
 
     # A loopback-only web dashboard is useless on a machine with no browser, so on a headless box fall
     # back to the in-terminal TUI (or, with no terminal either, point the user at the right mode).
@@ -1321,20 +1352,25 @@ def main(argv: list[str] | None = None) -> None:
     if args.process_mode == "real" and not args.load_config_from_env_vars:
         config_path = Path(args.config) if args.config else config_form.DEFAULT_CONFIG_PATH
     session_processes = _DashboardSessionProcesses()
-    server = _build_server(
-        _build_served_command(args, host_port, remote_exposed=remote_exposed),
-        host=web_host,
-        port=web_port,
-        title="AI Horde Worker",
-        host_address=host_address,
-        session_processes=session_processes,
-        config_path=config_path,
-        dashboard=args.dashboard,
-    )
+    server: _DashboardServer
+    if admin is not None:
+        admin.register(host_address, config_path)
+        server = admin
+    else:
+        server = _build_server(
+            _build_served_command(args, host_port, remote_exposed=remote_exposed),
+            host=web_host,
+            port=web_port,
+            title="AI Horde Worker",
+            host_address=host_address,
+            session_processes=session_processes,
+            config_path=config_path,
+            dashboard=args.dashboard,
+        )
 
     args.host_auto_start = _host_auto_start(args, local=not remote_exposed)
     host_process = None if _host_running(host_address) else _spawn_host(host_port, web_port, args)
-    if host_process is None:
+    if host_process is None and admin is None:
         _announce_dashboard_port(host_address, web_port)
 
     if not args.no_browser:

@@ -25,6 +25,7 @@ import queue
 import socket
 import threading
 import time
+import webbrowser
 
 from loguru import logger
 
@@ -67,6 +68,7 @@ class WorkerHost:
         port: int = sp.DEFAULT_HOST_PORT,
         dashboard_port: int = 8000,
         auto_start: bool = False,
+        admin_dashboard: str | None = None,
         control_interval: float = 0.25,
     ) -> None:
         """Store the (unstarted) supervisor and the address to bind; does not bind until :meth:`serve_forever`."""
@@ -74,6 +76,7 @@ class WorkerHost:
         self._host = host
         self._port = port
         self._dashboard_port = dashboard_port
+        self._admin_dashboard = admin_dashboard
         self._control_interval = control_interval
         self._availability = Availability()
 
@@ -145,6 +148,9 @@ class WorkerHost:
 
     def _open_dashboard(self) -> None:
         """Open the dashboard on the resolved port the launcher assigned to this host."""
+        if self._admin_dashboard:
+            webbrowser.open(f"{self._admin_dashboard}/native")
+            return
         tray_module.open_dashboard(self._dashboard_port)
 
     # endregion
@@ -395,6 +401,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--directml", type=int, default=None, help="Enable directml on the given device index.")
     parser.add_argument("--no-auto-restart", action="store_true", help="Do not relaunch the worker if it crashes.")
     parser.add_argument("--auto-start", action="store_true", help="Start the worker once this host owns its socket.")
+    parser.add_argument("--admin-dashboard", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -438,6 +445,7 @@ def main(argv: list[str] | None = None) -> None:
         port=args.port,
         dashboard_port=args.dashboard_port,
         auto_start=args.auto_start,
+        admin_dashboard=args.admin_dashboard,
     )
     try:
         host.serve_forever()

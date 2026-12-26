@@ -144,6 +144,8 @@ dashboard page. The Windows tray's *Open dashboard* opens the same dashboard.
 | `--dashboard native`, `--dashboard textual` | Open the browser dashboard (`native`) or the terminal dashboard (`textual`) for this launch, whatever the saved choice. Both stay available at their own addresses. |
 | `--browser` | Use a normal browser tab instead of a dedicated app window. |
 | `--no-browser` | Serve without opening the browser. |
+| `--native-admin-origin https://HOST:PORT` | Serve only the authenticated native interface. Requires the TLS and credential options below. |
+| `--tls-cert FILE`, `--tls-key FILE` | PEM certificate chain and private key for native administration. |
 | `--status` | Report whether a worker host is running here and whether its worker is working, then exit (non-zero when nothing is running). |
 | `--stop` | Ask a running host to drain in-flight jobs and stop the worker and host cleanly, then exit. |
 | `--host-port N` | Worker-host socket port the commands target. Without the flag, `$HORDE_WORKER_HOST_PORT` is used, then the default `7717`. |
@@ -151,7 +153,8 @@ dashboard page. The Windows tray's *Open dashboard* opens the same dashboard.
 
 The standard server's `--host` option exposes both dashboards **without authentication**. Anyone who
 can reach the port can start and stop the worker, change settings, replace credentials and read logs.
-The launcher does not open a browser on a network bind, so open the address yourself. See
+The launcher does not open a browser on a network bind, so open the address yourself. For a sign-in
+over HTTPS, use the mode below. See
 [What a network-bound dashboard exposes](../how-to/use-the-dashboard.md#what-a-network-bound-dashboard-exposes).
 
 On Windows the worker host also shows a **system-tray icon** while it runs, with *Open dashboard* and
@@ -159,6 +162,32 @@ On Windows the worker host also shows a **system-tray icon** while it runs, with
 does not assume 8000 when `--port`, the environment, or bridge data selected another one. A detached
 or orphaned worker therefore stays visible and stoppable. See
 [Keep the worker running when you close the dashboard](../how-to/use-the-dashboard.md#keep-the-worker-running-when-you-close-the-dashboard).
+
+### Authenticated native administration
+
+Use a machine name that resolves to a specific address on the worker and a certificate for that
+name trusted by the client. Set `HORDE_WORKER_ADMIN_TOKEN` in the launcher's environment to a
+unique password generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+Use your password manager to save it. Keep the private key readable only by the worker account.
+Use an unencrypted PEM key file. The server cannot prompt for a passphrase.
+
+```sh
+./horde-worker.sh --native-admin-origin https://worker.example.org:8443 --tls-cert chain.pem --tls-key key.pem
+```
+
+Visit `https://worker.example.org:8443/native`. Use `worker` as the HTTP Basic username and the
+generated token as the password. This account has full control, including access to worker logs.
+Keep the service on a private network. Never ignore a certificate warning. Browsers cache Basic
+credentials, so use a private window on a shared computer and close it afterwards. Restart the
+server with a fresh token to revoke access.
+
+This mode uses the supplied HTTPS origin for both the listener and browser requests. Omit the
+path, trailing slash and default port 443. Do not pass `--host`, `--port` or `--browser`.
+The server requires TLS 1.2 or newer and authenticates every request, including static files.
+It does not serve the Textual websocket, open a browser or start the worker automatically.
+Incomplete options fail before host launch. The launcher removes the token from its environment before spawning the
+worker host. This listener does not secure other web servers already running on this machine.
+Keep the worker host socket on loopback. Always stop any previous unauthenticated LAN listener.
 
 ## `horde-duty-report`
 
