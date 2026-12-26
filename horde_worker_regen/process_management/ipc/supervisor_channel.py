@@ -2205,6 +2205,8 @@ class SupervisorControlMessage(BaseModel):
     """A command sent from the supervisor to the worker over the pipe."""
 
     command: SupervisorCommand
+    scheduled_resume: bool = False
+    """A schedule ending a local pause never clears Horde-side maintenance."""
     device_index: int | None = None
     """Card addressed by :attr:`SupervisorCommand.RESIZE_CAPACITY`."""
     request_id: str | None = None

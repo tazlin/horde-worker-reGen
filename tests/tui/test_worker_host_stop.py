@@ -1,11 +1,7 @@
-"""Regression tests for the tray "Stop worker & exit" path: ``WorkerHost.stop()`` must halt the worker.
+"""Regression tests for graceful tray exit and the supervisor's bounded stop backstop.
 
-The tray menu wires its stop action straight to
-[`WorkerHost.stop`][horde_worker_regen.tui.worker_host.WorkerHost.stop] (see ``tui/tray.py`` and
-``WorkerHost._start_tray``). ``stop()`` only sets the ``serve_forever`` stop event; the worker is actually
-torn down later, in the accept loop's ``finally`` (``_shutdown`` -> ``WorkerSupervisor.stop``). That tail
-had no coverage: the existing host tests assert a stop via ``LIFECYCLE_STOP`` (the dashboard button's
-``request_graceful_stop``), and only ever call ``host.stop()`` in teardown where success is not asserted.
+The tray asks the control loop to drain the worker. Once it exits, the host sets its stop event and
+the accept loop's ``finally`` closes the tray and sends the shutdown notification to connected clients.
 
 These exercise the ``host.stop()`` path end to end against real child processes and assert OS-level
 termination (not just the supervisor's ``is_alive()`` bookkeeping), including that the force-kill backstop
@@ -58,7 +54,7 @@ def _process_or_none(pid: int | None) -> psutil.Process | None:
 
 @pytest.mark.e2e
 def test_host_stop_terminates_owned_worker_process() -> None:
-    """The tray path (``host.stop()``) terminates the worker process the host owns, at the OS level.
+    """Tray exit terminates the worker process the host owns, at the OS level.
 
     Asserts the real process is gone, not merely that ``supervisor.is_alive()`` flipped: the latter would
     also read False if the handle were dropped while the OS process lived on.
@@ -81,11 +77,11 @@ def test_host_stop_terminates_owned_worker_process() -> None:
         finally:
             client.close()
 
-        # Exactly what the tray's "Stop worker & exit" menu action invokes (tray on_stop=host.stop).
-        host.stop()
+        assert host._tray is not None
+        host._tray._handle_stop()
 
         assert _wait_for(lambda: not worker_proc.is_running(), timeout=60.0), (
-            "the worker process was still alive after the tray stop path (host.stop())"
+            "the worker process was still alive after the tray exit request"
         )
         assert not supervisor.is_alive()
     finally:
@@ -103,8 +99,8 @@ def test_host_stop_force_kills_unresponsive_worker_tree(
 ) -> None:
     """A worker that ignores SHUTDOWN is force-killed *with its whole tree*: no orphaned grandchild.
 
-    This is the orphan failure mode behind a worker that "keeps running" after the tray stop. The tray
-    path ends in ``WorkerSupervisor.stop()``; a short timeout drives its force-kill backstop, which must
+    This is the orphan failure mode behind a worker that "keeps running" after stop. A short timeout
+    drives the supervisor's force-kill backstop, which must
     reap the worker's children (the real worker's inference/safety processes), not just the worker itself.
     """
     pidfile = tmp_path / "tree_pids.txt"

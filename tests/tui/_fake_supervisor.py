@@ -159,7 +159,7 @@ class FakeSupervisor:
         self.pause_calls += 1
         return self._alive
 
-    def request_resume(self) -> bool:
+    def request_resume(self, *, scheduled: bool = False) -> bool:
         """Record a pop-resume request; True only when the worker is running."""
         self.requests.append("resume")
         self.resume_calls += 1

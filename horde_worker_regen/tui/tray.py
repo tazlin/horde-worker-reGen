@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -88,6 +89,17 @@ def _create_icon_image() -> Image.Image:
     return image
 
 
+@dataclass(frozen=True)
+class TrayControls:
+    """Available actions published by the host control thread as a single snapshot."""
+
+    can_pause: bool = False
+    can_stop: bool = False
+    can_resume: bool = False
+    can_start: bool = False
+    exiting: bool = False
+
+
 class WorkerTray:
     """A best-effort Windows tray icon for a running worker host.
 
@@ -102,12 +114,21 @@ class WorkerTray:
         on_open_dashboard: Callable[[], None],
         on_stop: Callable[[], None],
         status_provider: Callable[[], str],
+        on_break: Callable[[], None] | None = None,
+        on_stop_worker: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+        on_start: Callable[[], None] | None = None,
         title: str = "AI Horde Worker",
     ) -> None:
         """Store the menu callbacks and status provider; the icon is not created until :meth:`start`."""
         self._on_open_dashboard = on_open_dashboard
         self._on_stop = on_stop
         self._status_provider = status_provider
+        self._on_break = on_break
+        self._on_stop_worker = on_stop_worker
+        self._on_resume = on_resume
+        self._on_start = on_start
+        self.controls = TrayControls()
         self._title = title
         self._icon: pystray.Icon | None = None
         self._thread: threading.Thread | None = None
@@ -117,15 +138,33 @@ class WorkerTray:
         if not tray_supported() or self._icon is not None:
             return
         try:
+            controls = []
+            if self._on_break is not None:
+                controls.append(
+                    pystray.MenuItem("Pause for 1 hour", self._on_break, visible=lambda _: self.controls.can_pause)
+                )
+            if self._on_resume is not None:
+                controls.append(
+                    pystray.MenuItem("Resume", self._on_resume, visible=lambda _: self.controls.can_resume)
+                )
+            if self._on_start is not None:
+                controls.append(
+                    pystray.MenuItem("Start worker", self._on_start, visible=lambda _: self.controls.can_start)
+                )
+            if self._on_stop_worker is not None:
+                controls.append(
+                    pystray.MenuItem("Stop worker", self._on_stop_worker, visible=lambda _: self.controls.can_stop)
+                )
             menu = pystray.Menu(
-                # A non-clickable live status line; pystray re-reads the callable each time the menu opens.
+                # Pystray rebuilds this status line on refresh.
                 pystray.MenuItem(lambda item: self._status_provider(), None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 # "&&" renders a literal "&": a single "&" is a Windows menu mnemonic marker.
                 pystray.MenuItem("Open dashboard", self._handle_open, default=True),
+                *controls,
                 pystray.MenuItem(
-                    "Exit now (stop the worker first)", self._handle_stop
-                ),  # This instantly kills the process, which is not ideal
+                    "Stop worker && exit", self._handle_stop, visible=lambda _: not self.controls.exiting
+                ),
             )
             self._icon = pystray.Icon("horde-worker", _create_icon_image(), title=self._title, menu=menu)
             self._thread = threading.Thread(target=self._icon.run, name="worker-tray", daemon=True)
@@ -143,11 +182,19 @@ class WorkerTray:
             logger.opt(exception=True).warning("Tray 'Open dashboard' action failed.")
 
     def _handle_stop(self, icon: object = None, item: object = None) -> None:
-        """Tray menu action: stop the worker, then remove the icon (the host is exiting)."""
+        """Request shutdown. The host owns the icon until it finishes draining."""
         try:
             self._on_stop()
-        finally:
-            self.stop()
+        except Exception:
+            logger.opt(exception=True).warning("Tray exit request failed.")
+
+    def refresh(self) -> None:
+        """Refresh the Windows menu after a state change (pystray caches the native menu)."""
+        if self._icon is not None:
+            try:
+                self._icon.update_menu()
+            except Exception:
+                logger.opt(exception=True).debug("Could not update the tray menu.")
 
     def stop(self) -> None:
         """Remove the tray icon; safe to call when it was never started or is already stopped."""

@@ -136,7 +136,7 @@ class SupervisorLike(Protocol):
     def request_pause(self) -> bool:
         """Ask the worker to stop popping new jobs."""
 
-    def request_resume(self) -> bool:
+    def request_resume(self, *, scheduled: bool = False) -> bool:
         """Ask the worker to resume popping jobs."""
 
     def request_drain(self) -> bool:
@@ -338,7 +338,7 @@ class AttachedWorkerSupervisor:
                 sock.close()
 
     def request_availability(self, payload: dict[str, object]) -> bool:
-        """Ask a supporting worker host to replace the local pause schedule."""
+        """Ask a supporting worker host to update a local pause window."""
         return self.availability is not None and self._send({"type": sp.MSG_AVAILABILITY, "schedule": payload})
 
     def send_command(self, command: SupervisorControlMessage) -> bool:
@@ -349,9 +349,11 @@ class AttachedWorkerSupervisor:
         """Ask the worker to stop popping new jobs (in-flight jobs finish)."""
         return self.send_command(SupervisorControlMessage(command=SupervisorCommand.PAUSE))
 
-    def request_resume(self) -> bool:
+    def request_resume(self, *, scheduled: bool = False) -> bool:
         """Ask the worker to resume popping jobs."""
-        return self.send_command(SupervisorControlMessage(command=SupervisorCommand.RESUME))
+        return self.send_command(
+            SupervisorControlMessage(command=SupervisorCommand.RESUME, scheduled_resume=scheduled)
+        )
 
     def request_drain(self) -> bool:
         """Ask the worker to stop popping new jobs and let in-flight work finish (without exiting)."""

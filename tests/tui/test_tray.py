@@ -6,9 +6,14 @@ supported path is exercised with a fake pystray so the wiring is verified withou
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
+from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerConfigSummary, WorkerStateSnapshot
 from horde_worker_regen.tui import tray
+from horde_worker_regen.tui.worker_host import WorkerHost
+from horde_worker_regen.tui.worker_launcher import SupervisorStatus, WorkerProcessMode, WorkerSupervisor
 
 
 class _FakeIcon:
@@ -26,6 +31,9 @@ class _FakeIcon:
 
     def stop(self) -> None:
         self.stopped = True
+
+    def update_menu(self) -> None:
+        """The fake exposes callbacks directly."""
 
 
 class _FakeMenu:
@@ -95,7 +103,7 @@ def test_start_creates_an_icon_when_supported(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_menu_callbacks_dispatch_to_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The Open/Stop menu actions invoke the provided callbacks; Stop also removes the icon."""
+    """The Open/Exit menu actions invoke the callbacks and leave the icon visible until host exit."""
     _enable_fake_tray(monkeypatch)
     calls: list[str] = []
     worker_tray = tray.WorkerTray(
@@ -110,7 +118,44 @@ def test_menu_callbacks_dispatch_to_handlers(monkeypatch: pytest.MonkeyPatch) ->
 
     worker_tray._handle_stop()
     assert calls == ["open", "stop"]
-    assert worker_tray._icon is None  # stop handler removed the icon
+    assert worker_tray._icon is not None
+    worker_tray.stop()
+
+
+def test_host_tray_queues_actions_and_prevents_restart_during_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the control thread may change worker state, and Exit must outlive competing Start actions."""
+    _enable_fake_tray(monkeypatch)
+    supervisor = Mock(spec=WorkerSupervisor)
+    supervisor.mode = WorkerProcessMode.FAKE
+    supervisor.status = SupervisorStatus.RUNNING
+    supervisor.latest_snapshot = WorkerStateSnapshot(
+        session_start_time=1, config=WorkerConfigSummary(worker_version="test", dreamer_name="Example")
+    )
+    host = WorkerHost(supervisor)
+    host._start_tray()
+    host._refresh_tray()
+    assert host._tray is not None
+    assert host._tray._on_break is not None
+    host._tray._on_break()
+    assert not host._availability.until
+    host._drain_requests()
+    assert host._availability.until > 0
+    assert host._tray._on_stop_worker is not None
+    host._tray._on_stop_worker()
+    host._drain_requests()
+    supervisor.request_graceful_stop.assert_called_once()
+    assert not host._exiting
+    host._tray._handle_stop()
+    assert not host._stop.is_set()
+    host._requests.put(("lifecycle", "start"))
+    host._drain_requests()
+    host._refresh_tray()
+    assert host._exiting and not host._stop.is_set()
+    assert "Finishing" in host._tray_status
+    assert not host._tray.controls.can_pause
+    assert supervisor.request_graceful_stop.call_count == 2
+    supervisor.start.assert_not_called()
+    host._tray.stop()
 
 
 def test_open_handler_swallows_callback_errors(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7273,14 +7273,16 @@ class HordeWorkerProcessManager:
                 if self._state.supervisor_paused:
                     self._run_metrics.record_event(
                         WorkerEventKind.MAINTENANCE_OFF,
-                        detail="the operator resumed this worker",
+                        detail="scheduled pause ended"
+                        if command.scheduled_resume
+                        else "the operator resumed this worker",
                     )
                 self._state.supervisor_paused = False
                 logger.info("Supervisor requested resume: job popping re-enabled.")
                 # An operator resume may also lift any horde-side maintenance the worker is in, but only
                 # when the operator opted into that via remove_maintenance_on_init; otherwise a local
                 # resume must never silently clear server-side maintenance (use the explicit toggle).
-                if self.bridge_data.remove_maintenance_on_init:
+                if self.bridge_data.remove_maintenance_on_init and not command.scheduled_resume:
                     self._note_deliberate_server_maintenance(False, None)
                     threading.Thread(
                         target=self._set_server_maintenance_safe,

@@ -28,8 +28,9 @@ import time
 import webbrowser
 
 from loguru import logger
+from pydantic import ValidationError
 
-from horde_worker_regen.app_state import default_app_state_dir
+from horde_worker_regen.app_state import AppStateStore, default_app_state_dir
 from horde_worker_regen.process_management.ipc.supervisor_channel import SupervisorCommand, SupervisorControlMessage
 from horde_worker_regen.process_management.lifecycle.owned_process_registry import OwnedProcessRegistry
 from horde_worker_regen.run_worker import WorkerLaunchOptions
@@ -37,7 +38,7 @@ from horde_worker_regen.tui import socket_protocol as sp
 from horde_worker_regen.tui import tray as tray_module
 from horde_worker_regen.tui.availability import Availability, AvailabilityRequest
 from horde_worker_regen.tui.logging_setup import log_uncaught_thread_exceptions, setup_supervisor_file_logging
-from horde_worker_regen.tui.worker_launcher import WorkerProcessMode, WorkerSupervisor
+from horde_worker_regen.tui.worker_launcher import SupervisorStatus, WorkerProcessMode, WorkerSupervisor
 
 _ACCEPT_TIMEOUT_SECONDS = 0.5
 """How often the accept loop wakes to check for shutdown."""
@@ -78,7 +79,7 @@ class WorkerHost:
         self._dashboard_port = dashboard_port
         self._admin_dashboard = admin_dashboard
         self._control_interval = control_interval
-        self._availability = Availability()
+        self._availability = Availability.load(AppStateStore() if supervisor.mode is WorkerProcessMode.REAL else None)
 
         self._server_socket: socket.socket | None = None
         self._clients: set[socket.socket] = set()
@@ -91,6 +92,9 @@ class WorkerHost:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._tray: tray_module.WorkerTray | None = None
+        self._exiting = False
+        self._tray_status = "Connecting to worker"
+        self._has_run = False
 
     @property
     def port(self) -> int:
@@ -136,15 +140,43 @@ class WorkerHost:
         """Show a Windows tray icon for this host (a no-op elsewhere) so a detached worker stays visible."""
         self._tray = tray_module.WorkerTray(
             on_open_dashboard=self._open_dashboard,
-            on_stop=self.stop,
-            status_provider=self._tray_status_text,
+            on_stop=lambda: self._requests.put(("exit", None)),
+            on_stop_worker=lambda: self._requests.put(("lifecycle", sp.LIFECYCLE_STOP)),
+            on_break=lambda: self._requests.put(("break", None)),
+            on_resume=lambda: self._requests.put(
+                ("command", SupervisorControlMessage(command=SupervisorCommand.RESUME))
+            ),
+            on_start=lambda: self._requests.put(("lifecycle", sp.LIFECYCLE_START)),
+            status_provider=lambda: self._tray_status,
         )
         self._tray.start()
 
-    def _tray_status_text(self) -> str:
-        """The live one-line status the tray menu shows (re-read each time the menu opens)."""
-        running = "running" if self._supervisor.is_alive() else "stopped"
-        return f"Worker {running} ({self._supervisor.mode.value})"
+    def _refresh_tray(self) -> None:
+        """Publish only changed menu state. Tray callbacks never read the supervisor directly."""
+        if self._tray is None:
+            return
+        state = self._supervisor.status
+        snapshot = self._supervisor.latest_snapshot
+        paused = state == SupervisorStatus.RUNNING and snapshot is not None and snapshot.supervisor_paused
+        status = "Finishing requests before exit" if self._exiting else f"Worker {'paused' if paused else state.value}"
+        if self._supervisor.mode == WorkerProcessMode.FAKE:
+            status += " (simulation)"
+        can_stop = not self._exiting and state in (SupervisorStatus.RUNNING, SupervisorStatus.STARTING)
+        can_pause = can_stop and state == SupervisorStatus.RUNNING and snapshot is not None and not paused
+        # A first start belongs to the dashboard so the tray cannot bypass guided setup.
+        self._has_run |= state == SupervisorStatus.RUNNING
+        can_start = not self._exiting and self._has_run and state == SupervisorStatus.STOPPED
+        controls = tray_module.TrayControls(
+            can_pause=can_pause,
+            can_stop=can_stop,
+            can_resume=can_stop and paused,
+            can_start=can_start,
+            exiting=self._exiting,
+        )
+        if status != self._tray_status or controls != self._tray.controls:
+            self._tray_status = status
+            self._tray.controls = controls
+            self._tray.refresh()
 
     def _open_dashboard(self) -> None:
         """Open the dashboard on the resolved port the launcher assigned to this host."""
@@ -214,7 +246,12 @@ class WorkerHost:
         """Translate a client frame into a control-thread request (worker command or lifecycle action)."""
         message_type = message.get("type")
         if message_type == sp.MSG_AVAILABILITY:
-            self._requests.put(("availability", AvailabilityRequest.model_validate(message.get("schedule"))))
+            try:
+                request = AvailabilityRequest.model_validate(message.get("schedule"))
+            except ValidationError:
+                logger.warning("Ignoring an invalid or unsupported dashboard schedule request.")
+                return
+            self._requests.put(("availability", request))
         elif message_type == sp.MSG_COMMAND:
             self._requests.put(("command", sp.parse_command(message)))
         elif message_type == sp.MSG_LIFECYCLE:
@@ -251,6 +288,9 @@ class WorkerHost:
                 self._supervisor.tick()
                 self._availability.tick(self._supervisor, time.time())
                 self._broadcast()
+                self._refresh_tray()
+                if self._exiting and not self._supervisor.is_alive():
+                    self.stop()
             except Exception:
                 logger.exception("Worker host control tick failed. The host keeps supervising.")
             time.sleep(self._control_interval)
@@ -262,13 +302,30 @@ class WorkerHost:
                 kind, payload = self._requests.get_nowait()
             except queue.Empty:
                 return
-            if kind == "command" and isinstance(payload, SupervisorControlMessage):
-                if payload.command in (SupervisorCommand.PAUSE, SupervisorCommand.DRAIN, SupervisorCommand.RESUME):
-                    # Explicit local commands from any client supersede the automatic schedule.
-                    self._availability = Availability()
-                self._supervisor.send_command(payload)
+            if self._exiting:
+                continue
+            if kind == "exit":
+                # Keep the host, dashboard and tray visible while the ordinary stop drains.
+                # Later client starts must not restart a worker the user just asked to exit.
+                self._supervisor.request_graceful_stop()
+                self._exiting = True
+            elif kind == "break":
+                if self._tray and self._tray.controls.can_pause:
+                    self._availability.configure(
+                        AvailabilityRequest(action="pause_for", minutes=60), time.time(), self._supervisor
+                    )
+            elif kind == "command" and isinstance(payload, SupervisorControlMessage):
+                sent = self._supervisor.send_command(payload)
+                if sent and payload.command in (
+                    SupervisorCommand.PAUSE,
+                    SupervisorCommand.DRAIN,
+                    SupervisorCommand.RESUME,
+                ):
+                    self._availability.manual(
+                        time.time(), self._supervisor, resume=payload.command is SupervisorCommand.RESUME
+                    )
             elif kind == "availability" and isinstance(payload, AvailabilityRequest):
-                self._availability.configure(payload, time.time())
+                self._availability.configure(payload, time.time(), self._supervisor)
             elif kind == "lifecycle" and isinstance(payload, str):
                 self._apply_lifecycle(payload)
             elif kind == "dashboard_port" and isinstance(payload, int):

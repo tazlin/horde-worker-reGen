@@ -858,9 +858,11 @@ class WorkerSupervisor:
         """Ask the worker to stop popping new jobs (in-flight jobs finish)."""
         return self.send_command(SupervisorControlMessage(command=SupervisorCommand.PAUSE))
 
-    def request_resume(self) -> bool:
-        """Ask the worker to resume popping jobs."""
-        return self.send_command(SupervisorControlMessage(command=SupervisorCommand.RESUME))
+    def request_resume(self, *, scheduled: bool = False) -> bool:
+        """Resume popping jobs, keeping server maintenance unchanged for scheduled resumes."""
+        return self.send_command(
+            SupervisorControlMessage(command=SupervisorCommand.RESUME, scheduled_resume=scheduled)
+        )
 
     def request_drain(self) -> bool:
         """Ask the worker to drain (stop popping; finish in-flight work)."""

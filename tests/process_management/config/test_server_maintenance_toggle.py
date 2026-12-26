@@ -204,6 +204,17 @@ class TestResumeClearsMaintenanceOnlyWhenConfigured:
         assert manager._state.supervisor_paused is False
         assert recorded == [False]
 
+    def test_scheduled_resume_leaves_maintenance_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Automatic end of a timed or daily break is never a request to clear maintenance."""
+        manager = make_testable_process_manager(remove_maintenance_on_init=True)
+        manager._state.supervisor_paused = True
+        _run_off_loop_inline(monkeypatch)
+        monkeypatch.setattr(manager, "_set_server_maintenance_safe", lambda *args: pytest.fail("maintenance changed"))
+        manager._apply_supervisor_command(
+            SupervisorControlMessage(command=SupervisorCommand.RESUME, scheduled_resume=True)
+        )
+        assert not manager._state.supervisor_paused
+
     def test_resume_does_not_clear_when_flag_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """With the flag off (the default), a resume only lifts the local pause; server state is untouched."""
         manager = make_testable_process_manager(remove_maintenance_on_init=False)

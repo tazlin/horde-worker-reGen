@@ -157,8 +157,8 @@ The launcher does not open a browser on a network bind, so open the address your
 over HTTPS, use the mode below. See
 [What a network-bound dashboard exposes](../how-to/use-the-dashboard.md#what-a-network-bound-dashboard-exposes).
 
-On Windows the worker host also shows a **system-tray icon** while it runs, with *Open dashboard* and
-*Exit now (stop the worker first)* actions. The host remembers the launcher's resolved web port, so *Open dashboard*
+On Windows the worker host also shows a **system-tray icon** with *Open dashboard*, pause, resume,
+start, stop and *Stop worker & exit* actions. The host remembers the launcher's resolved web port, so *Open dashboard*
 does not assume 8000 when `--port`, the environment, or bridge data selected another one. A detached
 or orphaned worker therefore stays visible and stoppable. See
 [Keep the worker running when you close the dashboard](../how-to/use-the-dashboard.md#keep-the-worker-running-when-you-close-the-dashboard).

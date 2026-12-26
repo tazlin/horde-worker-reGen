@@ -632,10 +632,26 @@ class DashboardServer:
             try:
                 request = AvailabilityRequest.model_validate(payload)
             except ValidationError:
+                if payload.get("action") == "device":
+                    raise ValueError(
+                        "Use up to 12 executable names without paths, and 0 to 1440 idle minutes."
+                    ) from None
                 raise ValueError("Choose 1 to 1440 minutes or two different times.") from None
             if request.action == "pause_for" and supervisor.status is not SupervisorStatus.RUNNING:
                 raise ValueError("Start the worker before asking for a timed break.")
-            accepted = supervisor.request_availability(request.model_dump())
+            schedule = supervisor.availability or {}
+            if not schedule.get("independent") and request.action != "clear":
+                raise ValueError("Restart the worker host to use independent breaks and quiet hours.")
+            if request.action == "device" and "device" not in schedule:
+                raise ValueError("This host does not support automatic pauses.")
+            if (
+                request.action == "pause_for"
+                and supervisor.latest_snapshot
+                and supervisor.latest_snapshot.supervisor_paused
+                and not schedule.get("owned")
+            ):
+                raise ValueError("Resume the manual pause before taking a timed break.")
+            accepted = supervisor.request_availability(request.model_dump(exclude_defaults=True))
         if not accepted:
             raise web.HTTPServiceUnavailable(
                 text="The worker did not receive that. Reopen the dashboard and try again."

@@ -430,7 +430,16 @@ take effect only after a restart. The reminders are lost when the web process re
 with live values use only the settings reported by the worker snapshot.
 
 **Schedule.** A `MSG_AVAILABILITY` frame holds an `AvailabilityRequest` for the worker host. The host ticks
-`Availability` and publishes its status through the attach channel. A schedule lives in host memory.
+`Availability` and publishes its status through the attach channel. A standalone terminal ticks the
+same scheduler. An attached viewer only sends requests. Real dashboards save daily quiet hours and
+device preferences in `WorkerAppState`. Simulations, timed breaks, manual overrides and the session
+that owns a pause stay in memory. The `scheduled_resume` flag on `SupervisorControlMessage` keeps
+automatic resumes local even if `remove_maintenance_on_init` is enabled.
+`DevicePausePolicy` stores the opt-in checks in `device_pauses`. The owning scheduler collects
+`device_activity.detect_holds` results off the control thread, with at most one outstanding sample
+per scheduler. A changed policy discards results for the previous rules. Only the selected executable
+names and the reasons for a pause reach attached clients. The process inventory and input history
+are never included.
 See [the schedule page](../how-to/use-the-dashboard.md#schedule-a-break-or-limit-image-jobs).
 `_build_worker_state_snapshot` supplies `WorkerConfigSummary.max_threads_ceiling` for live
 `SET_CONCURRENCY` commands. The mock worker applies the limit, reports local pause, and reports
@@ -544,8 +553,10 @@ discoverable and stoppable: `horde-worker-web --status` / `--stop` (the same
 status frame and `LIFECYCLE_SHUTDOWN` the host already speaks), and, on Windows, a
 **system-tray icon** the host itself shows (`tui/tray.py`). The tray lives on the
 host rather than the launcher precisely because the host is what survives, so an
-orphaned worker surfaces as a visible icon with *Open dashboard* and
-*Exit now (stop the worker first)* actions instead of an invisible process. The launcher passes the resolved web port when it starts a
+orphaned worker surfaces as a visible icon with *Open dashboard*, a one-hour break, resume,
+start, stop and *Stop worker & exit*. The host control thread applies these actions. Exit starts a
+graceful stop, ignores later starts and keeps the tray and dashboard available until the worker exits.
+The launcher passes the resolved web port when it starts a
 host and sends a `dashboard_port` frame when it reuses a surviving host, so *Open dashboard* follows
 port changes without restarting the worker. The tray is best-effort and
 import-guarded (`pystray`/`Pillow`, Windows-only), so its absence never affects
@@ -553,7 +564,7 @@ the worker.
 
 The coupling runs the other way too. The launcher tells the host to stop on its
 own clean exit, but the host can also exit *first*: the tray's *Stop worker &
-exit* ends the host directly, and a host can crash. A launcher blocked in
+exit* ends the host after the drain, and a host can crash. A launcher blocked in
 `textual-serve`'s `serve()` cannot otherwise notice that, so it would keep serving
 a dead host as exactly the kind of invisible orphaned console this whole design
 fights. So the launcher holds a **liveness leash**: a background thread keeps a

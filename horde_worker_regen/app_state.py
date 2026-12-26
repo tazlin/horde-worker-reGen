@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Literal
 
 from filelock import FileLock
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, ValidationInfo, ValidatorFunctionWrapHandler, field_validator
 
 from horde_worker_regen.run_root import run_root
 
@@ -209,12 +209,58 @@ class KnownGpuInventory(BaseModel):
     recorded_at: float
 
 
+class DevicePausePolicy(BaseModel):
+    """Optional activity checks on the computer running the worker host."""
+
+    idle_minutes: int = Field(default=0, ge=0, le=1440)
+    on_battery: bool = False
+    applications: tuple[str, ...] = Field(default=(), max_length=12)
+
+    @field_validator("applications", mode="before")
+    @classmethod
+    def parse_applications(cls, value: object) -> object:
+        """Accept JSON arrays and tuples. Only executable basenames are meaningful."""
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            names: dict[str, str] = {}
+            for item in value:
+                names.setdefault(item.strip().casefold(), item.strip())
+            return tuple(names.values())
+        return value
+
+    @field_validator("applications")
+    @classmethod
+    def validate_applications(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Reject paths, glob syntax, control characters and ambiguous names."""
+        for name in value:
+            if (
+                not name.strip()
+                or len(name) > 100
+                or not name.isprintable()
+                or name in (".", "..")
+                or any(c in name for c in "/\\:*?,")
+            ):
+                raise ValueError("Use executable names without paths or wildcards.")
+        return value
+
+    @property
+    def enabled(self) -> bool:
+        """Whether to sample any activity signals."""
+        return bool(self.idle_minutes or self.on_battery or self.applications)
+
+
 class WorkerAppState(BaseModel):
     """Represents the full durable application state persisted between worker runs."""
 
     schema_version: int = APP_STATE_SCHEMA_VERSION
     browser_dashboard: Literal["textual", "native"] | None = None
     """Local browser launch preference, independent of the level of detail and the terminal UI."""
+    terminal_first_tab: Literal["overview", "live"] = "overview"
+    """Initial tab in the terminal dashboard, independent of browser-local preferences."""
+    terminal_refresh_seconds: dict[str, int] = Field(default_factory=dict)
+    """Per-tab terminal reading intervals. A frozen view is always session-local."""
+    device_pauses: DevicePausePolicy = Field(default_factory=DevicePausePolicy)
+    quiet_hours: tuple[str, str] | None = None
+    """Daily local intake pause on the worker computer's clock, shared by the owning dashboards."""
     auto_start_worker: bool = False
     """Whether the dashboard starts the worker automatically on launch. Off by default so the dashboard
     never begins real GPU work unprompted; the user opts in via the first-run prompt (or F4)."""
@@ -257,6 +303,18 @@ class WorkerAppState(BaseModel):
     last_known_good_settings: KnownGoodSettings | None = None
     known_gpus: KnownGpuInventory | None = None
     """The cards the dashboard last enumerated or saw a worker drive; None until any session has seen one."""
+
+    @field_validator("quiet_hours", "device_pauses", mode="wrap")
+    @classmethod
+    def recover_schedule_field(
+        cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> object:
+        """A corrupt schedule must not erase unrelated preferences on the next state update."""
+        try:
+            return handler(value)
+        except ValidationError:
+            logger.warning(f"Ignoring invalid {info.field_name} in worker preferences.")
+            return DevicePausePolicy() if info.field_name == "device_pauses" else None
 
 
 def default_app_state_dir() -> Path:
@@ -441,6 +499,29 @@ class AppStateStore:
         """Save which dashboard to open on the next local browser launch."""
         with self._edit() as state:
             state.browser_dashboard = value
+
+    def set_terminal_first_tab(self, value: Literal["overview", "live"]) -> None:
+        """Choose whether terminal sessions open on the overview or live activity."""
+        with self._edit() as state:
+            state.terminal_first_tab = value
+
+    def set_terminal_refresh_seconds(self, tab: str, seconds: int) -> None:
+        """Save one tab's display interval without replacing concurrent changes to other tabs."""
+        with self._edit() as state:
+            if seconds:
+                state.terminal_refresh_seconds[tab] = seconds
+            else:
+                state.terminal_refresh_seconds.pop(tab, None)
+
+    def set_device_pauses(self, policy: DevicePausePolicy) -> None:
+        """Save the chosen rules without writing any observed activity."""
+        with self._edit() as state:
+            state.device_pauses = policy
+
+    def set_quiet_hours(self, window: tuple[str, str] | None) -> None:
+        """Save a daily pause without persisting temporary breaks or manual overrides."""
+        with self._edit() as state:
+            state.quiet_hours = window
 
     def set_auto_start_worker(self, enabled: bool) -> None:
         """Persist whether the dashboard should start the worker automatically on launch."""
