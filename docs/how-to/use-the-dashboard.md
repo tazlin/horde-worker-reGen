@@ -51,18 +51,19 @@ A new worker opens straight into guided setup. It has three steps:
 1. **Choose how to help.** Generate images, process images, generate text, or a combination. Starting
    with one is the safer choice. An installation without graphics card support can process images or
    run a text model. Generating images and text on the same card is experimental.
-2. **Choose what to offer.** For images, pick a preset. Each one shows the download size and the
-   free space on the models drive, and a preset that does not fit cannot be chosen. For image
-   processing, tick the kinds of request to accept. For text, pick a model from the list. Adult
-   (NSFW) requests stay off unless you turn them on.
+2. **Choose what to offer.** For images, pick a preset. Each one shows the estimated download size and
+   free space when known. A preset that clearly exceeds free space cannot be chosen. For image
+   processing, tick the kinds of request to accept. For text, pick a model from the list or clear
+   **Let the worker download and run the text model** to use an existing service. A new worker
+   declines generation requests marked as adult (NSFW) unless you opt in.
 3. **Connect your account.** Paste your [AI Horde API key](https://aihorde.net/register) and give
    each kind of work a separate public name.
 
 **Review** shows the result in plain sentences. **Save and start contributing** starts the worker and
 its downloads. **Save, start later** only writes the settings.
 
-Guided setup can run again later from **Settings**, while the worker is stopped. Choosing an image
-preset there replaces the image models the worker offers.
+Guided setup can run again later from **Settings**, while the worker is stopped. Leave **Keep current
+image settings** selected to keep a saved model list and its features. Choosing a preset replaces them.
 
 ### Day to day
 
@@ -203,18 +204,27 @@ worker is not started yet, press `F3`.
 ## Set up a new worker
 
 The first launch of a worker whose `bridgeData.yaml` is not yet filled in opens the **Getting started**
-page. It says what the AI Horde is and what a worker needs (a public worker name, an API key so your
-kudos are kept, and models on disk), then collects all three inline.
+page. Choose one or more roles with **Space** and enter a distinct public name for each. Use your
+AI Horde API key to credit your account. Leave saved credentials blank to keep them.
 
-Pick one of three presets. Each is a model selection plus a stance on which kinds of work you accept:
+- **Process images** works on a CPU installation. Use the arrow keys and **Space** to choose
+  processing tasks. Captioning downloads an extra model. Checking for adult content is separate from
+  accepting generation requests marked as adult.
+- **Generate text** lets you choose a downloadable model or enter a local path. The picker shows
+  download size and measured memory when known. Review context and response limits in tokens.
+  If you already run a text service, clear the option to run the model here and check its address in Config.
+- **Generate images** requires graphics card support. Sharing one card with text generation is experimental.
+
+For image generation, both dashboards offer the following presets.
 
 | Preset | Models | Accepts |
 |--------|--------|---------|
-| **Essentials** | The single most-requested model. Smallest download. | Post-processing (upscaling, face fixing). No LoRA, no ControlNet. |
-| **Recommended** | The most-requested models your card can hold. | Post-processing and, with a Civitai token, LoRA work. LoRA files download as jobs ask for them. |
-| **Showcase** | Adds larger SDXL models. Largest download. | Post-processing, ControlNet and, with a Civitai token, LoRA. |
+| **Essentials** | One popular model. | Post-processing (upscaling, face fixing). No LoRA, no ControlNet. |
+| **Recommended** | One, three or five popular models based on the first device's memory. Three when unknown. | Post-processing and, with a Civitai token, LoRA work. LoRA files download as jobs ask for them. |
+| **Showcase** | Adds larger SDXL models. | Post-processing, ControlNet and, with a Civitai token, LoRA. |
 
-Each preset states what it downloads and how much room is left where models are kept. A preset that
+The suggested count cannot guarantee that a specific model will run. Each preset shows its estimated
+download and available disk space when known. A preset that
 does not fit stays visible but cannot be chosen, and says how much more space it needs. **Choose my own
 models instead** opens the same model picker the Config tab uses.
 
@@ -222,16 +232,21 @@ The LoRA presets also ask for an optional **Civitai token**. Without it, setup l
 Add a token and enable LoRA in Config when you want to take these jobs. Leaving the field empty does not remove a token you
 already have.
 
-Saving writes only the settings this page owns and leaves the rest of `bridgeData.yaml` alone. Press
-`F3`, or **Start contributing** on the home screen, when you are ready.
+Choose **Review setup** to check your choices without writing anything. **Save and start** starts a
+stopped worker. **Save, start later** leaves it stopped until you press `F3` or **Start contributing**.
+If you edit an existing worker while it is running, restart it to use the new settings. Saving preserves
+unrelated settings in `bridgeData.yaml` and records the before and after versions in settings history.
 
 Verify it worked: the **Downloads** tab lists your selected models with live progress. A first run of
 30 to 60 minutes is normal, depending on the preset and your connection. The worker serves each model
 as it finishes, so leave the window open. Once one is done, the Overview shows a job in flight.
 
 To change any of this later, the **Getting started** action stays on the Simple home screen. Existing
-installs with complete config are never sent to the page, and it is skipped entirely for the synthetic
-worker and for env-var config (`-e`).
+installs with complete config are never sent to the page. The terminal dashboard opens practice setup
+on request for a synthetic worker, with a sample account and temporary settings. This applies
+only to Getting started. The separate Config tab still saves to the local file it displays.
+Setup is unavailable
+for environment configuration (`-e`) or when the connected host cannot confirm the settings file.
 
 ## Choose how much detail you see
 

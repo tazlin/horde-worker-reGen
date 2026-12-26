@@ -22,6 +22,40 @@ def test_each_setting_has_one_category(tmp_path: Path) -> None:
         assert sections.count(field["section"]) == 1, field["key"]
 
 
+def test_setup_explains_the_device_reading_and_processing_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Size the offer from the reported memory, without suggesting a model has been tested on this card."""
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cu128")
+    monkeypatch.setattr(presets, "_detect_total_vram_mb", lambda: 24576)
+    path = tmp_path / "bridgeData.yaml"
+    view = configuration.describe(path, setup=True)
+    assert "24.0 GB" in view["image_recommendation"]
+    assert "5 popular" in view["image_recommendation"]
+    tasks = next(field for field in view["fields"] if field["key"] == "forms")
+    assert tasks["choice_labels"] == [configuration.PROCESSING_LABELS[task] for task in config_form.ALCHEMY_FORMS]
+    monkeypatch.setattr(presets, "_detect_total_vram_mb", lambda: None)
+    assert "unknown" in configuration.describe(path, setup=True)["image_recommendation"]
+    assert not configuration.describe(path, setup=True, demo=True)["image_recommendation"]
+
+
+def test_keep_existing_models_and_external_text_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revisiting role setup leaves existing custom feature choices and attached text service intact."""
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: None)
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text(
+        "api_key: private\ndreamer_name: ImageWorker\nmodels_to_load: [Custom]\nallow_controlnet: true\n"
+        "scribe: true\nscribe_name: TextWorker\ntext_backend_managed: false\n"
+    )
+    view = configuration.describe(path, setup=True)
+    assert view["keep_images"]
+    payload = {"revision": view["revision"], "changes": {"scribe_name": "Writer"}, "preset": "keep"}
+    configuration.apply(path, payload, setup=True, preview=False)
+    saved = config_form.load_config(path)
+    assert saved["models_to_load"] == ["Custom"] and saved["allow_controlnet"]
+    assert not saved["text_backend_managed"] and saved["scribe_name"] == "Writer"
+
+
 @pytest.mark.parametrize("mask", range(1, 8))
 def test_setup_registers_only_enabled_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mask: int) -> None:
     """Every non-empty subset can preview without writes and save without later prompting."""

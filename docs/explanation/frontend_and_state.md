@@ -612,12 +612,21 @@ best-effort and Windows-centric, so neither can wedge startup.
 When `bridgeData.yaml` is unconfigured
 ([`is_setup_incomplete`][horde_worker_regen.dashboard.configuration.is_setup_incomplete]), the
 TUI opens the Getting started page
-([`GettingStartedScreen`][horde_worker_regen.tui.wizard.GettingStartedScreen]). It
-asks for one name per enabled role. The native wizard also lets a volunteer choose roles,
-processing tasks and a managed text model. Both use enabled-role checks and the image presets in
+([`GettingStartedScreen`][horde_worker_regen.tui.wizard.GettingStartedScreen]). Both dashboards let
+a volunteer choose roles, one public name per role, processing tasks, text models and token limits.
+They share task labels and enabled-role checks in `dashboard/configuration.py` and image presets in
 `dashboard/presets.py`. A fresh setup starts with adult requests off. LoRA stays off without a
-Civitai token. For an existing installation, running guided setup again can replace the current image
-selection. The editor is the place to change individual settings.
+Civitai token. When setup reopens, a saved image list and its feature choices are retained by
+default. Both dashboards use `can_keep_image_settings` on the saved file before editing. The installer's
+unchanged `top 2` selection and default features on an incomplete setup still require a priced preset
+or an explicit custom choice. Selecting another preset replaces both. The choice to attach to a separate text service
+is preserved unless the volunteer changes it. The terminal model picker supplies a verified catalogue
+selection, and the terminal also accepts an existing local file.
+
+An attached terminal checks the host's authority over the same file before opening, before reviewing
+and before committing. Environment-based configuration has no setup file. A synthetic terminal
+session uses a temporary practice file, the sample model catalogue and no credential input or
+settings history. The real configuration stays untouched by practice setup.
 
 The three presets pair a model selection with a feature stance. Each is priced
 against the disk its models will really need: the entries are expanded exactly as
@@ -629,9 +638,11 @@ A preset the volume cannot hold is shown disabled with the shortfall rather than
 hidden, so the constraint is legible instead of surfacing as a failed download
 later.
 
-Saving writes only the keys the page owns (identity, `models_to_load`, `nsfw` and
-the preset's feature flags) through the same comment-preserving YAML path the
-config editor uses, so every other setting in an existing config survives. Nothing
+The terminal review holds the validated draft unchanged until confirmation. Credentials stay out of
+the review and saved values stay out of inputs. Saving checks the file revision again, records both
+versions in settings history and starts the worker only when requested. It writes role choices, identity,
+task selection and captioning, text settings, `models_to_load`, `nsfw` and the preset's feature flags through
+the config editor's comment-preserving YAML path. Nothing
 the page does depends on the network being up: key validation, the name-taken
 check and the model catalog all degrade to a quieter page, and closing without
 saving leaves the worker stopped and every tab available for manual configuration.

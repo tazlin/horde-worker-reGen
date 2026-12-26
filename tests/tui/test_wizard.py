@@ -19,10 +19,10 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.pilot import Pilot
-from textual.widgets import Button, Input, Static, Switch
+from textual.widgets import Button, Checkbox, Input, SelectionList, Static, Switch
 
 from horde_worker_regen.app_state import AppStateStore, ExperienceLevel, OnboardingChoice
-from horde_worker_regen.dashboard import presets
+from horde_worker_regen.dashboard import configuration, presets
 from horde_worker_regen.dashboard.presets import _backend_mismatch_warning, _top_n_for_vram
 from horde_worker_regen.model_download_plan import DownloadPlan
 from horde_worker_regen.tui import horde_validation
@@ -44,6 +44,13 @@ from horde_worker_regen.tui.wizard import (
 from tests.tui._fake_supervisor import FakeSupervisor
 
 pytestmark = pytest.mark.slow
+
+
+@pytest.fixture(autouse=True)
+def _graphics_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the image fixtures independently of the test machine's installed build."""
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cu128")
+
 
 _GB = 1024**3
 
@@ -137,11 +144,12 @@ def test_top_n_for_vram_tiers(total_mb: int | None, expected_top_n: int) -> None
     assert _top_n_for_vram(total_mb) == expected_top_n
 
 
-def test_backend_mismatch_warns_on_cpu_build_with_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A detected NVIDIA card paired with the CPU torch build triggers a loud warning."""
+def test_backend_mismatch_warns_on_cpu_build_without_guessing_gpu_vendor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The probe reports memory for multiple accelerator families."""
     monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cpu")
     warning = _backend_mismatch_warning(12_000)
-    assert "cu128" in warning
+    assert "cu128" not in warning
+    assert "NVIDIA" not in warning
     assert "CPU build" in warning
 
 
@@ -255,6 +263,43 @@ async def _settle(pilot: Pilot[None], app: App[None], *, timeout: float = 5.0) -
     raise AssertionError("the page never published its preset plans")
 
 
+async def _review_and_save(pilot: Pilot, app: _PageHarness) -> None:
+    app.screen.query_one("#gs-save", Button).focus()
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+    summary = _plain(app.screen.query_one("#gs-review-summary", Static))
+    assert "my-real-key" not in summary
+    assert "civ-token" not in summary
+    await pilot.click("#gs-later")
+    await pilot.pause()
+
+
+async def test_seeded_template_requires_a_priced_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The installer's top-two placeholder never bypasses either dashboard's preset or space check."""
+    path = tmp_path / "bridgeData.yaml"
+    path.write_bytes((Path(__file__).resolve().parents[2] / "bridgeData_template.yaml").read_bytes())
+    monkeypatch.chdir(tmp_path)
+    _stub_catalog(monkeypatch)
+    monkeypatch.setattr(presets, "_download_plan", lambda names, records: _plan(to_download=2 * _GB, free=_GB))
+    view = configuration.describe(path, setup=True)
+    assert not view["keep_images"]
+    assert not any(row["selectable"] for row in view["presets"])
+    changes = {"api_key": "new-account", "dreamer_name": "NewVolunteer"}
+    payload = {"revision": view["revision"], "changes": changes, "preset": "keep"}
+    with pytest.raises(ValueError, match="Choose an image preset"):
+        configuration.apply(path, payload, setup=True, preview=True)
+    app = _PageHarness(path)
+    async with app.run_test(size=(120, 60)) as pilot:
+        await _settle(pilot, app)
+        assert not app.screen.query_one("#gs-keep", Checkbox).display
+        assert app.screen.query_one("#gs-choose-recommended", Button).disabled
+    data = load_config(path)
+    assert configuration.can_keep_image_settings(dict(data) | changes)
+    assert configuration.can_keep_image_settings(dict(data) | {"models_to_load": ["custom"]})
+    assert configuration.can_keep_image_settings(dict(data) | {"allow_controlnet": True})
+
+
 async def test_page_saves_only_the_keys_it_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Saving writes identity, models, NSFW and the preset's features, and leaves other keys alone."""
     monkeypatch.chdir(tmp_path)
@@ -274,8 +319,7 @@ async def test_page_saves_only_the_keys_it_owns(tmp_path: Path, monkeypatch: pyt
         await pilot.pause()
         await pilot.click("#gs-choose-essentials")
         await pilot.pause()
-        await pilot.click("#gs-save")
-        await pilot.pause()
+        await _review_and_save(pilot, app)
 
     assert app.saved is True
     written = load_config(config_path)
@@ -302,8 +346,7 @@ async def test_page_writes_the_recommended_stance(tmp_path: Path, monkeypatch: p
         app.screen.query_one("#gs-name", Input).value = "MyWorker"
         app.screen.query_one("#gs-api-key", Input).value = "my-real-key"
         await pilot.pause()
-        await pilot.click("#gs-save")
-        await pilot.pause()
+        await _review_and_save(pilot, app)
 
     written = load_config(config_path)
     assert written["models_to_load"] == ["top 3"]
@@ -328,8 +371,7 @@ async def test_civitai_token_is_saved_with_a_lora_preset(tmp_path: Path, monkeyp
         await pilot.pause()
         app.screen.query_one("#gs-civitai-token", Input).value = "civ-token-123"
         await pilot.pause()
-        await pilot.click("#gs-save")
-        await pilot.pause()
+        await _review_and_save(pilot, app)
 
     written = load_config(config_path)
     assert written["civitai_api_token"] == "civ-token-123"
@@ -364,19 +406,20 @@ async def test_blank_civitai_field_keeps_an_existing_token(tmp_path: Path, monke
     config_path = tmp_path / "bridgeData.yaml"
     data = load_config(config_path)
     data["civitai_api_token"] = "already-set"
+    data["api_key"] = "saved-secret"
     save_config(data, config_path)
 
     app = _PageHarness(config_path)
     async with app.run_test(size=(120, 60)) as pilot:
         await pilot.pause()
         app.screen.query_one("#gs-name", Input).value = "MyWorker"
-        app.screen.query_one("#gs-api-key", Input).value = "my-real-key"
-        app.screen.query_one("#gs-civitai-token", Input).value = ""
+        assert not app.screen.query_one("#gs-api-key", Input).value
+        assert not app.screen.query_one("#gs-civitai-token", Input).value
         await pilot.pause()
-        await pilot.click("#gs-save")
-        await pilot.pause()
+        await _review_and_save(pilot, app)
 
     assert load_config(config_path)["civitai_api_token"] == "already-set"
+    assert load_config(config_path)["api_key"] == "saved-secret"
 
 
 async def test_page_blocks_saving_without_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -390,7 +433,7 @@ async def test_page_blocks_saving_without_identity(tmp_path: Path, monkeypatch: 
         await pilot.pause()
         app.screen.query_one("#gs-api-key", Input).value = DEFAULT_API_KEY
         await pilot.pause()
-        await pilot.click("#gs-save")
+        app.screen.query_one("#gs-save", Button).press()
         await pilot.pause()
         assert "unique worker name" in _plain(app.screen.query_one("#gs-name-error", Static))
         assert "placeholder" in _plain(app.screen.query_one("#gs-api-key-error", Static))
@@ -465,8 +508,8 @@ async def test_page_paints_before_the_probe_finishes(tmp_path: Path, monkeypatch
         await pilot.pause()
         page = app.screen
         assert isinstance(page, GettingStartedScreen)
-        assert "crowdsourced image service" in _plain(page.query_one("#gs-what-is", Static))
-        assert "Three things get a worker running" in _plain(page.query_one("#gs-what-needed", Static))
+        assert "make images or text" in _plain(page.query_one("#gs-what-is", Static))
+        assert "Keep your API key private" in _plain(page.query_one("#gs-what-needed", Static))
         for kind in ("essentials", "recommended", "showcase"):
             body = _plain(page.query_one(f"#gs-preset-{kind}-body", Static))
             assert "Checking what this needs on disk" in body
@@ -617,11 +660,119 @@ async def test_alchemy_setup_skips_disabled_dreamer(tmp_path: Path, monkeypatch:
         assert not app.screen.query_one("#gs-name", Input).display
         app.screen.query_one("#gs-alchemist-name", Input).value = "Volunteer"
         app.screen.query_one("#gs-api-key", Input).value = "real-key"
-        await pilot.click("#gs-save")
-        await pilot.pause()
+        await _review_and_save(pilot, app)
     assert app.saved is True
     assert not is_setup_incomplete(path)
     data = load_config(path)
     assert data["alchemist_name"] == "Volunteer"
     assert data["dreamer_name"] == DEFAULT_DREAMER_NAME
     assert "models_to_load" not in data
+
+
+async def test_cpu_role_choices_review_and_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A first CPU install can choose processing and text together and review them without starting."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(presets, "_detect_installed_torch_build", lambda: "cpu")
+    path = tmp_path / "bridgeData.yaml"
+    app = _PageHarness(path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        page = app.screen
+        assert isinstance(page, GettingStartedScreen)
+        assert page.query_one("#gs-dreamer", Checkbox).disabled
+        assert page.query_one("#gs-alchemist", Checkbox).value
+        page.query_one("#gs-scribe", Checkbox).value = True
+        await pilot.pause()
+        page.query_one("#gs-forms", SelectionList).deselect_all().select("caption")
+        page.query_one("#gs-alchemist-name", Input).value = "Tools"
+        page.query_one("#gs-scribe-name", Input).value = "Author"
+        page.query_one("#gs-text-model", Input).value = "model.gguf"
+        page.query_one("#gs-max_context_length", Input).value = "2048"
+        page.query_one("#gs-max_length", Input).value = "512"
+        page.query_one("#gs-api-key", Input).value = "secret-key"
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        assert "existing file" in _plain(page.query_one("#gs-save-error", Static))
+        (tmp_path / "model.gguf").touch()
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        summary = _plain(app.screen.query_one("#gs-review-summary", Static))
+        assert "Tools" in summary and "Write captions" in summary and "Author" in summary
+        assert "model.gguf" in summary and "secret-key" not in summary
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not path.exists()
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        app.screen.query_one("#gs-start", Button).press()
+        await pilot.pause()
+        assert app.saved is True and page.start_requested
+    data = load_config(path)
+    assert not data["dreamer"] and data["alchemist"] and data["scribe"]
+    assert data["forms"] == ["caption"] and data["alchemy_caption_enabled"]
+    assert data["text_model"] == "model.gguf" and data["text_backend_managed"]
+    assert data["max_context_length"] == 2048 and data["max_length"] == 512
+    assert not data["nsfw"]
+
+
+async def test_practice_never_saves_real_settings_or_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fake host has isolated practice credentials and cannot rewrite the real file."""
+    monkeypatch.chdir(tmp_path)
+    app = _make_app(tmp_path, configured=True)
+    path = tmp_path / "bridgeData.yaml"
+    original = path.read_bytes()
+    async with app.run_test(size=(120, 60)) as pilot:
+        await pilot.pause()
+        app._open_getting_started()
+        await pilot.pause()
+        await pilot.pause()
+        page = app.screen
+        assert isinstance(page, GettingStartedScreen)
+        assert page.query_one("#gs-api-key", Input).disabled
+        assert page.query_one("#gs-name", Input).value == "Demo Images"
+        page.query_one("#gs-name", Input).value = "Example"
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        app.screen.query_one("#gs-later", Button).press()
+        await pilot.pause()
+        assert load_config(page._config_path)["dreamer_name"] == "Example"
+        assert not (page._config_path.parent / ".horde_worker_regen/settings-history.json").exists()
+    assert not page._config_path.exists()
+    assert path.read_bytes() == original
+
+
+async def test_review_rechecks_permission_and_preserves_custom_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A changed connection prevents committing, and adding a new role preserves prior model choices."""
+    monkeypatch.chdir(tmp_path)
+    _stub_catalog(monkeypatch)
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text("api_key: private\ndreamer_name: Test\nmodels_to_load: [Custom]\nallow_controlnet: true\n")
+    app = _PageHarness(path)
+    allowed = True
+    async with app.run_test(size=(120, 60)) as pilot:
+        await _settle(pilot, app)
+        page = app.screen
+        assert isinstance(page, GettingStartedScreen)
+        page._allowed = lambda: allowed
+        page.query_one("#gs-alchemist", Checkbox).value = True
+        page.query_one("#gs-alchemist-name", Input).value = "Tools"
+        await pilot.pause()
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        assert "Keep current image models" in _plain(app.screen.query_one("#gs-review-summary", Static))
+        allowed = False
+        app.screen.query_one("#gs-start", Button).press()
+        await pilot.pause()
+        assert not page.start_requested
+        assert "alchemist" not in load_config(path)
+        assert "connection changed" in _plain(page.query_one("#gs-save-error", Static))
+        allowed = True
+        page.query_one("#gs-save", Button).press()
+        await pilot.pause()
+        app.screen.query_one("#gs-later", Button).press()
+        await pilot.pause()
+    saved = load_config(path)
+    assert saved["models_to_load"] == ["Custom"] and saved["allow_controlnet"]
+    assert saved["alchemist"]

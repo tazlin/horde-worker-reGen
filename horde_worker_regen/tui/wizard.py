@@ -1,8 +1,4 @@
-"""The Textual Getting started page for worker identity and image presets.
-
-The page uses the configured roles. Each enabled role needs its own worker name.
-The Config editor handles other role-specific options including the text model and
-alchemy forms. A contributor can return to this page from Simple home.
+"""The Textual Getting started page for roles, identity, model choices and review.
 
 Opening it costs nothing: construction and mount only paint, and every slow answer (the device probe,
 the model catalog, the disk pricing) is gathered on a worker thread and applied to the live page as it
@@ -26,7 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine, Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +34,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.screen import Screen
-from textual.widgets import Button, Input, Static, Switch
+from textual.widgets import Button, Checkbox, Input, SelectionList, Static, Switch
 
-from horde_worker_regen.dashboard import presets
+from horde_worker_regen.dashboard import configuration, history, presets
 from horde_worker_regen.dashboard.configuration import DEFAULT_API_KEY, is_setup_incomplete, name_errors
 from horde_worker_regen.dashboard.presets import (
     FEATURE_KEYS,
@@ -56,17 +53,22 @@ from horde_worker_regen.dashboard.presets import (
 )
 from horde_worker_regen.tui.config_form import (
     ALCHEMIST_NAME_RESERVED_DEFAULT,
+    ALCHEMY_FORMS,
     DEFAULT_CONFIG_PATH,
     SCRIBE_NAME_RESERVED_DEFAULT,
+    coerce_value,
     load_revision,
     save_config,
 )
 from horde_worker_regen.tui.config_form import (
     DREAMER_NAME_RESERVED_DEFAULT as DEFAULT_DREAMER_NAME,
 )
+from horde_worker_regen.tui.config_validation import blocks_save, validate_config_interlocks
+from horde_worker_regen.tui.formatters import human_bytes
 from horde_worker_regen.tui.horde_validation import AdvisoryStatus, check_worker_name_available, verify_api_key
-from horde_worker_regen.tui.model_catalog import is_meta_instruction
+from horde_worker_regen.tui.model_catalog import TextModelInfo, is_meta_instruction
 from horde_worker_regen.tui.widgets.model_picker import ModelPickerModal, ModelPickerResult
+from horde_worker_regen.tui.widgets.text_model_picker import TextModelPickerModal
 
 REGISTER_URL = "https://aihorde.net/register"
 
@@ -80,23 +82,53 @@ def _config_str(data: Any, key: str) -> str:  # noqa: ANN401 - ruamel CommentedM
     return "" if value is None else str(value).strip()
 
 
-_WHAT_IS_THE_HORDE = (
-    "The AI Horde is a crowdsourced image service. People donate time on their graphics cards, anyone "
-    "can ask for images without paying, and the contributors earn kudos for the work they do. This "
-    "computer becomes one of those contributors."
-)
+_WHAT_IS_THE_HORDE = "Help AI Horde make images or text for others and earn kudos. Start with one way to help."
 
 _WHAT_IS_NEEDED = (
-    "Three things get a worker running:\n\n"
-    "  A worker name. This is how the horde tells your computer apart from everyone else's, and it is "
-    "shown publicly, so it has to be one nobody else has taken.\n\n"
-    "  An API key. It credits the kudos you earn to your account. A key is free from "
-    + REGISTER_URL
-    + " (type that address into a browser).\n\n"
-    "  Models on disk. A request can only be served by a computer that already holds the model it asks "
-    "for, so the models you offer are downloaded first. The sizes below are how much each choice "
-    "downloads to your drive before it can serve a request."
+    "Choose a different public name for each role. Leave out personal details. "
+    f"Keep your API key private. Get one free at {REGISTER_URL}."
 )
+
+
+class _SetupReview(Screen[str | None]):
+    """Keep the reviewed draft fixed until the volunteer saves or goes back."""
+
+    BINDINGS = [Binding("escape", "back", "Back")]
+
+    def __init__(self, summary: str, *, allow_start: bool, demo: bool) -> None:
+        super().__init__()
+        self._summary = summary
+        self._allow_start = allow_start
+        self._demo = demo
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static("Review your setup", classes="horde-hero horde-card-title")
+            yield Static(Text(self._summary), id="gs-review-summary", classes="horde-card")
+            if self._demo:
+                yield Static(
+                    "Practice changes last for this session only. No files are downloaded.", classes="horde-card"
+                )
+            else:
+                yield Static(
+                    "Running the worker uses electricity, memory and bandwidth, and can slow down other apps. "
+                    "F3 stops the worker after accepted requests finish.",
+                    classes="horde-card",
+                )
+            if self._allow_start:
+                yield Button("Save and simulate" if self._demo else "Save and start", variant="success", id="gs-start")
+            elif not self._demo:
+                yield Static("The worker is running. Restart it to apply these settings.")
+            yield Button("Save, start later" if self._allow_start else "Save changes", id="gs-later")
+            yield Button("Change something", id="gs-back")
+
+    def action_back(self) -> None:
+        """Return to editing without writing the file."""
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Commit only when the user selects a save action."""
+        self.dismiss(None if event.button.id == "gs-back" else event.button.id)
 
 
 class GettingStartedScreen(Screen[bool]):
@@ -119,6 +151,8 @@ class GettingStartedScreen(Screen[bool]):
     GettingStartedScreen #gs-presets,
     GettingStartedScreen #gs-preset-row,
     GettingStartedScreen #gs-civitai,
+    GettingStartedScreen #gs-text,
+    GettingStartedScreen #gs-processing,
     GettingStartedScreen .gs-preset {
         height: auto;
     }
@@ -165,9 +199,19 @@ class GettingStartedScreen(Screen[bool]):
     GettingStartedScreen Input {
         margin-bottom: 1;
     }
+    GettingStartedScreen #gs-forms {
+        height: 8;
+    }
     """
 
-    def __init__(self, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    def __init__(
+        self,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        *,
+        allow_start: bool = True,
+        allowed: Callable[[], bool] = lambda: True,
+        demo: bool = False,
+    ) -> None:
         """Store the config path only.
 
         Construction happens inside the caller's click handler, before the screen is even pushed, so
@@ -176,6 +220,15 @@ class GettingStartedScreen(Screen[bool]):
         """
         super().__init__()
         self._config_path = config_path
+        self._allow_start = allow_start
+        self._allowed = allowed
+        self._demo = demo
+        self._keep_images = False
+        self.start_requested = False
+        self._has_saved_key = False
+        self._text_dir = ""
+        self._selected_text: TextModelInfo | None = None
+        self._loading_presets = False
         self._revision: str | None = None
         self._dreamer = True
         self._alchemist = False
@@ -191,10 +244,35 @@ class GettingStartedScreen(Screen[bool]):
         with VerticalScroll(id="gs-page"):
             yield Static("Getting started", classes="horde-hero horde-card-title")
             yield Static(_WHAT_IS_THE_HORDE, id="gs-what-is", classes="horde-card")
-            yield Static(_WHAT_IS_NEEDED, id="gs-what-needed", classes="horde-card")
+            yield Static(
+                "Practice uses a sample account and temporary settings. No models are downloaded. "
+                "The separate Config tab still edits your local file."
+                if self._demo
+                else _WHAT_IS_NEEDED,
+                id="gs-what-needed",
+                classes="horde-card",
+            )
             yield Static("", id="gs-backend-warning", classes="gs-error")
+            yield Checkbox("Generate images", id="gs-dreamer")
+            yield Checkbox("Process images (also works without a graphics card)", id="gs-alchemist")
+            yield Checkbox("Generate text (beta)", id="gs-scribe")
+            yield Static(
+                "Sharing one graphics card between text and image generation is experimental.", id="gs-sharing"
+            )
+            with Vertical(id="gs-processing"):
+                yield Static("Processing requests to accept. Select with Space. Captions need an extra model.")
+                yield SelectionList[str](id="gs-forms")
+            with Vertical(id="gs-text"):
+                yield Checkbox("Let the worker download and run the text model", id="gs-managed")
+                yield Button("Choose text model", id="gs-pick-text")
+                yield Static("Model name or local path", id="gs-text-label")
+                yield Input(id="gs-text-model")
+                for key, label in (("max_context_length", "Context length"), ("max_length", "Longest response")):
+                    yield Static(f"{label} (tokens)")
+                    yield Input(id=f"gs-{key}", type="integer")
             yield Static("What will this computer offer?", id="gs-offer", classes="horde-card-title")
             with Vertical(id="gs-presets"):
+                yield Checkbox("Keep current image models and features", id="gs-keep")
                 with Horizontal(id="gs-preset-row"):
                     for preset in PRESETS:
                         with Vertical(id=f"gs-preset-{preset.kind.value}", classes="gs-preset"):
@@ -203,7 +281,7 @@ class GettingStartedScreen(Screen[bool]):
                 yield Static(id="gs-stance")
             yield Static(id="gs-selection", classes="horde-card")
             with Horizontal(classes="horde-actions"):
-                yield Button("Choose my own models instead", id="gs-browse")
+                yield Button("Choose my own models instead", id="gs-browse", disabled=self._demo)
             yield Static("Your details", classes="horde-card-title")
             with Vertical(classes="horde-card"):
                 yield Static("Image worker name (public and unique on the horde)", id="gs-dreamer-label")
@@ -212,8 +290,8 @@ class GettingStartedScreen(Screen[bool]):
                 for role in ("alchemist", "scribe"):
                     yield Static(f"{role.capitalize()} worker name (public and unique)", id=f"gs-{role}-label")
                     yield Input(placeholder=f"{role.capitalize()} name", id=f"gs-{role}-name")
-                yield Static(f"API key (free from {REGISTER_URL})")
-                yield Input(placeholder="API key", password=True, id="gs-api-key")
+                yield Static("Practice account" if self._demo else f"API key (free from {REGISTER_URL})")
+                yield Input(placeholder="API key", password=True, id="gs-api-key", disabled=self._demo)
                 yield Static("", id="gs-api-key-error", classes="gs-error")
                 with Vertical(id="gs-civitai"):
                     yield Static(
@@ -227,7 +305,7 @@ class GettingStartedScreen(Screen[bool]):
                         "Accept adult requests for image and text generation.",
                     )
             with Horizontal(classes="horde-actions"):
-                yield Button("Save and close", id="gs-save", variant="success")
+                yield Button("Review setup", id="gs-save", variant="success")
                 yield Button("Close without saving", id="gs-close")
             yield Static("", id="gs-save-error", classes="gs-error")
 
@@ -241,11 +319,12 @@ class GettingStartedScreen(Screen[bool]):
 
     def _initialise(self) -> None:
         """Paint the page from what is already known, then gather the rest in the background."""
+        if not self._allowed():
+            self.dismiss(False)
+            return
         self._seed_from_config()
         self.query_one("#gs-presets", Vertical).border_title = "Pick one"
         self._render_presets()
-        if self._dreamer:
-            self._start_background_load()
         # The page opens on its explanation, which is the reason it exists. Focusing a field would
         # scroll the reader past it, so the first field is reached by Tab or by clicking it.
         self.query_one("#gs-page", VerticalScroll).scroll_home(animate=False)
@@ -256,9 +335,36 @@ class GettingStartedScreen(Screen[bool]):
             data, self._revision = load_revision(self._config_path)
         except Exception:  # noqa: BLE001 - an unreadable config just means nothing to pre-fill
             return
-        self._dreamer = bool(data.get("dreamer", True))
+        cpu = not self._demo and (presets._detect_installed_torch_build() or "").startswith("cpu")
+        self._keep_images = configuration.can_keep_image_settings(data)
+        keep = self.query_one("#gs-keep", Checkbox)
+        keep.display = self._keep_images
+        keep.value = self._keep_images
+        self._dreamer = not cpu and bool(data.get("dreamer", True))
         self._alchemist = bool(data.get("alchemist"))
         self._scribe = bool(data.get("scribe"))
+        if cpu:
+            self.query_one("#gs-dreamer", Checkbox).disabled = True
+            self.query_one("#gs-backend-warning", Static).update(
+                "This installation uses the CPU. Image generation needs graphics card support."
+            )
+            self._alchemist = self._alchemist or not self._scribe
+        for role, enabled in (("dreamer", self._dreamer), ("alchemist", self._alchemist), ("scribe", self._scribe)):
+            self.query_one(f"#gs-{role}", Checkbox).value = enabled
+        tasks = data.get("forms") or ALCHEMY_FORMS
+        for task in ALCHEMY_FORMS:
+            offered = task in tasks and (task != "caption" or bool(data.get("alchemy_caption_enabled")))
+            self.query_one("#gs-forms", SelectionList).add_option(
+                (configuration.PROCESSING_LABELS[task], task, offered)
+            )
+        self._text_dir = _config_str(data, "text_models_dir")
+        self.query_one("#gs-managed", Checkbox).value = bool(data.get("text_backend_managed", True))
+        self.query_one("#gs-managed", Checkbox).disabled = self._demo
+        self.query_one("#gs-text-model", Input).value = _config_str(data, "text_model")
+        for key in ("max_context_length", "max_length"):
+            self.query_one(f"#gs-{key}", Input).value = str(
+                data.get(key, configuration.editable_fields()[key].default())
+            )
         for role, enabled, placeholder in (
             ("alchemist", self._alchemist, ALCHEMIST_NAME_RESERVED_DEFAULT),
             ("scribe", self._scribe, SCRIBE_NAME_RESERVED_DEFAULT),
@@ -269,25 +375,66 @@ class GettingStartedScreen(Screen[bool]):
             name = _config_str(data, f"{role}_name")
             if name != placeholder:
                 widget.value = name
-        for control in ("offer", "presets", "selection", "browse", "name", "name-error", "dreamer-label"):
-            self.query_one(f"#gs-{control}").display = self._dreamer
-        self.query_one("#gs-content").display = self._dreamer or self._scribe
-        if not self._dreamer:
-            self.query_one("#gs-what-is", Static).update("Help people by contributing to the AI Horde.")
-            self.query_one("#gs-what-needed", Static).update(
-                "Set a public name for each enabled role. Open Config to choose processing tasks or a text model."
-            )
+        self._show_roles()
         name = _config_str(data, "dreamer_name")
         if name and name != DEFAULT_DREAMER_NAME:
             self.query_one("#gs-name", Input).value = name
         api_key = _config_str(data, "api_key")
-        if api_key and api_key != DEFAULT_API_KEY:
-            self.query_one("#gs-api-key", Input).value = api_key
+        self._has_saved_key = api_key not in ("", DEFAULT_API_KEY)
+        if self._has_saved_key:
+            self.query_one("#gs-api-key", Input).placeholder = "Saved. Leave blank to keep this key."
         with_nsfw = data.get("nsfw") if hasattr(data, "get") else None
         self.query_one("#gs-nsfw", Switch).value = bool(with_nsfw) and api_key not in ("", DEFAULT_API_KEY)
-        civitai_token = _config_str(data, "civitai_api_token")
-        if civitai_token:
-            self.query_one("#gs-civitai-token", Input).value = civitai_token
+        if _config_str(data, "civitai_api_token"):
+            self.query_one("#gs-civitai-token", Input).placeholder = "Saved. Leave blank to keep this token."
+        if self._demo:
+            self.query_one("#gs-text-model", Input).value = configuration._DEMO_TEXT[0].name
+            self.query_one("#gs-text-model", Input).disabled = True
+            self.query_one("#gs-pick-text", Button).disabled = True
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        """Keep existing choices in the form while hiding the settings of disabled roles."""
+        if self._revision is not None:
+            self._show_roles()
+            if event.checkbox.id == "gs-keep":
+                self._keep_images = event.checkbox.value
+                self._render_presets()
+
+    def _show_roles(self) -> None:
+        self._dreamer = self.query_one("#gs-dreamer", Checkbox).value
+        self._alchemist = self.query_one("#gs-alchemist", Checkbox).value
+        self._scribe = self.query_one("#gs-scribe", Checkbox).value
+        for control in ("offer", "presets", "selection", "browse", "name", "name-error", "dreamer-label"):
+            self.query_one(f"#gs-{control}").display = self._dreamer
+        for role, enabled in (("alchemist", self._alchemist), ("scribe", self._scribe)):
+            self.query_one(f"#gs-{role}-label").display = enabled
+            self.query_one(f"#gs-{role}-name").display = enabled
+        self.query_one("#gs-content").display = self._dreamer or self._scribe
+        self.query_one("#gs-sharing").display = self._dreamer and self._scribe
+        self.query_one("#gs-processing").display = self._alchemist
+        self.query_one("#gs-text").display = self._scribe
+        for control in ("pick-text", "text-label", "text-model"):
+            self.query_one(f"#gs-{control}").display = self.query_one("#gs-managed", Checkbox).value
+        self._update_civitai_visibility()
+        if self._dreamer and not self._loading_presets:
+            self._loading_presets = True
+            if self._demo:
+                self._plans = configuration._plans(demo=True, total_vram_mb=None)
+            else:
+                self._start_background_load()
+
+    def _choose_text(self) -> None:
+        picker = TextModelPickerModal(self._text_dir)
+
+        def selected(name: str | None) -> None:
+            if name and (model := picker.selected_model):
+                self._selected_text = model
+                self.query_one("#gs-text-model", Input).value = name
+                if model.context:
+                    self.query_one("#gs-max_context_length", Input).value = str(model.context)
+                self.query_one("#gs-max_length", Input).value = "512"
+
+        self.app.push_screen(picker, selected)
 
     # region presets
 
@@ -347,12 +494,13 @@ class GettingStartedScreen(Screen[bool]):
             plan = self._plans.get(preset.kind)
             self.query_one(f"#gs-preset-{preset.kind.value}-body", Static).update(self._preset_text(preset, plan))
             card = self.query_one(f"#gs-preset-{preset.kind.value}", Vertical)
-            card.set_class(preset.kind is self._chosen, "-chosen")
+            card.set_class(not self._keep_images and preset.kind is self._chosen, "-chosen")
             button = self.query_one(f"#gs-choose-{preset.kind.value}", Button)
             # An option is only refused once it is priced and known not to fit; while the figures are
             # still being gathered every option stays live.
             button.disabled = plan is not None and not plan.selectable
-            button.label = "Chosen" if preset.kind is self._chosen else "Choose this"
+            button.label = "Chosen" if not self._keep_images and preset.kind is self._chosen else "Choose this"
+        self.query_one("#gs-stance").display = not self._keep_images
         self.query_one("#gs-stance", Static).update(
             Text.assemble(("This choice accepts: ", "grey62"), (PRESETS_BY_KIND[self._chosen].stance, "")),
         )
@@ -362,7 +510,9 @@ class GettingStartedScreen(Screen[bool]):
     def _update_civitai_visibility(self) -> None:
         """Show the Civitai token only while the chosen stance accepts LoRA work, which is what needs it."""
         wants_lora = PRESETS_BY_KIND[self._chosen].features.get("allow_lora", False)
-        self.query_one("#gs-civitai", Vertical).display = self._dreamer and wants_lora
+        self.query_one("#gs-civitai", Vertical).display = (
+            self._dreamer and wants_lora and not (self._keep_images or self._demo)
+        )
 
     def _preset_text(self, preset: Preset, plan: PresetPlan | None) -> Text:
         """One option: its marker and title, what it offers, and what it costs (or that we are looking).
@@ -370,12 +520,20 @@ class GettingStartedScreen(Screen[bool]):
         The radio marker shows that only one option can be selected, so the three options read as one choice before
         anything is clicked. ``plan`` is None while the figures are still being gathered.
         """
-        chosen = preset.kind is self._chosen
+        chosen = not self._keep_images and preset.kind is self._chosen
         heading = f"{'◉' if chosen else '○'} {preset.title}"
-        if preset.kind is SUGGESTED_PRESET:
+        if preset.kind is SUGGESTED_PRESET and not self._keep_images:
             heading += "  (suggested)"
         title_style = "bold" if chosen else "bold grey70"
-        body = Text.assemble((f"{heading}\n", title_style), (f"{preset.offer}\n", ""))
+        offer = (
+            presets.recommendation_note(self._detected_vram_mb)
+            if preset.kind is SUGGESTED_PRESET and not self._demo and plan
+            else preset.offer
+        )
+        body = Text.assemble((f"{heading}\n", title_style), (f"{offer}\n", ""))
+        if self._demo:
+            body.append("Practice mode does not download anything.", "grey70")
+            return body
         if plan is None:
             body.append("Checking what this needs on disk…", "grey62")
             return body
@@ -385,6 +543,9 @@ class GettingStartedScreen(Screen[bool]):
     def _update_selection_text(self) -> None:
         """List the models the current choice will load, so the download is never a surprise."""
         static = self.query_one("#gs-selection", Static)
+        if self._keep_images:
+            static.update("Keeping current models and features. Choosing a preset replaces them.")
+            return
         if self._custom_models is not None:
             names = ", ".join(self._custom_models) or "(none)"
             static.update(Text.assemble(("Your selection: ", "grey62"), (names, "bold")))
@@ -403,6 +564,8 @@ class GettingStartedScreen(Screen[bool]):
     def _choose(self, kind: PresetKind) -> None:
         """Adopt a preset, discarding any hand-picked list so the two cannot silently disagree."""
         self._chosen = kind
+        self._keep_images = False
+        self.query_one("#gs-keep", Checkbox).value = False
         self._custom_models = None
         self._render_presets()
 
@@ -417,6 +580,8 @@ class GettingStartedScreen(Screen[bool]):
             chosen = chosen.add
         if not chosen:
             return
+        self._keep_images = False
+        self.query_one("#gs-keep", Checkbox).value = False
         self._custom_models = list(chosen)
         self._update_selection_text()
 
@@ -445,7 +610,7 @@ class GettingStartedScreen(Screen[bool]):
         """Require a non-empty, non-placeholder API key."""
         error = self.query_one("#gs-api-key-error", Static)
         key = self._api_key()
-        if not key or key == DEFAULT_API_KEY:
+        if (not key and not self._has_saved_key) or key == DEFAULT_API_KEY:
             error.update("Enter your API key (the default placeholder will not work).")
             return False
         error.update("")
@@ -463,7 +628,7 @@ class GettingStartedScreen(Screen[bool]):
 
     def _run_advisory(self, coro: Coroutine[Any, Any, None], *, group: str) -> None:
         """Run an advisory coroutine off the UI thread, or discard it under the test harness."""
-        if presets._testing_mode():
+        if self._demo or presets._testing_mode():
             coro.close()
             return
         self.run_worker(coro, group=group, exclusive=True)
@@ -496,25 +661,96 @@ class GettingStartedScreen(Screen[bool]):
 
     # endregion
 
-    def _save(self) -> None:
-        """Write the keys this page owns into bridgeData and dismiss, leaving every other key alone."""
+    def _review_text(self, data: Mapping[str, Any]) -> str:
+        lines = ["Practice workers use sample names." if self._demo else "Worker names are public."]
+        if self._dreamer and self._keep_images:
+            lines.append(f"Generate images as {data['dreamer_name']}. Keep current image models and features.")
+        elif self._dreamer:
+            plan = self._plans.get(self._chosen)
+            disk = plan.disk_sentence() if plan and not self._custom_models else "Download size unknown."
+            if self._demo:
+                disk = ""
+            lines.append(f"Generate images as {data['dreamer_name']} with {', '.join(data['models_to_load'])}. {disk}")
+            if not data.get("civitai_api_token") and not self._demo:
+                lines.append("LoRA stays off. Models that need a Civitai sign-in cannot download without a token.")
+        if self._alchemist:
+            tasks = " · ".join(configuration.PROCESSING_LABELS.get(task, task) for task in data["forms"])
+            lines.append(f"Process images as {data['alchemist_name']}\n{tasks}")
+        if self._scribe:
+            backend = "your existing text service"
+            if data["text_backend_managed"]:
+                backend = data["text_model"]
+                model = self._selected_text
+                if model and model.name == backend:
+                    if model.on_disk:
+                        backend += " (installed)"
+                    elif model.size_bytes:
+                        backend += f" ({human_bytes(model.size_bytes)} download)"
+            lines.append(
+                f"Generate text as {data['scribe_name']} using {backend}. "
+                f"Context {data['max_context_length']} tokens, responses up to {data['max_length']} tokens."
+            )
+        if self._dreamer or self._scribe:
+            lines.append(f"Generation requests marked as adult are {'on' if data['nsfw'] else 'off'}.")
+        return "\n\n".join(lines)
+
+    def _review(self) -> None:
+        """Validate and freeze the edited document. Only an explicit confirmation writes it."""
         name_ok = not self._dreamer or self._validate_name()
         key_ok = self._validate_api_key()
         if not (name_ok and key_ok):
             return
         error = self.query_one("#gs-save-error", Static)
+        if not self._allowed():
+            error.update("The worker connection changed. Reconnect and reopen setup.")
+            return
         if self._revision is None:
             error.update("Could not read settings. Check bridgeData.yaml before saving.")
             return
         try:
             if not (self._dreamer or self._alchemist or self._scribe):
-                error.update("Enable a role in Config before setting up this worker.")
+                error.update("Choose at least one way to help.")
                 return
             data, revision = load_revision(self._config_path)
             if revision != self._revision:
                 error.update("Settings changed elsewhere. Reopen Getting started before saving.")
                 return
-            data["api_key"] = self._api_key()
+            original = deepcopy(data)
+            data.update(dreamer=self._dreamer, alchemist=self._alchemist, scribe=self._scribe)
+            if self._api_key():
+                data["api_key"] = self._api_key()
+            if self._alchemist:
+                tasks = list(self.query_one("#gs-forms", SelectionList).selected)
+                if not tasks:
+                    error.update("Choose at least one image processing task.")
+                    return
+                data["forms"] = tasks
+                data["alchemy_caption_enabled"] = "caption" in tasks
+            if self._scribe:
+                data["text_backend_managed"] = self.query_one("#gs-managed", Checkbox).value
+                if data["text_backend_managed"]:
+                    model = self.query_one("#gs-text-model", Input).value.strip()
+                    if not model:
+                        error.update("Choose a text model or enter its local path.")
+                        return
+                    picked = self._selected_text and self._selected_text.name == model
+                    if (
+                        not self._demo
+                        and not picked
+                        and model != _config_str(original, "text_model")
+                        and not Path(model).is_file()
+                    ):
+                        error.update("Choose a model from the catalogue or enter a path to an existing file.")
+                        return
+                    data["text_model"] = model
+                for key in ("max_context_length", "max_length"):
+                    try:
+                        data[key] = coerce_value(
+                            configuration.editable_fields()[key], self.query_one(f"#gs-{key}", Input).value
+                        )
+                    except ValueError as invalid:
+                        error.update(Text(str(invalid)))
+                        return
             if self._dreamer:
                 data["dreamer_name"] = self._worker_name()
             for role, enabled in (("alchemist", self._alchemist), ("scribe", self._scribe)):
@@ -524,10 +760,13 @@ class GettingStartedScreen(Screen[bool]):
             if errors:
                 error.update(errors[0][1])
                 return
-            if self._dreamer or self._scribe:
+            if self._dreamer or self._scribe or _config_str(original, "api_key") in ("", DEFAULT_API_KEY):
                 data["nsfw"] = self.query_one("#gs-nsfw", Switch).value
-            if self._dreamer:
+            if self._dreamer and not self._keep_images:
                 plan = self._plans.get(self._chosen)
+                if self._custom_models is None and plan is None:
+                    error.update("Still checking image presets. Try again when the choices are ready.")
+                    return
                 if self._custom_models is None and plan is not None and not plan.selectable:
                     error.update("Choose an available preset or select your own models.")
                     return
@@ -541,14 +780,45 @@ class GettingStartedScreen(Screen[bool]):
                         has_token=bool(_config_str(data, "civitai_api_token")),
                     )
                 )
-            save_config(data, self._config_path, expected_revision=self._revision)
+            existing = frozenset(validate_config_interlocks(configuration._state(original)))
+            summary = self._review_text(data)
+            if self._dreamer and not self._keep_images:
+                for key in FEATURE_KEYS:
+                    if data[key] != original.get(key):
+                        label = configuration.editable_fields()[key].label
+                        summary += f"\n{label} will be {'on' if data[key] else 'off'}."
+            for issue in validate_config_interlocks(configuration._state(data)):
+                if blocks_save(issue, existing):
+                    error.update(Text(issue.message))
+                    return
+                if issue not in existing:
+                    summary += f"\n\n{issue.message}"
         except (YAMLError, ValueError):
             error.update("Could not read settings. Check bridgeData.yaml and reopen Getting started.")
             return
         except OSError as write_error:
             error.update(f"Could not write {self._config_path}: {write_error}")
             return
-        self.dismiss(True)
+
+        def confirm(choice: str | None) -> None:
+            if choice not in ("gs-start", "gs-later"):
+                return
+            if not self._allowed():
+                error.update("The worker connection changed. Reconnect and reopen setup.")
+                return
+            try:
+                save_config(data, self._config_path, expected_revision=revision)
+            except (YAMLError, ValueError, OSError) as write_error:
+                error.update(Text(f"Could not save settings. {write_error}"))
+                return
+            if not self._demo:
+                recorded = history.record(self._config_path, data=original)
+                if not history.record(self._config_path, data=data) or not recorded:
+                    self.notify("Settings saved, but history could not be updated.", severity="warning")
+            self.start_requested = choice == "gs-start"
+            self.dismiss(True)
+
+        self.app.push_screen(_SetupReview(summary, allow_start=self._allow_start, demo=self._demo), confirm)
 
     def action_close(self) -> None:
         """Leave the page without writing anything; the dashboard stays usable."""
@@ -561,8 +831,10 @@ class GettingStartedScreen(Screen[bool]):
             self._choose(PresetKind(button_id.removeprefix("gs-choose-")))
         elif button_id == "gs-browse":
             self._browse_models()
+        elif button_id == "gs-pick-text":
+            self._choose_text()
         elif button_id == "gs-save":
-            self._save()
+            self._review()
         elif button_id == "gs-close":
             self.action_close()
 
@@ -571,8 +843,8 @@ class GettingStartedScreen(Screen[bool]):
         value = event.input.value.strip()
         if not value:
             return
-        if event.input.id == "gs-name" and value != DEFAULT_DREAMER_NAME:
-            self._run_advisory(self._advisory_name_check(value), group="name-check")
+        if event.input.id in ("gs-name", "gs-alchemist-name", "gs-scribe-name") and value != DEFAULT_DREAMER_NAME:
+            self._run_advisory(self._advisory_name_check(value), group=f"name-check-{event.input.id}")
         elif event.input.id == "gs-api-key" and value != DEFAULT_API_KEY:
             self._run_advisory(self._advisory_key_check(value), group="key-check")
 

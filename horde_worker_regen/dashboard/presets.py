@@ -7,7 +7,7 @@ import enum
 import os
 from typing import TYPE_CHECKING
 
-from horde_worker_regen.tui.formatters import human_bytes
+from horde_worker_regen.tui.formatters import human_bytes, human_mb
 from horde_worker_regen.tui.model_catalog import MetaKind, build_meta_instruction
 from horde_worker_regen.tui.model_resolution import resolve_effective_models
 
@@ -78,6 +78,18 @@ def suggested_default_models() -> list[str]:
     return [build_meta_instruction(MetaKind.TOP_N, _top_n_for_vram(_detect_total_vram_mb()))]
 
 
+def recommendation_note(total_vram_mb: int | None) -> str:
+    """Explain the popularity selection without promising that a particular model will fit."""
+    if total_vram_mb is None:
+        return "Graphics memory is unknown. Recommended uses the default of three popular models."
+    count = _top_n_for_vram(total_vram_mb)
+    return (
+        f"The first graphics device reports {human_mb(total_vram_mb)} of memory. "
+        f"Recommended uses that to select {count} popular image model{'s' if count != 1 else ''}. "
+        "Individual models may still need more memory."
+    )
+
+
 def _detect_installed_torch_build() -> str | None:
     """The local build tag of the installed torch wheel (e.g. ``cu128``, ``cpu``, ``rocm6.4``).
 
@@ -95,20 +107,14 @@ def _detect_installed_torch_build() -> str | None:
 
 
 def _backend_mismatch_warning(total_vram_mb: int | None) -> str:
-    """Text warning of an installed CPU build despite a detected NVIDIA GPU, else ``""``.
-
-    The device probe talks to the driver, not torch, so a present GPU still reports its VRAM even when
-    the CPU wheel is installed; pairing that with a ``+cpu`` build is the classic "why is it so slow"
-    trap. When no device telemetry is available there is nothing to compare against.
-    """
+    """Explain a CPU-only installation without inferring a graphics card vendor from its memory."""
     if total_vram_mb is None:
         return ""
     build = _detect_installed_torch_build()
     if build is not None and build.startswith("cpu"):
         return (
-            "An NVIDIA GPU was detected, but the CPU build of PyTorch is installed, so the worker "
-            "would run roughly 100x slower. Re-run the installer with HORDE_WORKER_BACKEND=cu128 "
-            "to fix this."
+            "The CPU build of PyTorch is installed. To generate images, rerun the installer and "
+            "choose support for your graphics card."
         )
     return ""
 
@@ -144,14 +150,14 @@ PRESETS: tuple[Preset, ...] = (
     Preset(
         kind=PresetKind.ESSENTIALS,
         title="Essentials",
-        offer="Serves the single most commonly requested model, which is the fastest way to be useful.",
+        offer="Start with one popular image model to limit the number of downloads.",
         stance="Accepts plain image requests and finishing touches (upscaling, face fixing).",
         features={"allow_post_processing": True, "allow_lora": False, "allow_controlnet": False},
     ),
     Preset(
         kind=PresetKind.RECOMMENDED,
         title="Recommended",
-        offer="Serves the most-requested models your graphics card can hold, so few requests pass you by.",
+        offer="Uses recent demand to choose popular image models.",
         stance=(
             "Accepts image requests and finishing touches. A Civitai token also enables LoRA styles, "
             "which download on demand into a separate cache."
@@ -162,7 +168,7 @@ PRESETS: tuple[Preset, ...] = (
         kind=PresetKind.SHOWCASE,
         title="Showcase",
         offer="Adds the larger SDXL models and the guided (ControlNet) requests that fewer workers accept.",
-        stance="Accepts everything the recommended preset does, plus ControlNet work. The largest download.",
+        stance="Accepts everything the recommended preset does, plus ControlNet work.",
         features={"allow_post_processing": True, "allow_lora": True, "allow_controlnet": True},
     ),
 )

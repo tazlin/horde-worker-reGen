@@ -62,10 +62,6 @@ HEADERS = {
     ),
 }
 
-_PRACTICE_CONFIG = (
-    "api_key: demo-only\ndreamer: true\nnsfw: false\ndreamer_name: Demo Images\n"
-    "alchemist_name: Demo Processing\nscribe_name: Demo Text\n"
-)
 _PRACTICE_CONTROL_ACTIONS = frozenset({"pause", "resume", "restart"})
 _CHECKED_KEYS = frozenset({"api_key", "alchemist_name", "dreamer_name", "scribe_name"})
 _BUNDLE_NAME = re.compile(r"horde_support_\d{8}_\d{6}\.zip")
@@ -297,7 +293,9 @@ class DashboardServer:
         if self.demo:
             if self._practice_dir is None:
                 self._practice_dir = tempfile.TemporaryDirectory(prefix="horde-demo-")
-                (Path(self._practice_dir.name) / "bridgeData.yaml").write_text(_PRACTICE_CONFIG, encoding="utf-8")
+                (Path(self._practice_dir.name) / "bridgeData.yaml").write_text(
+                    configuration.PRACTICE_CONFIG, encoding="utf-8"
+                )
             return Path(self._practice_dir.name) / "bridgeData.yaml"
         if self.config_path is None:
             raise web.HTTPForbidden(text=_ACCESS_MESSAGES[Access.NEEDS_FILES][1])
@@ -385,16 +383,7 @@ class DashboardServer:
         snap = supervisor.latest_snapshot
         if not snap or self.demo or supervisor.status is not SupervisorStatus.RUNNING:
             return {}
-        raw = snap.config.model_dump(exclude_unset=True, exclude_none=True)
-        raw.pop("custom_models", None)  # The snapshot only reports the presence of a list.
-        if "effective_allow_lora" in raw:
-            raw["allow_lora"] = raw["effective_allow_lora"]
-        for source, key in (("alchemy_forms", "forms"), ("alchemy_concurrent", "alchemy_allow_concurrent")):
-            if source in raw:
-                raw[key] = raw[source]
-        return {
-            key: raw[key] for key, field in configuration.editable_fields().items() if not field.secret and key in raw
-        }
+        return configuration.reported_settings(snap.config)
 
     def _note_save(self, supervisor: AttachedWorkerSupervisor, result: dict[str, Any]) -> None:
         """Record the saved keys that take effect in the running worker only after a restart."""

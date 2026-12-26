@@ -453,6 +453,9 @@ async def test_saved_setup_is_recorded_as_complete(tmp_path: Path, monkeypatch: 
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         assert store.load().setup_complete is False
+        app._on_getting_started_closed(True, demo=True)
+        assert store.load().setup_complete is False
+        monkeypatch.setattr(supervisor, "_mode", WorkerProcessMode.REAL)
         app._on_getting_started_closed(True)
         await pilot.pause()
         assert store.load().setup_complete is True

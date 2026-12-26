@@ -6,17 +6,6 @@ const roles = {
     alchemist: ["Process images", "Upscale, describe or sort images. Works without a graphics card."],
     scribe: ["Generate text", "Run a language model that writes text on request. This is in beta."],
 };
-const taskLabels = {
-    caption: "Write captions · downloads an extra captioning model",
-    nsfw: "Check whether an image is adult content",
-    interrogation: "Name the objects and tags in an image",
-    "post-process": "Upscale and improve images",
-    vectorize: "Turn images into vector graphics",
-    palette: "Extract an image's colours",
-    describe: "Describe an image's properties",
-    aesthetic: "Score how an image looks",
-    annotation: "Annotate images",
-};
 // Shorter help than the settings editor uses, written for someone who has never seen these options.
 const setupHelp = {
     civitai_api_token:
@@ -26,7 +15,7 @@ const setupHelp = {
     max_context_length:
         "How much text one request may hold, in tokens. Choosing a model sets this to what the model was measured at.",
     max_length: "The longest response your worker will write, in tokens.",
-    nsfw: "Some people ask the horde for adult content. With this off, the horde does not send those requests to your worker.",
+    nsfw: "This tells AI Horde whether to send generation requests marked as adult. Image processing tasks are separate.",
     api_key: "The key links your worker to your account, so your kudos go to you. Treat it like a password.",
     dreamer_name: "Public. The horde lists your worker under this name.",
     alchemist_name: "Public. It must differ from your other worker names.",
@@ -41,28 +30,40 @@ function setupField(key, parent, title) {
 }
 function setupForm() {
     const cpu = model.cpu_only;
-    $("#recommendation").textContent = cpu
-        ? "This installation does not support a graphics card, so processing images is the place to start."
-        : "New here? Start with generating images. You can add the others later.";
+    const available = model.keep_images || model.presets.some((p) => p.selectable);
+    $("#recommendation").textContent = model.demo
+        ? "Try any combination with sample requests. Practice mode doesn't test your hardware."
+        : cpu
+          ? "This installation uses the CPU. Start with image processing. Generating images needs graphics card support."
+          : !available
+            ? "No image preset is available right now. Start with image processing or check disk space."
+            : "Start with one option. If you're unsure about your graphics card, image processing also works without one.";
+    $("#image-recommendation").textContent = model.image_recommendation;
+    $("#image-recommendation").hidden = !model.image_recommendation;
     for (const [key, [label, description]] of Object.entries(roles)) {
         const input = node("input");
         input.type = "checkbox";
         input.id = key;
         input.disabled = key === "dreamer" && cpu;
         input.checked = !input.disabled && model.fields.find((f) => f.key === key).value;
-        if (cpu && model.incomplete && key === "alchemist") input.checked = true;
+        if (model.incomplete && (cpu || !available) && key !== "scribe") input.checked = key === "alchemist";
         const wrapper = choice(input, label, input.disabled ? "Needs an installation with graphics card support." : description);
         fields.set(key, { el: input, wrapper, read: () => input.checked, f: { label } });
         $("#roles").append(wrapper);
     }
+    if (model.keep_images)
+        model.presets.unshift({
+            id: "keep", title: "Keep current image settings", selectable: true,
+            offer: "Keep your existing models and features.", stance: "", disk: "", models: []
+        });
     for (const p of model.presets) {
         const input = node("input");
         input.type = "radio";
         input.name = "preset";
         input.value = p.id;
         input.disabled = !p.selectable;
-        input.checked = p.id === "recommended" && p.selectable;
-        const card = choice(input, p.title + (p.id === "recommended" ? " · a good first choice" : ""), p.offer);
+        input.checked = p.id === (model.keep_images ? "keep" : "recommended") && p.selectable;
+        const card = choice(input, p.title + (p.selectable ? "" : " · unavailable"), p.offer);
         $("div", card).append(node("small", p.stance), node("small", p.disk, "disk"));
         if (p.models.length) {
             const list = node("details");
@@ -74,12 +75,13 @@ function setupForm() {
     if (!form.elements.preset.value && $("#presets input:enabled")) $("#presets input:enabled").checked = true;
     setupField("civitai_api_token", "#token", "Civitai token");
     const tasks = model.fields.find((f) => f.key === "forms");
-    tasks.choice_labels = tasks.choices.map((task) => taskLabels[task] || task);
     // Captions need a second model, so they start unticked unless this worker already loads it.
     const captions = model.fields.find((f) => f.key === "alchemy_caption_enabled").value;
     const offered = tasks.value?.length ? tasks.value : tasks.choices;
     tasks.value = offered.filter((task) => task !== "caption" || captions);
     setupField("forms", "#alchemy", "Requests to accept");
+    if (!model.demo)
+        setupField("text_backend_managed", "#text-service", "Let the worker download and run the text model");
     setupField("text_model", "#text-model", "Language model");
     setupField("max_context_length", "#text-advanced", "Context length");
     setupField("max_length", "#text-advanced", "Longest response");
@@ -108,7 +110,14 @@ function update() {
     for (const el of $$("[data-role]")) el.hidden = !value(el.dataset.role);
     $("#sharing").hidden = !(value("dreamer") && value("scribe"));
     $("#content").hidden = !value("dreamer") && !value("scribe");
-    $("#token").hidden = model.demo || form.elements.preset.value === "essentials";
+    $("#token").hidden = model.demo || ["essentials", "keep"].includes(form.elements.preset.value);
+    const managed = model.demo || value("text_backend_managed");
+    $("#text-model").hidden = $("#model-note").hidden = !managed;
+    $("#text-note").textContent = model.demo
+        ? "Practice mode uses a sample model."
+        : managed
+          ? "The worker downloads the model you choose and the program that runs it."
+          : "The worker connects to your existing text service. Check its address in Settings.";
     const m = model.text_models.find((m) => m.name === value("text_model"));
     $("#model-note").textContent = m
         ? m.footprint_mb
@@ -153,12 +162,14 @@ function validateSetupStep() {
     if (step !== 1) return;
     if (value("alchemist") && !value("forms").length) throw Error("Choose at least one kind of image processing request.");
     if (value("dreamer") && !form.elements.preset.value)
-        throw Error("None of the image presets fits on this computer. Go back and choose a different way to help.");
-    if (value("scribe") && !value("text_model")) throw Error("Choose a language model.");
+        throw Error("No image preset is available. Check the model list and disk space, or choose a different way to help.");
+    if (value("scribe") && (model.demo || value("text_backend_managed")) && !value("text_model"))
+        throw Error("Choose a language model.");
 }
 // Settings that follow from the volunteer's choices and are not shown as controls.
 function setupDerived(changes) {
-    if (changes.scribe) changes.text_backend_managed = true;
+    if (changes.scribe && model.demo) changes.text_backend_managed = true;
+    if (!changes.text_backend_managed) delete changes.text_model;
     if (changes.alchemist) changes.alchemy_caption_enabled = (changes.forms || []).includes("caption");
 }
 function setupSummary(summary, pending) {
@@ -169,16 +180,27 @@ function setupSummary(summary, pending) {
     };
     if (value("dreamer")) {
         const p = model.presets.find((p) => p.id === pending.preset);
-        line("Generate images", "as “" + value("dreamer_name") + "” with the " + p.title + " preset. " + p.disk);
+        const selection = p.id === "keep" ? "Keep your current image settings." : "Use the " + p.title + " preset. " + p.disk;
+        line("Generate images", "as “" + value("dreamer_name") + "”. " + selection);
     }
     if (value("alchemist")) {
-        const count = value("forms").length;
+        const field = model.fields.find((f) => f.key === "forms");
+        const tasks = value("forms").map((task) => field.choice_labels[field.choices.indexOf(task)] || task);
         line(
             "Process images",
-            "as “" + value("alchemist_name") + "”, accepting " + count + (count === 1 ? " kind" : " kinds") + " of request."
+            "as “" + value("alchemist_name") + "”. " + tasks.join(" · ")
         );
     }
-    if (value("scribe")) line("Generate text", "as “" + value("scribe_name") + "” with " + value("text_model") + ".");
+    if (value("scribe")) {
+        const m = model.text_models.find((m) => m.name === value("text_model"));
+        const size = model.demo ? "" : m?.on_disk ? " Already installed." : m?.size_bytes
+            ? " Model download of " + formatBytes(m.size_bytes) + "." : " Download size unknown.";
+        const service = pending.changes.text_backend_managed
+            ? "the worker-managed model " + value("text_model") + "." + size
+            : "your existing text service.";
+        line("Generate text", "as “" + value("scribe_name") + "” with " + service);
+        line("Text limits", value("max_context_length") + " tokens of context and up to " + value("max_length") + " tokens per response.");
+    }
     if (value("dreamer") || value("scribe"))
-        line("Adult requests", value("nsfw") ? "are accepted." : "are not accepted.");
+        line("Generation requests marked as adult", value("nsfw") ? "are accepted." : "are off.");
 }

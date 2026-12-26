@@ -12,12 +12,16 @@
   <span class="eyebrow">Welcome to the AI Horde</span>
   <h1>Share your computer’s spare time</h1>
   <p>The AI Horde is a volunteer network. People ask it for images and text, and computers like yours do the work. In return you earn kudos, which move your requests up the queue.</p>
+  {% if demo %}
+  <p>Use a sample account and models. Nothing is downloaded or shared with AI Horde.</p>
+  {% else %}
   <ul class="needs">
     <li><strong>A free AI Horde account.</strong> You need its API key, and setup shows you where to get one.</li>
-    <li><strong>Disk space for models.</strong> Setup shows how much each choice needs before you commit.</li>
-    <li><strong>About five minutes.</strong> The first download afterwards takes longer and does not need your attention.</li>
+    <li><strong>Disk space for models.</strong> Setup shows download estimates when sizes are known.</li>
+    <li><strong>A few minutes.</strong> You can start downloads later.</li>
   </ul>
   <p class="muted">Contributing uses electricity, memory, internet bandwidth and storage. You choose what runs, and you can pause or stop at any time.</p>
+  {% endif %}
   <div class="row"><button class="primary" id="begin" disabled>Get started →</button><a href="/native?view=home">Not now</a></div>
 </section>
 {% else %}
@@ -45,6 +49,7 @@
     <h2 tabindex="-1">Choose what to offer</h2>
     <div data-role="dreamer" class="stack">
       <h3>Image models</h3>
+      <p id="image-recommendation" hidden></p>
       <p>Each preset is a set of models and the kinds of request to accept. A preset replaces this worker's current image models. You can fine-tune the list later in Settings.</p>
       <div class="grid" id="presets"></div>
       <div class="card stack" id="token"></div>
@@ -52,7 +57,8 @@
     <div data-role="alchemist" class="card stack" id="alchemy"><h3>Image processing</h3></div>
     <div data-role="scribe" class="card stack" id="text">
       <h3>Text generation · beta</h3>
-      <p>The worker downloads the language model you choose, along with koboldcpp, the program that runs it.</p>
+      <div id="text-service"></div>
+      <p id="text-note">The worker downloads the language model you choose, along with koboldcpp, the program that runs it.</p>
       <div id="text-model"></div>
       <p id="model-note" class="muted"></p>
       <details><summary>Advanced</summary><div class="stack" id="text-advanced"></div></details>
@@ -125,7 +131,7 @@
     <div id="summary" class="stack"></div>
     {% if name=='setup' %}
     {% if demo %}<p class="muted">Save and simulate starts sample jobs and does not download anything.</p>
-    {% else %}<p class="muted">Starting now begins the downloads, which can take an hour or more the first time. You can close this tab while they run. Keep the launcher window open.</p>{% endif %}
+    {% else %}<p class="muted">Your worker names are public. The first downloads can take an hour or more. Contributing can increase electricity use, heat and fan noise, and slow down other apps. You can pause new requests or stop the worker from Home. Closing this tab leaves it running.</p>{% endif %}
     {% endif %}
     <div class="error" id="save-error" hidden></div>
     <div class="row">

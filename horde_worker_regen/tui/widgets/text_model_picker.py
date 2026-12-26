@@ -321,6 +321,11 @@ class TextModelPickerModal(ResponsiveModalScreen[str | None]):
         if event.input.id == "text-picker-search":
             self._apply_filters()
 
+    @property
+    def selected_model(self) -> TextModelInfo | None:
+        """The highlighted model, including download size and measured context for setup review."""
+        return self._current
+
     def action_choose(self) -> None:
         """Dismiss with the highlighted model's name, refusing one with no file to load."""
         model = self._current

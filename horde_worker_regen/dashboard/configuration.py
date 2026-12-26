@@ -19,6 +19,7 @@ from ruamel.yaml.error import YAMLError
 
 from horde_worker_regen.bridge_data.custom_models import CUSTOM_MODEL_BASELINES, CustomModelDefinition
 from horde_worker_regen.dashboard import presets
+from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerConfigSummary
 from horde_worker_regen.tui import config_form as form
 from horde_worker_regen.tui.config_form import ConfigField, FieldKind
 from horde_worker_regen.tui.config_presets import BUILT_IN_PRESETS, diff_preset, initially_selected
@@ -26,6 +27,21 @@ from horde_worker_regen.tui.config_validation import blocks_save, validate_confi
 from horde_worker_regen.tui.model_catalog import ModelInfo, TextModelInfo, friendly_baseline, load_text_models
 
 DEFAULT_API_KEY = "0000000000"
+PRACTICE_CONFIG = (
+    "api_key: demo-only\ndreamer: true\nnsfw: false\ndreamer_name: Demo Images\n"
+    "alchemist_name: Demo Processing\nscribe_name: Demo Text\n"
+)
+PROCESSING_LABELS = {
+    "caption": "Write captions (downloads an extra model)",
+    "nsfw": "Check whether an image is adult content",
+    "interrogation": "Name objects and tags in an image",
+    "post-process": "Upscale and improve images",
+    "vectorize": "Turn images into vector graphics",
+    "palette": "Extract an image's colours",
+    "describe": "Describe an image's properties",
+    "aesthetic": "Score how an image looks",
+    "annotation": "Annotate images",
+}
 _PLACEHOLDERS = {
     "api_key": DEFAULT_API_KEY,
     "dreamer_name": form.DREAMER_NAME_RESERVED_DEFAULT,
@@ -70,6 +86,23 @@ def editable_fields() -> Mapping[str, ConfigField]:
     return _FIELDS
 
 
+def setting_aliases(key: str) -> str:
+    """Return the same familiar search terms in both settings editors."""
+    return _ALIASES.get(key, "")
+
+
+def reported_settings(config: WorkerConfigSummary) -> dict[str, object]:
+    """Expose only nonsecret editable fields actually supplied by the worker."""
+    raw = config.model_dump(exclude_unset=True, exclude_none=True)
+    raw.pop("custom_models", None)
+    if "effective_allow_lora" in raw:
+        raw["allow_lora"] = raw["effective_allow_lora"]
+    for source, key in (("alchemy_forms", "forms"), ("alchemy_concurrent", "alchemy_allow_concurrent")):
+        if source in raw:
+            raw[key] = raw[source]
+    return {key: raw[key] for key, field in editable_fields().items() if not field.secret and key in raw}
+
+
 def name_errors(data: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Validate only the names that are sent to the Horde."""
     return form.validate_identity_names(
@@ -90,6 +123,17 @@ def _incomplete(data: Mapping[str, Any]) -> bool:
         or not (data.get("dreamer", True) or data.get("alchemist") or data.get("scribe"))
         or bool(name_errors(data))
     )
+
+
+def can_keep_image_settings(data: Mapping[str, Any]) -> bool:
+    """Distinguish a saved image selection from the untouched installer defaults on first launch."""
+    models = data.get("models_to_load")
+    if not models:
+        return False
+    if not _incomplete(data) or models != ["top 2"]:
+        return True
+    template = presets.PRESETS_BY_KIND[presets.PresetKind.ESSENTIALS].features
+    return any(data.get(key, default) != default for key, default in template.items())
 
 
 def is_setup_incomplete(config_path: Path = form.DEFAULT_CONFIG_PATH) -> bool:
@@ -160,7 +204,7 @@ def _field(field: ConfigField, data: Mapping[str, Any], *, setup: bool) -> dict[
         default = form.format_yaml_value(default)
     return {
         "default": None if field.secret else default,
-        "aliases": _ALIASES.get(field.key, ""),
+        "aliases": setting_aliases(field.key),
         "dependency": _dependency(field.key),
         "key": field.key,
         "yaml_path": ".".join(form.field_yaml_path(field)),
@@ -177,7 +221,9 @@ def _field(field: ConfigField, data: Mapping[str, Any], *, setup: bool) -> dict[
         "exclusive_minimum": field.exclusive_minimum,
         "unit": field.unit,
         "choices": list(field.choices),
-        "choice_labels": list(field.choice_labels),
+        "choice_labels": [PROCESSING_LABELS.get(task, task) for task in field.choices]
+        if setup and field.key == "forms"
+        else list(field.choice_labels),
         "optional": field.optional,
         "risk_level": field.risk_level,
         "value": value,
@@ -203,14 +249,12 @@ _DEMO_POPULARITY = {model.name: 100 - index for index, model in enumerate(_DEMO_
 _DEMO_TEXT = [TextModelInfo("Demo Writer", True, size_bytes=3_000_000_000, footprint_mb=4096, context=4096)]
 
 
-def _plans(*, demo: bool) -> dict[presets.PresetKind, presets.PresetPlan]:
+def _plans(*, demo: bool, total_vram_mb: int | None) -> dict[presets.PresetKind, presets.PresetPlan]:
     if demo:
         return presets.build_preset_plans(_DEMO_IMAGES, _DEMO_POPULARITY, None, total_vram_mb=8192)
     _ensure_catalogue()
     catalog, popularity = presets._catalog_state()
-    return presets.build_preset_plans(
-        catalog, popularity, presets._catalog_records(), total_vram_mb=presets._detect_total_vram_mb()
-    )
+    return presets.build_preset_plans(catalog, popularity, presets._catalog_records(), total_vram_mb=total_vram_mb)
 
 
 def _models(data: Mapping[str, Any]) -> list[TextModelInfo]:
@@ -233,14 +277,18 @@ def text_choices(path: Path, *, demo: bool = False) -> list[str]:
 def describe(path: Path, *, setup: bool, demo: bool = False) -> dict[str, Any]:
     """Project the selected editor, returning presence flags in place of saved credentials."""
     data, revision = form.load_revision(path)
-    plans = _plans(demo=demo) if setup else {}
+    cpu_only = not demo and (presets._detect_installed_torch_build() or "").startswith("cpu")
+    total_vram_mb = presets._detect_total_vram_mb() if setup and not (demo or cpu_only) else None
+    plans = _plans(demo=demo, total_vram_mb=total_vram_mb) if setup else {}
     models = (_DEMO_TEXT if demo else _models(data)) if setup else []
     return {
         "revision": revision,
         "draft_scope": sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:20],
         "incomplete": _incomplete(data),
         "demo": demo,
-        "cpu_only": not demo and (presets._detect_installed_torch_build() or "").startswith("cpu"),
+        "cpu_only": cpu_only,
+        "image_recommendation": presets.recommendation_note(total_vram_mb) if setup and not (demo or cpu_only) else "",
+        "keep_images": setup and can_keep_image_settings(data),
         "groups": {} if setup else _GROUPS,
         "fields": [
             _field(field, data, setup=setup) for field in _FIELDS.values() if not setup or field.key in _SETUP_KEYS
@@ -333,10 +381,12 @@ def _setup_edits(data: Mapping[str, Any], preset_id: object, warnings: list[str]
         return {}
     if not demo and (presets._detect_installed_torch_build() or "").startswith("cpu"):
         raise ValueError("This CPU installation supports processing and text generation.")
+    if preset_id == "keep" and data.get("models_to_load"):
+        return {}
     if not isinstance(preset_id, str) or preset_id not in presets.PresetKind:
         raise ValueError("Choose an image preset.")
     kind = presets.PresetKind(preset_id)
-    plan = _plans(demo=demo)[kind]
+    plan = _plans(demo=demo, total_vram_mb=None if demo else presets._detect_total_vram_mb())[kind]
     if not plan.selectable:
         raise ValueError("The selected preset is unavailable. Check disk space and try another preset.")
     preset = presets.PRESETS_BY_KIND[kind]
@@ -411,6 +461,8 @@ def apply(path: Path, payload: dict[str, Any], *, setup: bool, preview: bool, de
     data, revision = form.load_revision(path)
     if revision != payload.get("revision"):
         raise FileExistsError("Settings changed elsewhere. Reload before saving.")
+    if setup and payload.get("preset") == "keep" and not can_keep_image_settings(data):
+        raise ValueError("Choose an image preset for this new worker.")
     original = deepcopy(data) if not preview and not demo else None
     issues: list[dict[str, object]] = []
     saved = _state(data)

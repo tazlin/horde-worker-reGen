@@ -14,6 +14,7 @@ import dataclasses
 import multiprocessing
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
@@ -632,6 +633,7 @@ class HordeWorkerTUI(App[None]):
         self._gpu_probe_started = False
         self._benchmark_supervisor = BenchmarkSupervisor(config_path=config_path)
         self._config_path = config_path
+        self._practice_setup: tempfile.TemporaryDirectory[str] | None = None
         self._app_state_store = app_state_store if app_state_store is not None else AppStateStore()
         self._load_config_from_env_vars = load_config_from_env_vars
         # Set when this session is served on an address other than loopback, so anyone on the network can
@@ -1001,7 +1003,7 @@ class HordeWorkerTUI(App[None]):
 
     def _compute_setup_required(self) -> bool:
         """Read the config from disk and decide whether first-run setup is still outstanding."""
-        if self._supervisor.mode is not WorkerProcessMode.REAL or self._load_config_from_env_vars:
+        if not self._can_manage_settings_history():
             return False
         try:
             if not is_setup_incomplete(self._config_path):
@@ -1014,23 +1016,76 @@ class HordeWorkerTUI(App[None]):
             return False
         return True
 
+    def on_unmount(self) -> None:
+        """Discard the session's practice file when the terminal dashboard closes."""
+        if self._practice_setup is not None:
+            self._practice_setup.cleanup()
+            self._practice_setup = None
+
+    def _setup_allowed(self, *, demo: bool) -> bool:
+        """Recheck host identity and write authority before reading, committing or starting."""
+        if not demo:
+            return self._can_manage_settings_history()
+        return (
+            self._supervisor.mode is WorkerProcessMode.FAKE
+            and self._worker_in_contact(self._supervisor)
+            and not self._attached_lifecycle_pending(self._supervisor)
+        )
+
     def _open_getting_started(self) -> None:
         """Show the Getting started page; fall back to the usual start prompt if it cannot be shown."""
+        from horde_worker_regen.dashboard.configuration import PRACTICE_CONFIG
+
+        demo = self._supervisor.mode is WorkerProcessMode.FAKE
+        allowed = partial(self._setup_allowed, demo=demo)
+        if not allowed():
+            self.notify("Getting started needs the worker's confirmed settings file.", severity="warning")
+            return
         try:
-            self.push_screen(GettingStartedScreen(config_path=self._config_path), self._on_getting_started_closed)
+            path = self._config_path
+            if demo:
+                if self._practice_setup is None:
+                    self._practice_setup = tempfile.TemporaryDirectory(prefix="horde-practice-")
+                path = Path(self._practice_setup.name) / "bridgeData.yaml"
+                if not path.exists():
+                    path.write_text(PRACTICE_CONFIG, encoding="utf-8")
+            page = GettingStartedScreen(
+                config_path=path, allow_start=not self._supervisor.is_alive(), allowed=allowed, demo=demo
+            )
+            self.push_screen(
+                page,
+                lambda saved: self._on_getting_started_closed(saved, start=page.start_requested, demo=demo),
+            )
         except Exception as setup_error:  # noqa: BLE001 - setup must never block the TUI
             self.log(f"Could not show Getting started: {setup_error}")
             self._prompt_worker_start()
 
-    def _on_getting_started_closed(self, saved: bool | None) -> None:
+    def _on_getting_started_closed(self, saved: bool | None, *, start: bool = False, demo: bool = False) -> None:
         """Pick up a saved setup: record it, reload the config views, and say what happens next."""
         if not saved:
             self.notify("Nothing was saved. Reopen Getting started, or use the Config tab, when you're ready.")
+            return
+        if not self._setup_allowed(demo=demo):
+            self.notify(
+                "The worker connection changed. Reconnect to check settings before starting.", severity="warning"
+            )
+            return
+        if demo:
+            if start and not self._supervisor.is_alive():
+                self._supervisor.start()
+            self.notify("Practice setup saved for this dashboard session only.")
             return
         with contextlib.suppress(Exception):
             self._app_state_store.set_setup_complete(True)
         with contextlib.suppress(NoMatches):
             self.query_one(ConfigEditorView).reload_from_disk()
+        if self._supervisor.is_alive():
+            self.notify("Setup saved. Restart the worker to use your new settings.")
+            return
+        if start:
+            self._supervisor.start()
+            self.notify("Setup saved. Starting your worker.")
+            return
         self.notify(
             "Setup saved. Press F3 to start contributing. Your chosen models download on the first "
             "start. That can take 30-60 minutes, and the worker serves each model once it has downloaded.",
@@ -1179,7 +1234,9 @@ class HordeWorkerTUI(App[None]):
             # recent-request feed accumulate continuously; switching to Simple then shows real history
             # rather than starting from an empty chart.
             simple_home = self.query_one(SimpleHomeView)
-            simple_home.set_setup_required(self._refresh_setup_required())
+            setup_allowed = self._setup_allowed(demo=self._supervisor.mode is WorkerProcessMode.FAKE)
+            simple_home.query_one("#simple-setup-action", Button).disabled = not setup_allowed
+            simple_home.set_setup_required(setup_allowed and self._refresh_setup_required())
             simple_home.update_view(
                 report,
                 snapshot,
@@ -1336,6 +1393,13 @@ class HordeWorkerTUI(App[None]):
             self.notify("Downloads ordered to get the worker serving first.")
         else:
             self.notify("Downloads ordered first come, first served.")
+
+    def _can_manage_settings_history(self) -> bool:
+        if self._supervisor.mode is not WorkerProcessMode.REAL or self._load_config_from_env_vars:
+            return False
+        if isinstance(self._supervisor, AttachedWorkerSupervisor):
+            return self._supervisor.can_edit_config(self._config_path)
+        return True
 
     def on_control_view_toggle_pause_requested(self, _message: ControlView.TogglePauseRequested) -> None:
         """Forward the Control tab's local pause/resume request."""
