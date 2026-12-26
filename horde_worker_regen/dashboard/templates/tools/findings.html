@@ -1,0 +1,33 @@
+{% extends "tools/_layout.html" %}
+{# Insights and Diagnostics. Both list findings: Insights from the running worker's measurements, and
+   Diagnostics from the logs of recent sessions. #}
+{% from "tools/_macros.html" import table %}
+{% set follow = "off" if name == "insights" else "" %}
+{% block tools %}
+{% if name == "diagnostics" %}
+<a class="button" href="{{ page.path }}">Recent sessions</a><a class="button" href="?history=all">Every session</a>
+{% endif %}
+{% endblock %}
+{% block readings %}
+{% for session in data.sessions %}
+  {% if session.label %}<h2>{{ session.label }}</h2>{% endif %}
+  {% for finding in session.findings %}
+  <article class="card finding" data-severity="{{ finding.severity }}">
+    <span class="eyebrow">{{ finding.severity | humanize }}</span>
+    <h3>{{ finding.headline }}</h3>
+    <p>{{ finding.action }}</p>
+    {% if finding.details %}<details><summary>The evidence</summary><div class="scroll"><pre>{{ finding.details }}</pre></div></details>{% endif %}
+  </article>
+  {% else %}
+  <p class="notice">{{ "There are no suggestions right now." if name == "insights" else "No problems found in this session." }}</p>
+  {% endfor %}
+{% else %}
+<p class="notice">{{ "Suggestions appear while the worker runs." if name == "insights" else "The worker has not written any logs yet." }}</p>
+{% endfor %}
+{% if name == "insights" and data.pool %}
+<h2>Model pool · {{ "on" if data.pool.enabled else "off" }}</h2>
+<p class="muted">The pool holds a fixed number of models. A model that is rotated out waits before it can return.</p>
+{{ table("Loaded now", data.pool.seats, [("Model", "model", ""), ("Ready", "readiness", "words"), ("Held for", "dwell_seconds", "seconds"), ("Last request", "last_fulfilled_age_seconds", "seconds"), ("Requests missed", "empty_pops", "")]) }}
+{{ table("Waiting to come back", data.pool.bench, [("Model", "model", ""), ("Why", "reason", "words"), ("Returns in", "cooldown_remaining_seconds", "seconds")]) }}
+{% endif %}
+{% endblock %}

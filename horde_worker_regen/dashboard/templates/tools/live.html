@@ -1,0 +1,25 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import table %}
+{% set follow = "on" %}
+{% block readings %}
+{% if data.memory %}
+<section class="card">
+  <h2>System memory</h2>
+  <dl class="facts-row">{% for key, value in data.memory.items() %}<div><dt>{{ key }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
+</section>
+{% endif %}
+{{ table("Processes", data.processes, [
+    ("Number", "process_id", ""),
+    ("Job", "process_type", "words"),
+    ("Card", "device_index", ""),
+    ("Running", "is_alive", ""),
+    ("Doing", "last_process_state", "state"),
+    ("Model", "loaded_horde_model_name", ""),
+    ("Step", "last_current_step", ""),
+    ("of", "last_total_steps", ""),
+    ("Steps per second", "last_iterations_per_second", ""),
+    ("Card memory", "vram_usage_mb", "mb"),
+    ("Last heard from", "last_heartbeat_delta", "seconds"),
+  ], "Each job slot runs as its own program.") }}
+{% if not data.processes %}<p class="notice">The worker has not started its processes yet.</p>{% endif %}
+{% endblock %}

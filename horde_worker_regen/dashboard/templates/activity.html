@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block scripts %}
+<link rel="stylesheet" href="/native/assets/activity.css">
+<script defer src="/native/assets/activity.js"></script>
+{% endblock %}
+{% block content %}
+<div id="activity">
+    <header>
+      <div>
+        <div class="eyebrow">Activity</div>
+        <h1 id="worker-name">Your worker</h1>
+        <p class="subline"><span id="identity">Waiting for the worker's first status update…</span><span class="identity-separator"> · </span><span id="uptime">—</span></p>
+      </div>
+      <div class="header-actions">
+        <button class="quiet" id="view-toggle" aria-pressed="false">Compact view</button>
+        <div class="status disconnected" id="status-pill"><span class="dot"></span><strong id="status">Connecting</strong></div>
+      </div>
+    </header>
+
+    <div class="controls" aria-label="Worker controls">
+      <button class="primary" id="lifecycle-button" disabled>Start contributing</button>
+      <button id="pause-button" disabled>Pause</button>
+      <span id="maintenance-controls"><button class="warn" id="maintenance-button" disabled>Turn maintenance on</button></span>
+    </div>
+    <p id="action-notice" aria-live="polite"></p>
+
+    <div class="grid activity-metrics" aria-label="Headline statistics">
+      <article class="card"><div class="label">Active / queued</div><div class="value"><span id="active">0</span> / <span id="queued">0</span></div><div class="detail">image jobs</div></article>
+      <article class="card"><div class="label">Completed</div><div class="value" id="submitted">0</div><div class="detail"><span id="faulted">0</span> faulted</div></article>
+      <article class="card"><div class="label">Kudos / hour</div><div class="value" id="kudos-rate">—</div><div class="detail"><span id="kudos-session">—</span> this session</div></article>
+      <article class="card"><div class="label">GPU duty</div><div class="value" id="gpu-duty">—</div><div class="detail" id="freshness">No data yet</div></article>
+    </div>
+
+    <div class="body-grid" id="dashboard-body">
+      <section class="card wide core-insight">
+        <h2>At a glance</h2>
+        <p class="insight" id="insight">Connecting to the worker host…</p>
+      </section>
+      <section class="card core-pipeline">
+        <h2>Pipeline <span id="pipe-in-hand" class="label"></span></h2>
+        <div class="pipeline">
+          <div class="stage"><b id="pipe-queue">0</b><span>Queue</span></div>
+          <div class="stage"><b id="pipe-active">0</b><span>Inference</span></div>
+          <div class="stage"><b id="pipe-post">0</b><span>Post</span></div>
+          <div class="stage"><b id="pipe-safety">0</b><span>Safety</span></div>
+          <div class="stage"><b id="pipe-submit">0</b><span>Submit</span></div>
+        </div>
+      </section>
+      <section class="card secondary">
+        <h2>Session</h2>
+        <div class="facts">
+          <div class="fact"><span class="label">Requests received</span><b id="jobs-popped">0</b></div>
+          <div class="fact"><span class="label">Slowdowns</span><b id="slowdowns">0</b></div>
+          <div class="fact"><span class="label">Recoveries</span><b id="recoveries">0</b></div>
+          <div class="fact"><span class="label">Time without requests</span><b id="no-work">0s</b></div>
+          <div class="fact"><span class="label">Paused here</span><b id="local-pause">Off</b></div>
+          <div class="fact"><span class="label">Maintenance on the horde</span><b id="horde-maintenance">Off</b></div>
+        </div>
+      </section>
+      <section class="card jobs-panel">
+        <h2>Active work · <span id="active-job-count">0</span></h2>
+        <div class="row-list" id="active-jobs"><p class="empty">No active jobs.</p></div>
+      </section>
+      <section class="card process-panel">
+        <h2>Processes · <span id="process-count">0/0 alive</span></h2>
+        <div class="row-list" id="processes"><p class="empty">Waiting for process state.</p></div>
+      </section>
+      <section class="card secondary" id="alchemy-section" hidden>
+        <h2>Alchemy</h2>
+        <div class="facts">
+          <div class="fact"><span class="label">Pending</span><b id="alchemy-pending">0</b></div>
+          <div class="fact"><span class="label">Active</span><b id="alchemy-active">0</b></div>
+          <div class="fact"><span class="label">Submitting</span><b id="alchemy-submitting">0</b></div>
+          <div class="fact"><span class="label">Completed / faulted</span><b><span id="alchemy-done">0</span> / <span id="alchemy-faulted">0</span></b></div>
+        </div>
+      </section>
+      <section class="card secondary" id="text-section" hidden>
+        <h2>Text generation</h2>
+        <div class="facts">
+          <div class="fact"><span class="label">Backend</span><b id="text-backend">Not ready</b></div>
+          <div class="fact"><span class="label">Model</span><b id="text-model">-</b></div>
+          <div class="fact"><span class="label">In progress</span><b id="text-in-flight">0</b></div>
+          <div class="fact"><span class="label">Completed / faulted</span><b><span id="text-done">0</span> / <span id="text-faulted">0</span></b></div>
+          <div class="fact"><span class="label">Token rate</span><b id="text-rate">not reported</b></div>
+        </div>
+      </section>
+      <section class="card wide secondary" id="recent-section">
+        <h2>Recent · <span id="recent-event-count">0</span></h2>
+        <div class="row-list" id="recent-events"><p class="empty">Nothing has happened yet.</p></div>
+      </section>
+      <section class="card secondary">
+        <h2>Active models</h2>
+        <div class="models" id="models"><span class="detail">No active models.</span></div>
+      </section>
+      <section class="card wide secondary">
+        <h2>Horde messages</h2>
+        <ul class="messages" id="messages"></ul>
+      </section>
+    </div>
+
+</div>
+{% endblock %}

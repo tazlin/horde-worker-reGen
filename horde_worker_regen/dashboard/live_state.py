@@ -1,24 +1,15 @@
-"""Minimal browser-native overview backed by the worker-host supervisor protocol.
-
-The native page is deliberately a small companion to the Textual dashboard, not a second implementation
-of it. One :class:`AttachedWorkerSupervisor` consumes the existing length-prefixed JSON protocol and this
-module projects its latest typed snapshot into a stable, intentionally narrow HTTP response. The browser
-polls that response and posts a short allow-listed action name; it never reaches the worker-host socket
-directly.
-"""
+"""Browser-facing projection of the worker's live state, and the worker controls shared by every page."""
 
 from __future__ import annotations
 
 import enum
-import functools
 import time
-from collections.abc import AsyncIterator, Sequence
-from pathlib import Path
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
-from aiohttp import web
 from pydantic import BaseModel, Field
 
+from horde_worker_regen.dashboard.pages import PAGES, Page
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     ProcessSnapshot,
     WorkerStateSnapshot,
@@ -26,14 +17,10 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     WorkLedgerStage,
 )
 from horde_worker_regen.process_management.scheduling.workload_kind import WorkloadKind
-from horde_worker_regen.tui.attach import AttachedWorkerSupervisor
+from horde_worker_regen.tui import health
 from horde_worker_regen.tui.formatters import WORKLOAD_LABELS
 from horde_worker_regen.tui.widgets.simple import event_sentence
 from horde_worker_regen.tui.worker_launcher import SupervisorStatus
-
-NATIVE_DASHBOARD_PATH = "/native"
-NATIVE_STATE_PATH = "/native/api/state"
-NATIVE_ACTION_PATH = "/native/api/action"
 
 
 class NativeDashboardAction(enum.StrEnum):
@@ -47,11 +34,26 @@ class NativeDashboardAction(enum.StrEnum):
     MAINTENANCE_OFF = "maintenance_off"
 
 
+STAGE_LABELS: dict[WorkLedgerStage, str] = {
+    WorkLedgerStage.QUEUED: "waiting its turn",
+    WorkLedgerStage.PREPARING: "getting ready",
+    WorkLedgerStage.INFERENCE: "generating",
+    WorkLedgerStage.POST_PROCESSING: "finishing",
+    WorkLedgerStage.SAFETY: "being checked",
+    WorkLedgerStage.SUBMIT: "being delivered",
+    WorkLedgerStage.COMPLETED: "done",
+    WorkLedgerStage.FAULTED: "failed",
+}
+"""The words shown on Home for each request stage. Activity shows the stage names used by operators."""
+
+
 class NativeJobState(BaseModel):
     """Selected progress facts for one active work-ledger entry."""
 
     job_id: str
     stage: str
+    stage_label: str = ""
+    """The stage in plain words, from ``STAGE_LABELS``."""
     workload: str = WorkloadKind.IMAGE_GENERATION.value
     """The ``WorkloadKind`` value this row's work belongs to."""
     model: str | None = None
@@ -254,19 +256,17 @@ def _active_job_states(snapshot: WorkerStateSnapshot) -> list[NativeJobState]:
         if entry.stage not in active_stages:
             continue
         process = process_by_job.get(entry.job_id)
-        current = (
-            entry.progress_current
-            if entry.progress_current is not None
-            else getattr(process, "last_current_step", None)
-        )
-        total = (
-            entry.progress_total if entry.progress_total is not None else getattr(process, "last_total_steps", None)
-        )
-        reported_percent = getattr(process, "last_heartbeat_percent_complete", None)
+        current, total = entry.progress_current, entry.progress_total
+        reported_percent = None
+        if process is not None:
+            current = current if current is not None else process.last_current_step
+            total = total if total is not None else process.last_total_steps
+            reported_percent = process.last_heartbeat_percent_complete
         jobs.append(
             NativeJobState(
                 job_id=entry.job_id,
                 stage=entry.stage.value,
+                stage_label=STAGE_LABELS[entry.stage],
                 workload=entry.workload.value,
                 model=entry.model,
                 process_id=entry.process_id,
@@ -488,71 +488,72 @@ def _native_horde_workers(snapshot: WorkerStateSnapshot) -> list[NativeHordeWork
     return rows
 
 
-@functools.lru_cache(maxsize=1)
-def load_native_dashboard_html() -> str:
-    """Load and cache the package-owned dependency-free native page."""
-    return (Path(__file__).with_name("templates") / "native_dashboard.html").read_text(encoding="utf-8")
+def _next_step(snapshot: WorkerStateSnapshot, report: health.HealthReport) -> tuple[str, Page, str] | None:
+    """Choose the one page most likely to help, as a link label, the page and an optional query string."""
+    downloads = snapshot.downloads
+    phase = health.WorkerPhase
+    if report.phase in (phase.MAINTENANCE, phase.PAUSED):
+        return ("See why the worker is not taking requests", Page.CONTROL, "")
+    if report.phase in (phase.DEGRADED, phase.UNRESPONSIVE, phase.DISCONNECTED):
+        return ("See what went wrong", Page.DIAGNOSTICS, "")
+    if downloads and (downloads.paused or downloads.failures or downloads.error_message):
+        return ("Check the interrupted downloads", Page.DOWNLOADS, "")
+    if report.phase in (phase.READY, phase.IDLE) and not snapshot.jobs_in_hand:
+        if snapshot.last_pop_no_jobs_available and snapshot.config.dreamer:
+            return ("Review the models you offer", Page.SETTINGS, "?key=models_to_load")
+        if report.phase is phase.IDLE:
+            return ("See what might be holding up requests", Page.INSIGHTS, "")
+    return None
 
 
-class NativeDashboardWeb:
-    """Register and own the native page's aiohttp routes and supervisor attachment."""
+def contribution_summary(
+    snapshot: WorkerStateSnapshot,
+    report: health.HealthReport,
+    can_open: Callable[[Page], bool],
+) -> dict[str, object]:
+    """Project the volunteer-facing totals, downloads and next step from the snapshot and the health report.
 
-    def __init__(self, host_address: tuple[str, int]) -> None:
-        """Store the loopback worker-host address; attachment begins with aiohttp startup."""
-        self._host_address = host_address
-        self._supervisor: AttachedWorkerSupervisor | None = None
-        self._bridge: NativeDashboardBridge | None = None
+    Args:
+        snapshot: The worker's latest state.
+        report: The health report derived from that state.
+        can_open: Whether this dashboard may open a page for the attached host. The next step is left out
+            when its page cannot be opened.
+    """
+    config = snapshot.config
+    downloads = snapshot.downloads
+    step = _next_step(snapshot, report)
+    next_step = (step[0], PAGES[step[1]].path + step[2]) if step is not None and can_open(step[1]) else None
 
-    def register(self, app: web.Application) -> None:
-        """Add the native page/state/action routes and their paired attach-client cleanup context."""
-        app.router.add_get(NATIVE_DASHBOARD_PATH, self.handle_page)
-        app.router.add_get(NATIVE_STATE_PATH, self.handle_state)
-        app.router.add_post(NATIVE_ACTION_PATH, self.handle_action)
-        app.cleanup_ctx.append(self._supervisor_context)
-
-    async def _supervisor_context(self, _app: web.Application) -> AsyncIterator[None]:
-        """Own exactly one attach client for the aiohttp application's lifetime."""
-        supervisor = AttachedWorkerSupervisor(self._host_address)
-        self._supervisor = supervisor
-        self._bridge = NativeDashboardBridge(supervisor)
-        try:
-            yield
-        finally:
-            self._bridge = None
-            self._supervisor = None
-            supervisor.close()
-
-    async def handle_page(self, _request: web.Request) -> web.Response:
-        """Serve the static native overview page."""
-        return web.Response(
-            text=load_native_dashboard_html(),
-            content_type="text/html",
-            charset="utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def handle_state(self, _request: web.Request) -> web.Response:
-        """Return the newest selected supervisor facts, never the full snapshot/config payload."""
-        if self._bridge is None:
-            raise web.HTTPServiceUnavailable(text="Native dashboard is still attaching.")
-        return web.json_response(
-            self._bridge.state().model_dump(mode="json"),
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def handle_action(self, request: web.Request) -> web.Response:
-        """Validate and dispatch one same-origin JSON control action."""
-        if self._bridge is None:
-            raise web.HTTPServiceUnavailable(text="Native dashboard is still attaching.")
-        if request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType(text="Actions require application/json.")
-        try:
-            payload = await request.json()
-            raw_action = payload.get("action") if isinstance(payload, dict) else None
-            raw_workload = payload.get("workload") if isinstance(payload, dict) else None
-            action = NativeDashboardAction(raw_action)
-            workload = None if raw_workload is None else WorkloadKind(raw_workload)
-        except (ValueError, TypeError):
-            raise web.HTTPBadRequest(text="Unknown native dashboard action.") from None
-        result = self._bridge.perform(action, workload)
-        return web.json_response(result.model_dump(mode="json"), status=202 if result.accepted else 503)
+    result: dict[str, object] = {
+        "completed": sum(row.completed for row in snapshot.workload_totals.values()),
+        "next_step": next_step,
+        "seconds_since_request": snapshot.seconds_since_last_pop,
+        "contributions": [
+            {"label": WORKLOAD_LABELS.get(kind, kind.value), "completed": row.completed, "kudos": row.kudos}
+            for kind, row in snapshot.workload_totals.items()
+        ],
+        "model_count": config.num_models if config.dreamer else None,
+        "text_starting": config.scribe and not snapshot.text_backend_ready,
+        "download_queue": len(downloads.pending) if downloads else 0,
+        "checks": [
+            {"name": check.name, "detail": check.detail}
+            for check in report.checks
+            if check.status >= health.HealthStatus.WARN
+        ][:3],
+    }
+    if downloads:
+        active = downloads.active or ([downloads.current] if downloads.current else [])
+        result["transfers"] = [
+            {
+                "name": item.model_name,
+                "percent": item.percent,
+                "bytes": item.downloaded_bytes,
+                "size": item.total_bytes,
+                "speed": item.speed_bps,
+                "eta": item.eta_seconds,
+            }
+            for item in active
+        ]
+        result["downloads_paused"] = downloads.paused
+        result["downloads_failed"] = len(downloads.failures)
+    return result

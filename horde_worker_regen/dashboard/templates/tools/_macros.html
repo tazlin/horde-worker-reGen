@@ -1,0 +1,37 @@
+{# Shared pieces of the tool pages.
+
+   table: one card holding a table. ``columns`` is a list of (heading, attribute, kind) rows. ``kind`` picks
+   how a value is worded: "state" for a process state, "words" for an identifier, "mb" for megabytes,
+   "seconds" for a duration, and "" for the value as it is. A missing value is a dash. #}
+{% macro cell(value, kind) -%}
+{%- if value is undefined or value is none or value == "" -%}—
+{%- elif kind == "state" -%}{{ value | label_state }}
+{%- elif kind == "words" -%}{{ value | humanize }}
+{%- elif kind == "mb" -%}{{ value | megabytes }}
+{%- elif kind == "seconds" -%}{{ value | duration }}
+{%- elif value is boolean -%}{{ "Yes" if value else "No" }}
+{%- elif value is float -%}{{ value | round(2) }}
+{%- elif value is iterable and value is not string -%}{{ value | join(", ") or "—" }}
+{%- else -%}{{ value }}
+{%- endif -%}
+{%- endmacro %}
+
+{% macro table(heading, rows, columns, note="") %}
+{% if rows %}
+<section class="card">
+  <h2>{{ heading }}</h2>
+  {% if note %}<p class="muted">{{ note }}</p>{% endif %}
+  <div class="scroll"><table>
+    <thead><tr>{% for label, _key, _kind in columns %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for item in rows %}<tr>
+      {% for _label, key, kind in columns %}<td>{{ cell(item[key], kind) }}</td>{% endfor %}
+    </tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+{% endmacro %}
+
+{# A button that sends one operator command for this page through operations.js. #}
+{% macro command(action, label, disabled=false, primary=false) -%}
+<button type="button" data-command="{{ action }}"{% if primary %} class="primary"{% endif %}{% if disabled %} disabled{% endif %}>{{ label }}</button>
+{%- endmacro %}

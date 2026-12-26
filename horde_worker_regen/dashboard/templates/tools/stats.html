@@ -1,0 +1,94 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import table, command %}
+{% set follow = "on" if not data.history else "" %}
+{% block tools %}
+{% if data.files and not demo %}
+  {% if data.history %}<a class="button" href="{{ page.path }}">This session</a>
+  {% else %}<a class="button" href="?history=1">Earlier sessions</a>{% endif %}
+{% endif %}
+{% endblock %}
+{% block readings %}
+{% if data.history %}
+  {% set history = data.history %}
+  <section class="card stack">
+    <h2>Earlier sessions</h2>
+    {% if history.sessions %}
+    <p>Choose one session, or two to compare. A session is only kept while “Keep statistics on disk” is on, so older ones may be incomplete.</p>
+    <form method="get" class="row">
+      <input type="hidden" name="history" value="1">
+      <label>Session
+        <select name="session">{% for key in history.sessions %}<option {% if key == history.chosen %}selected{% endif %}>{{ key }}</option>{% endfor %}</select>
+      </label>
+      <label>Compare with
+        <select name="compare"><option value="">Nothing</option>{% for key in history.sessions %}<option {% if key == history.reference %}selected{% endif %}>{{ key }}</option>{% endfor %}</select>
+      </label>
+      <button class="primary" type="submit">Show</button>
+    </form>
+    {% else %}
+    <p>No sessions have been kept yet. Turn on “Keep statistics on disk” while the worker runs to record them.</p>
+    <a href="{{ pages['settings'].path }}?key=stats_export_enabled">Find that setting</a>
+    {% endif %}
+  </section>
+  {% if history.values_by_metric %}
+  <section class="card stack">
+    <h2>What was recorded</h2>
+    <div class="scroll"><table class="comparison">
+      <thead><tr><th>Measurement</th><th>{{ history.chosen }}</th>{% if history.reference %}<th>{{ history.reference }}</th><th>Difference</th>{% endif %}</tr></thead>
+      <tbody>{% for item in history.values_by_metric %}
+      <tr>
+        <th scope="row">{{ item.label }}</th>
+        {% set maximum = [item.now or 0, item.previous or 0, 1] | max %}
+        {% for measurement in ([item.now, item.previous] if history.reference else [item.now]) %}
+          <td>{% if measurement is none %}—{% else %}{{ measurement | round(2) }}
+            {% if history.reference %}<progress max="{{ maximum }}" value="{{ measurement }}" aria-label="{{ item.label }} · {{ history.chosen if loop.first else history.reference }}"></progress>{% endif %}
+          {% endif %}</td>
+        {% endfor %}
+        {% if history.reference %}<td>{{ (("+" if item.difference > 0 else "") ~ item.difference | round(2)) if item.difference is not none else "—" }}</td>{% endif %}
+      </tr>
+      {% endfor %}</tbody>
+    </table></div>
+    <p class="muted">Sessions differ in length, in what was requested and in how busy the horde was, so these figures record the work and do not rank the sessions. A dash means the measurement was not recorded.</p>
+  </section>
+  {% endif %}
+{% else %}
+<section class="card">
+  <div class="row">
+    <h2>Over time</h2>
+    {% for span in data.trends.windows %}
+      <a href="?window={{ span }}" {% if span == data.trends.window %}aria-current="page"{% endif %}>{{ "Whole session" if span == "all" else span }}</a>
+    {% endfor %}
+  </div>
+  <p class="muted">{{ "The whole session" if data.trends.window == "all" else "The last " ~ data.trends.window }}, split into 48 equal slices with the newest on the right. An empty slice can mean that the worker did not measure anything then.</p>
+  <div class="grid">
+  {% for chart in data.trends.charts %}
+    <div>
+      <h3>{{ chart.heading }}</h3>
+      <p>{{ (chart.value | round(1) | string) ~ " " ~ chart.units if chart.value is not none else "Not measured yet" }}</p>
+      <svg role="img" aria-label="{{ chart.heading }} over time. The highest slice is {{ chart.peak | round(1) }}." viewBox="0 0 240 70" width="100%" fill="currentColor">
+        {% for bar in chart.bars %}
+          {% set height = bar * 66 / chart.peak if chart.peak else 0 %}
+          <rect x="{{ loop.index0 * 5 }}" y="{{ 68 - height }}" width="4" height="{{ height }}" rx="1"><title>{{ bar | round(2) }}</title></rect>
+        {% endfor %}
+        <path d="M0 69H240" stroke="currentColor" opacity=".35"/>
+      </svg>
+      <details><summary>The numbers</summary><p>{{ chart.bars | map("round", 2) | join(" · ") }}</p></details>
+    </div>
+  {% else %}<p>Charts appear once the worker has recorded two readings.</p>{% endfor %}
+  </div>
+</section>
+<section class="card stack">
+  <h2>This session</h2>
+  {% for kind, totals in data.totals.items() %}<p>{{ kind }} · {{ totals.completed }} completed · {{ totals.faulted }} failed · {{ totals.kudos | round(1) }} kudos</p>
+  {% else %}<p>Nothing completed yet.</p>{% endfor %}
+  {% if not demo %}
+  <p class="muted">{{ "Statistics are being kept on disk" if data.export else "Statistics are not being kept on disk" }} · {{ data.size }} used{% if data.warnings %} · that is a lot, so check your free space{% endif %}</p>
+  <div class="row">{{ command("export_off" if data.export else "export_on", "Stop keeping statistics" if data.export else "Keep statistics on disk", not data.running) }}</div>
+  {% endif %}
+</section>
+{% set rollup_columns = [("Name", "model", ""), ("Family", "baseline", "words"), ("Requests", "jobs", ""), ("Failed", "faulted_jobs", ""), ("Kudos", "kudos", ""), ("Generating", "sampling_seconds", "seconds"), ("Start to finish", "e2e_seconds", "seconds"), ("Most memory", "vram_high_water_mb", "mb")] %}
+{% for heading, records in data.rollups.items() %}
+  {{ table(heading, records, rollup_columns) }}
+{% endfor %}
+{{ table("Earnings by graphics card", data.earnings, [("Card", "device_index", ""), ("Model", "model", ""), ("Requests", "jobs", ""), ("Card time", "attributed_card_seconds", "seconds"), ("Kudos per second", "model_kudos_per_second", ""), ("Compared with others", "verdict", "words")]) }}
+{% endif %}
+{% endblock %}

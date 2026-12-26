@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{# The frame of a tool page. A page fills three blocks:
+   tools     links or buttons beside the heading
+   controls  forms that must keep their state, so a live update does not replace them
+   readings  the values a live update replaces
+   Set ``follow`` to "on" or "off" to offer live updates, starting in that state. #}
+{% block scripts %}
+<link rel="stylesheet" href="/native/assets/monitoring.css">
+<script src="/native/assets/operations.js" defer></script>
+{% endblock %}
+{% block content %}
+<div class="stack" id="operator" data-page="{{ name }}">
+  <header class="page-head">
+    <div>
+      <h1>{{ page.title }}</h1>
+      <p class="muted">{{ page.summary }}</p>
+    </div>
+    <div class="row page-tools">
+      <span class="muted" id="worker-status">{{ "Not connected" if data.status == "disconnected" else "Worker " ~ data.status }}</span>
+      {% block tools %}{% endblock %}
+      {% if follow %}
+      <label class="row follow"><input id="follow" type="checkbox" {% if follow == "on" %}checked{% endif %}> Keep up to date</label>
+      <label class="row follow">every <select id="interval" aria-label="Update interval">{% for seconds in [3, 10, 30, 60] %}<option value="{{ seconds }}">{{ seconds }} seconds</option>{% endfor %}</select></label>
+      {% endif %}
+      <a class="button" href="">Refresh</a>
+    </div>
+  </header>
+  {% block controls %}{% endblock %}
+  <div class="stack" id="readings">
+    {% if data.waiting %}
+    <p class="notice">{{ "The worker has not sent any readings yet." if data.running else "This page fills in while the worker runs." }} <a href="/native">Go to Home</a></p>
+    {% else %}
+    {% block readings %}{% endblock %}
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

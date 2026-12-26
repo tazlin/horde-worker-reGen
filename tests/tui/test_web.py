@@ -9,12 +9,19 @@ from pathlib import Path
 
 import pytest
 import textual_serve.server
+from aiohttp.test_utils import TestClient, TestServer
 from textual import events
 from textual._xterm_parser import XTermParser
 
+from horde_worker_regen.app_state import AppStateStore
+from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerFatalConfigError
+from horde_worker_regen.run_worker import WorkerLaunchOptions
 from horde_worker_regen.tui import socket_protocol as sp
 from horde_worker_regen.tui import web
+from horde_worker_regen.tui.attach import AttachedWorkerSupervisor
 from horde_worker_regen.tui.web import _rewrite_page_origin
+from horde_worker_regen.tui.worker_host import WorkerHost
+from horde_worker_regen.tui.worker_launcher import WorkerProcessMode, WorkerSupervisor
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +44,71 @@ def test_served_command_attaches_to_host() -> None:
     assert command.startswith(f'"{sys.executable}" -m horde_worker_regen.tui.app ')
     assert "--attach 127.0.0.1:7717" in command
     assert "--process-mode fake" in command
+
+
+def test_local_auto_start_runs_once_on_launch_and_never_when_switching_views() -> None:
+    """Opening another dashboard must leave a deliberately stopped worker stopped."""
+    args = web._parse_args(["--dashboard", "native", "--process-mode", "fake"])
+    assert not web._host_auto_start(args, local=True)
+    AppStateStore().set_auto_start_worker(True)
+    assert web._host_auto_start(args, local=True)
+    assert "--host-manages-auto-start" in web._build_served_command(args, 7717, remote_exposed=False)
+    assert not web._host_auto_start(web._parse_args([]), local=True)  # Missing real worker configuration
+    assert not web._host_auto_start(args, local=False)
+    args.no_browser = True
+    assert not web._host_auto_start(args, local=True)
+
+
+@pytest.mark.parametrize("dashboard", [None, "native", "textual"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.0.2.1"])
+async def test_tray_redirect_uses_launch_override_before_preference(dashboard: str | None, host: str) -> None:
+    """The stored preference applies immediately and explicit launch overrides never rewrite it."""
+    server = web._build_server(
+        "ignored",
+        host=host,
+        port=8000,
+        title="Test",
+        host_address=("127.0.0.1", 0),
+        session_processes=web._DashboardSessionProcesses(),
+        dashboard=dashboard,
+    )
+    async with TestClient(TestServer(await server._make_app())) as client:
+        response = await client.get("/open", allow_redirects=False)
+        assert response.headers["Location"] == ("/native" if dashboard == "native" else "/")
+        AppStateStore().set_browser_dashboard("native")
+        response = await client.get("/open", allow_redirects=False)
+        assert response.headers["Location"] == ("/" if dashboard == "textual" else "/native")
+        assert AppStateStore().load().browser_dashboard == "native"
+
+
+def test_host_config_identity_and_fatal_error_survive_attach(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An old host, file mismatch, fake worker or environment source must never authorize native edits."""
+    monkeypatch.setattr(AttachedWorkerSupervisor, "_read_loop", lambda self: None)
+    monkeypatch.setattr(AttachedWorkerSupervisor, "connected", property(lambda self: True))
+    client = AttachedWorkerSupervisor(("127.0.0.1", 0))
+    path = Path("bridgeData.yaml")
+    supervisor = WorkerSupervisor(WorkerLaunchOptions())
+    supervisor.last_fatal_error = WorkerFatalConfigError(title="Worker name problem", detail="Name in use.")
+    host = WorkerHost(supervisor)
+    frame = host._status_message()
+    client._apply(frame)
+    assert client.can_edit_config(path)
+    assert not client.can_edit_config(Path("different.yaml"))
+    assert client.last_fatal_error == supervisor.last_fatal_error
+    client._mark_disconnected()
+    assert not client.can_edit_config(path)
+    assert client.last_fatal_error is None
+    frame.pop("protocol_version")
+    frame.pop("fatal_error")
+    client._apply(frame)
+    assert not client.can_edit_config(path)
+    assert client.last_fatal_error is None
+    for other in (
+        WorkerSupervisor(WorkerLaunchOptions(load_config_from_env_vars=True)),
+        WorkerSupervisor(WorkerLaunchOptions(), mode=WorkerProcessMode.FAKE),
+    ):
+        client._apply(WorkerHost(other)._status_message())
+        assert not client.can_edit_config(path)
 
 
 def test_served_command_forwards_config() -> None:
@@ -115,6 +187,7 @@ def test_mobile_fit_injects_viewport_and_font_sizing_into_the_served_page() -> N
     rewritten = web._inject_mobile_fit(template.read_text(encoding="utf-8"))
 
     assert 'name="viewport"' in rewritten
+    assert 'href="/native"' in rewritten
     assert rewritten.index('name="viewport"') < rewritten.index("</head>")
     # The script must land before the page's own window.onload handler builds the terminal from it.
     assert "dataset.fontSize" in rewritten

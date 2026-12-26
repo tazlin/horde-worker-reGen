@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block scripts %}
+{% if name == "settings" %}
+<link rel="stylesheet" href="/native/assets/settings.css">
+<script src="/native/assets/settings.js" defer></script>
+{% endif %}
+{% if name == "setup" %}<script src="/native/assets/setup.js" defer></script>{% endif %}
+<script src="/native/assets/form.js" defer></script><script src="/native/assets/custom.js" defer></script>{% endblock %}
+{% block content %}
+{% if name=='setup' %}
+<section class="stack" id="welcome">
+  <span class="eyebrow">Welcome to the AI Horde</span>
+  <h1>Share your computer’s spare time</h1>
+  <p>The AI Horde is a volunteer network. People ask it for images and text, and computers like yours do the work. In return you earn kudos, which move your requests up the queue.</p>
+  <ul class="needs">
+    <li><strong>A free AI Horde account.</strong> You need its API key, and setup shows you where to get one.</li>
+    <li><strong>Disk space for models.</strong> Setup shows how much each choice needs before you commit.</li>
+    <li><strong>About five minutes.</strong> The first download afterwards takes longer and does not need your attention.</li>
+  </ul>
+  <p class="muted">Contributing uses electricity, memory, internet bandwidth and storage. You choose what runs, and you can pause or stop at any time.</p>
+  <div class="row"><button class="primary" id="begin" disabled>Get started →</button><a href="/native?view=home">Not now</a></div>
+</section>
+{% else %}
+<div class="row between settings-title">
+  <h1>{{ page.title }}</h1>
+  <div class="row">
+    <label class="row key-toggle"><input id="show-keys" type="checkbox">Show configuration keys</label>
+    <a href="{{ pages['setup'].path }}">Guided setup</a>
+    <a href="{{ pages['history'].path }}" data-page="history"{% if not can_open(pages['history'].page) %} hidden{% endif %}>Earlier settings</a>
+    <button type="button" id="hardware" disabled>Hardware presets</button>
+  </div>
+</div>
+{% endif %}
+<p id="loading" role="status">Checking available options and model sizes…</p>
+<form id="editor" class="stack" autocomplete="off" hidden novalidate>
+{% if name=='setup' %}
+  <ol id="steps" aria-label="Setup steps"></ol>
+  <section class="step stack">
+    <h2 tabindex="-1">How would you like to help?</h2>
+    <p id="recommendation"></p>
+    <div class="grid" id="roles"></div>
+    <div id="sharing" class="notice" hidden>Generating images and text on the same graphics card is experimental, because both need room on it at once. Starting with one of them is the safer choice.</div>
+  </section>
+  <section class="step stack">
+    <h2 tabindex="-1">Choose what to offer</h2>
+    <div data-role="dreamer" class="stack">
+      <h3>Image models</h3>
+      <p>Each preset is a set of models and the kinds of request to accept. A preset replaces this worker's current image models. You can fine-tune the list later in Settings.</p>
+      <div class="grid" id="presets"></div>
+      <div class="card stack" id="token"></div>
+    </div>
+    <div data-role="alchemist" class="card stack" id="alchemy"><h3>Image processing</h3></div>
+    <div data-role="scribe" class="card stack" id="text">
+      <h3>Text generation · beta</h3>
+      <p>The worker downloads the language model you choose, along with koboldcpp, the program that runs it.</p>
+      <div id="text-model"></div>
+      <p id="model-note" class="muted"></p>
+      <details><summary>Advanced</summary><div class="stack" id="text-advanced"></div></details>
+    </div>
+    <div class="card stack" id="content"><h3>Adult content</h3></div>
+  </section>
+  <section class="step stack">
+    {% if demo %}
+    <h2 tabindex="-1">Name your practice workers</h2>
+    <p>Practice mode supplies a sample account. Change the names if you like. Practice mode does not register anything with the AI Horde.</p>
+    {% else %}
+    <h2 tabindex="-1">Connect your account</h2>
+    <p>No account yet? <a href="https://aihorde.net/register" rel="noopener noreferrer" target="_blank">Register on the AI Horde ↗</a>. It is free and takes about a minute. Copy the API key it gives you and paste it here.</p>
+    {% endif %}
+    <div class="card stack" id="identity"></div>
+    {% if not demo %}<p class="muted">Worker names are public and each one must be different. Leave out anything personal.</p>{% endif %}
+  </section>
+{% else %}
+  <div class="workspace">
+    <aside aria-label="Settings navigation" class="directory">
+      <label class="search-box">Find a setting
+        <input type="search" id="search" placeholder="Search all categories" autocomplete="off">
+      </label>
+      <label class="level">Detail level<select id="depth"><option>Simple</option><option>Advanced</option><option>Developer</option></select></label>
+      <label class="level">Show<select id="filter">
+        <option value="all">All settings</option>
+        <option value="favorites">Favorites</option>
+        <option value="modified">Non-default</option>
+        <option value="restart">Needs restart</option>
+        <option value="different">Differs from live</option>
+      </select></label>
+      <div id="categories" role="group" aria-label="Categories"></div>
+      <label class="mobile-category">Category<select id="category"><option value="" hidden></option></select></label>
+    </aside>
+    <div id="settings-content">
+      <div class="row between category-title">
+        <h2 id="category-title" tabindex="-1"></h2>
+        <label class="row key-toggle"><input id="show-defaults" type="checkbox">Show defaults</label>
+        <div class="row" id="model-actions" hidden>
+          <button type="button" id="models">Choose image models</button>
+          <button type="button" id="custom">Add custom model</button>
+        </div>
+      </div>
+      <p class="muted" id="matches" role="status"></p>
+      <div id="conflict" class="notice" role="alert" hidden>
+        Another editor saved changes. Compare with the latest settings before saving.
+        <button type="button" id="rebase">Compare edits</button>
+      </div>
+      <div id="validation" class="row" role="status" hidden></div>
+      <div id="fields"></div>
+    </div>
+  </div>
+{% endif %}
+  <div class="actions">
+    {% if name=='setup' %}
+    <button type="button" id="back">Back</button>
+    {% else %}
+    <div class="row edit-state">
+      <span id="change-count" role="status">No unsaved changes</span>
+      <button type="button" id="changed" aria-pressed="false" hidden>Show changes</button>
+    </div>
+    <button type="button" id="back">Reload from disk</button>
+    {% endif %}
+    <button type="submit" id="next" class="primary">{{ 'Continue' if name=='setup' else 'Review changes' }}</button>
+  </div>
+</form>
+<dialog aria-labelledby="review-title" id="review">
+  <div class="stack">
+    <h2 id="review-title">{{ 'Here is your setup' if name=='setup' else 'Review changes' }}</h2>
+    <div id="summary" class="stack"></div>
+    {% if name=='setup' %}
+    {% if demo %}<p class="muted">Save and simulate starts sample jobs and does not download anything.</p>
+    {% else %}<p class="muted">Starting now begins the downloads, which can take an hour or more the first time. You can close this tab while they run. Keep the launcher window open.</p>{% endif %}
+    {% endif %}
+    <div class="error" id="save-error" hidden></div>
+    <div class="row">
+      <button id="save" class="primary">{{ 'Save and simulate' if demo and name=='setup' else 'Save and start contributing' if name=='setup' else 'Save changes' }}</button>
+      {% if name=='setup' %}<button id="later">Save, start later</button>{% endif %}
+      {% if name=='settings' %}
+      <button id="save-apply" hidden>Save and reload</button>
+      {% endif %}
+      <button id="cancel">Change something</button>
+    </div>
+  </div>
+</dialog>
+<dialog aria-label="Choose settings" id="picker"><div class="stack" id="options"></div></dialog>
+{% endblock %}

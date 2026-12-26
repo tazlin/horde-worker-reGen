@@ -133,22 +133,25 @@ graphical display, the launcher falls back to the in-terminal UI automatically.
 
 ## `horde-worker-web` (served dashboard / host control)
 
-Serves the browser dashboard, spawning a background worker host if one is not already running. The root URL
-serves the complete terminal dashboard; `/native` serves a dependency-free responsive overview with selected
-live/session stats and start, graceful-stop, pause/resume, and Horde-maintenance controls. The command also
-carries two control options that act on an already-running host and exit without starting anything:
+Serves both dashboards, spawning a background worker host if one is not already running. `/` is the
+terminal dashboard, `/native` is the browser dashboard, and `/open` redirects to the dashboard in the
+saved choice. A new install has the browser dashboard saved as its choice, and an install
+without a saved choice opens the terminal dashboard. Change the choice at the foot of any browser
+dashboard page. The Windows tray's *Open dashboard* opens the same dashboard.
 
 | Flag | Meaning |
 |------|---------|
+| `--dashboard native`, `--dashboard textual` | Open the browser dashboard (`native`) or the terminal dashboard (`textual`) for this launch, whatever the saved choice. Both stay available at their own addresses. |
+| `--browser` | Use a normal browser tab instead of a dedicated app window. |
+| `--no-browser` | Serve without opening the browser. |
 | `--status` | Report whether a worker host is running here and whether its worker is working, then exit (non-zero when nothing is running). |
 | `--stop` | Ask a running host to drain in-flight jobs and stop the worker and host cleanly, then exit. |
 | `--host-port N` | Worker-host socket port the commands target. Without the flag, `$HORDE_WORKER_HOST_PORT` is used, then the default `7717`. |
 | `--host HOST`, `--port N` | Bind address/port of the web server itself. Each falls back to `$HORDE_WORKER_WEB_HOST` / `$HORDE_WORKER_WEB_PORT`, then `dashboard_web_host` / `dashboard_web_port` in `bridgeData.yaml`, then `127.0.0.1:8000`. |
 
-Binding anything but loopback serves an **unauthenticated** dashboard: anyone who can reach the port can
-start and stop the worker, change every setting, and read its logs. The launcher prints that warning and
-tells each dashboard session to withhold the API key and Civitai token fields, which is the only
-protection it adds. See
+The standard server's `--host` option exposes both dashboards **without authentication**. Anyone who
+can reach the port can start and stop the worker, change settings, replace credentials and read logs.
+The launcher does not open a browser on a network bind, so open the address yourself. See
 [What a network-bound dashboard exposes](../how-to/use-the-dashboard.md#what-a-network-bound-dashboard-exposes).
 
 On Windows the worker host also shows a **system-tray icon** while it runs, with *Open dashboard* and

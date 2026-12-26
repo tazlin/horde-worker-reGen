@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="/native/assets/help.js" defer></script>{% endblock %}
+{% block content %}
+<div class="stack help">
+  <header class="page-head">
+    <div>
+      <h1>{{ page.title }}</h1>
+      <p class="muted">{{ page.summary }}</p>
+    </div>
+  </header>
+
+  <section class="card stack">
+    <h2>Common questions</h2>
+    <details>
+      <summary>Can I close this tab or window?</summary>
+      <p>Yes. The worker keeps running when you close the dashboard, and the dashboard shows the same worker when you open it again. Closing the launcher window is different, because that stops the worker. Press <strong>Stop worker</strong> first so that its current requests can finish.</p>
+      <p>On Windows the worker also puts an icon in the system tray, beside the clock. Its menu reopens the dashboard and stops the worker.</p>
+    </details>
+    <details>
+      <summary>The first start is taking a long time. Is it stuck?</summary>
+      <p>Probably not. A new worker downloads its models before it can serve, and those files are several gigabytes each. <a href="{{ pages['home'].path }}">Home</a> shows each file's progress. <a href="{{ pages['downloads'].path }}" data-page="downloads">Downloads</a> shows the whole queue and lets you limit the speed.</p>
+    </details>
+    <details>
+      <summary>My worker is running and nothing is happening.</summary>
+      <p>A worker only gets requests for the models that it offers, and demand changes through the day. Leaving it running is fine. If it stays quiet for hours, offer more of the popular models in <a href="{{ pages['settings'].path }}?key=models_to_load" data-page="settings">Settings</a>, or read the suggestions on <a href="{{ pages['insights'].path }}" data-page="insights">Insights</a>.</p>
+    </details>
+    <details>
+      <summary>I need my computer back for a while.</summary>
+      <p>Press <strong>Pause</strong> on Home. The worker finishes its current requests and does not take new ones until you press Resume. <a href="{{ pages['availability'].path }}" data-page="availability">Schedule</a> pauses it for a set time or during the same hours every day. <strong>Stop worker</strong> also frees the graphics card's memory, and starting again takes longer.</p>
+    </details>
+    <details>
+      <summary>How do I change what my worker offers?</summary>
+      <p><a href="{{ pages['settings'].path }}" data-page="settings">Settings</a> has every option, starting with the few that matter most. To choose again from the simple presets, stop the worker and run <a href="{{ pages['setup'].path }}" data-page="setup">guided setup</a>.</p>
+    </details>
+    <details>
+      <summary>Something went wrong. What do I do?</summary>
+      <p>Home shows what is wrong and links to the page that helps. <a href="{{ pages['diagnostics'].path }}" data-page="diagnostics">Diagnostics</a> reads the worker's logs and lists any known problems, each with what to do about it. If that does not settle it, ask for help below.</p>
+    </details>
+  </section>
+
+  <section class="card stack">
+    <h2>Words you will see</h2>
+    <dl class="explain">
+      <dt>Request</dt><dd>One piece of work somebody asked the AI Horde for: an image, a processed image or some text. Some pages call it a job.</dd>
+      <dt>Kudos</dt><dd>The horde's thanks for completed requests. Kudos move your requests up the queue when you use the horde yourself.</dd>
+      <dt>Model</dt><dd>A large file used to make one kind of image or text. Your worker can only serve requests for models that are already downloaded.</dd>
+      <dt>Worker name</dt><dd>The public name of your worker in the horde's list. Each kind of work has a separate name.</dd>
+      <dt>Pause</dt><dd>Stop taking new requests for now. The worker keeps running.</dd>
+      <dt>Maintenance mode</dt><dd>A flag stored on the horde. While it is on, the horde does not send your worker any requests. Pause exists only on this computer.</dd>
+      <dt>Graphics card memory</dt><dd>Also called VRAM. It limits how large a model your worker can load and how many requests it can run together.</dd>
+    </dl>
+  </section>
+
+  <section class="card stack" id="support">
+    <h2>Ask for help</h2>
+    <p>Volunteers answer questions in <a href="https://discord.com/channels/781145214752129095/1076124012305993768" rel="noopener noreferrer" target="_blank">#local-workers on the AI Horde Discord ↗</a>. New here? <a href="https://discord.gg/3DxrhksKzn" rel="noopener noreferrer" target="_blank">Join the Discord first ↗</a>.</p>
+    <div data-page="logs" {% if not can_open(pages['logs'].page) %}hidden{% endif %} class="stack">
+      <p>A helper will usually ask for a <strong>support bundle</strong>. It is one zip file with the worker's recent logs and a summary of this computer. Your API key and tokens are removed from it.</p>
+      <div class="row">
+        <button type="button" class="primary" id="make-bundle">Make a support bundle</button>
+        <a id="bundle-link" class="button" hidden download>Download the bundle</a>
+      </div>
+      <p id="bundle-note" class="muted" role="status"></p>
+    </div>
+    {% if demo %}<p class="muted">Practice mode does not write logs, so it cannot make a support bundle.</p>{% endif %}
+  </section>
+
+  <section class="card stack">
+    <h2>Other ways to run the worker</h2>
+    <p>This is the browser dashboard. The same worker also has a terminal dashboard, which is denser and driven from the keyboard, and it can run without a dashboard.</p>
+    <div class="row">
+      {% if not remote %}<a class="button" href="/">Open the terminal dashboard</a>{% endif %}
+      <a href="https://github.com/Haidra-Org/horde-worker-reGen#readme" rel="noopener noreferrer" target="_blank">Read the documentation ↗</a>
+    </div>
+  </section>
+</div>
+{% endblock %}

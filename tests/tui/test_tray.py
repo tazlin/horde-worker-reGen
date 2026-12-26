@@ -82,7 +82,10 @@ def test_start_creates_an_icon_when_supported(monkeypatch: pytest.MonkeyPatch) -
         icon = worker_tray._icon
         assert isinstance(icon, _FakeIcon)
         # The first menu item is the dynamic, non-clickable status line.
+        assert isinstance(icon.menu, _FakeMenu)
         status_item = icon.menu.items[0]
+        assert isinstance(status_item, _FakeMenuItem)
+        assert callable(status_item.text)
         assert status_item.action is None
         assert status_item.text(status_item) == "Worker running (real)"
     finally:
@@ -135,7 +138,7 @@ def test_open_dashboard_reuses_a_running_server(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(tray.subprocess, "Popen", lambda *a, **k: pytest.fail("must not spawn a launcher"))
 
     tray.open_dashboard(8000)
-    assert opened == ["http://127.0.0.1:8000"]
+    assert opened == ["http://127.0.0.1:8000/open"]
 
 
 def test_open_dashboard_spawns_launcher_when_none_running(monkeypatch: pytest.MonkeyPatch) -> None:

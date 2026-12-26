@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="/native/assets/history.js" defer></script>{% endblock %}
+{% block content %}
+<div class="stack" id="history" data-revision="{{ data.revision }}">
+  <header class="page-head">
+    <div>
+      <h1>{{ page.title }}</h1>
+      <p class="muted">{{ page.summary }} You choose which changes to apply.</p>
+    </div>
+    <div class="row page-tools"><a class="button" href="{{ pages['settings'].path }}">Back to Settings</a></div>
+  </header>
+  <section class="card stack">
+    <h2>Current settings</h2>
+    <p>Profiles include {{ data.count }} portable settings from the saved configuration, including switches, limits and menu choices. Credentials, names, addresses, paths, model lists and custom YAML stay on this computer.</p>
+    <div class="row">
+      <button id="capture" {% if data.warning %}disabled{% endif %}>Save a version</button>
+      <button id="export">Download profile</button>
+      <label>Import profile <input id="import" type="file" accept=".json,application/json"></label>
+    </div>
+    <small>Choose a JSON profile exported from this page. Importing only opens a comparison.</small>
+  </section>
+  <section class="card stack">
+    <h2>Saved versions</h2>
+    <p>The last {{ data.limit }} versions from native setup and settings saves are kept on this computer.</p>
+    {% if data.warning %}
+      <p class="error" role="alert">{{ data.warning }}</p>
+    {% elif data.entries %}
+      <div class="row">
+        <label>Version
+          <select id="version">
+          {% for entry in data.entries %}
+            <option value="{{ entry.id }}" data-time="{{ entry.date }}" {% if not entry.changes %}disabled{% endif %}>
+              {{ entry.changes }} {{ "difference" if entry.changes == 1 else "differences" }}
+            </option>
+          {% endfor %}
+          </select>
+        </label>
+        <button id="compare" {% if not data.entries|selectattr("changes")|list %}disabled{% endif %}>Compare with current</button>
+      </div>
+    {% else %}
+      <p class="muted">Save a version before making changes to create your first comparison point.</p>
+    {% endif %}
+  </section>
+  <section class="card stack" id="comparison" hidden>
+    <h2 id="source" tabindex="-1"></h2>
+    <p id="summary"></p>
+    <fieldset id="selection" class="stack">
+      <legend>Choose settings to restore</legend>
+      <div class="row"><button id="all">Select all</button><button id="clear">Clear selection</button></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Setting</th><th>Current</th><th>Proposed</th><th>Applies</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <label id="warning" hidden>
+        <input type="checkbox" id="developer">
+        I understand that these Developer settings affect resource limits and recovery.
+      </label>
+      <div class="row">
+        <button id="preview" disabled>Check changes</button>
+        <button class="primary" id="restore" disabled>Apply checked changes</button>
+      </div>
+    </fieldset>
+    <p id="review" role="status"></p>
+    <a id="refresh" href="/native/history" hidden>Refresh history</a>
+  </section>
+</div>
+{% endblock %}

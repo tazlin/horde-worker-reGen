@@ -1,0 +1,22 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import table %}
+{% set follow = "on" %}
+{% block readings %}
+{% for gpu in data.cards %}
+<article class="card stack">
+  <h2>{{ gpu.device_name or (gpu.kind | humanize) }} <span class="muted">· card {{ gpu.device_index }}</span></h2>
+  {% if gpu.free_vram_mb is not none and gpu.total_vram_mb %}
+  {% set used = gpu.total_vram_mb - gpu.free_vram_mb %}
+  <div>
+    <p>{{ used | megabytes }} of {{ gpu.total_vram_mb | megabytes }} memory in use</p>
+    <progress aria-label="Memory in use on card {{ gpu.device_index }}" max="{{ gpu.total_vram_mb }}" value="{{ used }}"></progress>
+  </div>
+  {% else %}<p class="muted">This card does not report its memory.</p>{% endif %}
+  <p>{{ gpu.busy_contexts }} of {{ gpu.loaded_contexts }} loaded models working · {{ gpu.jobs_completed }} requests completed{% if gpu.device_index in data.duty %} · busy {{ data.duty[gpu.device_index] | round(1) }}% of the time{% endif %}</p>
+  {% if gpu.intake_counted_per_card %}<p>{{ gpu.intake_jobs }} of {{ gpu.intake_job_budget }} request slots in use · {{ gpu.intake_gate or "taking requests" }}</p>{% endif %}
+  {% if gpu.residency_model %}<p>Reserved for {{ gpu.residency_model }} · {{ gpu.residency_phase | humanize }}</p>{% endif %}
+  {% if gpu.unservable_models %}<p class="notice">Too large for this card · {{ gpu.unservable_models | join(", ") }}</p>{% endif %}
+</article>
+{% else %}<p class="notice">No graphics card has reported yet.</p>{% endfor %}
+{{ table("Memory measured at startup", data.readings, [("Card", "device_index", ""), ("Attempts", "probe_runs", ""), ("Chosen attempt", "chosen_run", ""), ("Agreement", "verdict", "words"), ("Measurement", "chosen", "")], "Each card's memory measurement from when the worker started. The worker uses it for the whole session.") }}
+{% endblock %}

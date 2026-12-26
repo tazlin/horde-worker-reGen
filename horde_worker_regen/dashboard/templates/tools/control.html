@@ -1,0 +1,48 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import command %}
+{% set follow = "on" %}
+{% block readings %}
+{% set stopped = data.status in ("stopped", "crashed") %}
+<section class="card stack">
+  <h2>Run the worker</h2>
+  <div class="row">
+    {% if stopped %}
+    <button type="button" class="primary" data-action="start">{{ "Start simulation" if demo else "Start contributing" }}</button>
+    {% else %}
+    {{ command("resume" if data.paused else "pause", "Resume" if data.paused else "Pause", not data.running, true) }}
+    <button type="button" data-action="stop"{% if data.status == "stopping" %} disabled{% endif %}>Stop worker</button>
+    {% endif %}
+    {{ command("restart", "Restart", not data.running) }}
+  </div>
+  <dl class="explain">
+    <dt>Pause</dt><dd>Finishes its current requests and does not take new ones. The worker keeps running.</dd>
+    <dt>Stop</dt><dd>Finishes its current requests, then shuts the worker down and frees the graphics card.</dd>
+    <dt>Restart</dt><dd>Stops and starts again. Settings marked “restart required” take effect.</dd>
+  </dl>
+</section>
+{% if data.auto_start is not none %}
+<section class="card stack">
+  <h2>When you launch the worker</h2>
+  <p>{{ "The worker starts by itself when the dashboard opens." if data.auto_start else "The worker waits for you to press Start." }}</p>
+  <div class="row">{{ command("auto_off" if data.auto_start else "auto_on", "Wait for me to press Start" if data.auto_start else "Start by itself") }}</div>
+</section>
+{% endif %}
+{% if not demo %}
+<section class="card stack">
+  <h2>Apply saved settings</h2>
+  <p>Most settings take effect when the running worker re-reads its file. The ones marked “restart required” need Restart.</p>
+  <div class="row">{{ command("reload", "Re-read settings now", not data.running) }}</div>
+</section>
+<section class="card stack">
+  <h2>Hold requests while models download</h2>
+  <p>The worker keeps running and downloading, and does not take requests until you release it.</p>
+  <div class="row">{{ command("download_only", "Only download models", not data.running) }}{{ command("go_live", "Take requests again", not data.running) }}</div>
+</section>
+<section class="card stack">
+  <h2>Maintenance mode on the horde</h2>
+  <p>Maintenance mode is a flag stored on the AI Horde for each of your worker names. While it is on, the horde does not send that worker any requests. Pause is separate and exists only on this computer. {{ "It is on for at least one of your workers." if data.maintenance else "It is off." }}</p>
+  <div class="row">{{ command("maintenance_on", "Turn maintenance on", not data.running) }}{{ command("maintenance_off", "Turn maintenance off", not data.running) }}</div>
+  <p class="muted">These buttons apply to every worker name at once. <a href="/native?view=overview">Activity</a> has a button for each name.</p>
+</section>
+{% endif %}
+{% endblock %}

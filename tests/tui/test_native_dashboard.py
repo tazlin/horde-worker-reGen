@@ -2,9 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from pathlib import Path
+
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from horde_worker_regen.dashboard import server
+from horde_worker_regen.dashboard.live_state import (
+    NativeDashboardAction,
+    NativeDashboardBridge,
+    build_native_dashboard_state,
+)
+from horde_worker_regen.dashboard.server import (
+    NATIVE_ACTION_PATH,
+    NATIVE_DASHBOARD_PATH,
+    NATIVE_STATE_PATH,
+    STATIC,
+    DashboardServer,
+)
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     TEXT_BACKEND_PROCESS_ID,
     HordeWorkerDetailsSnapshot,
@@ -19,17 +36,7 @@ from horde_worker_regen.process_management.ipc.supervisor_channel import (
     WorkLedgerStage,
 )
 from horde_worker_regen.process_management.scheduling.workload_flow import WorkloadKind
-from horde_worker_regen.tui.native_dashboard import (
-    NATIVE_ACTION_PATH,
-    NATIVE_DASHBOARD_PATH,
-    NATIVE_STATE_PATH,
-    NativeDashboardAction,
-    NativeDashboardBridge,
-    NativeDashboardWeb,
-    build_native_dashboard_state,
-    load_native_dashboard_html,
-)
-from horde_worker_regen.tui.worker_launcher import SupervisorStatus
+from horde_worker_regen.tui.worker_launcher import SupervisorStatus, WorkerProcessMode
 
 
 class _NativeSupervisorDouble:
@@ -37,6 +44,9 @@ class _NativeSupervisorDouble:
 
     def __init__(self, snapshot: WorkerStateSnapshot | None = None) -> None:
         self.latest_snapshot = snapshot
+        self.last_fatal_error = None
+        self.availability = None
+        self.mode = WorkerProcessMode.REAL
         self._status = SupervisorStatus.RUNNING if snapshot is not None else SupervisorStatus.STOPPED
         self._alive = snapshot is not None
         self._connected = True
@@ -74,10 +84,38 @@ class _NativeSupervisorDouble:
         self.actions.append("resume")
         return self.connected
 
-    def request_set_server_maintenance(self, enabled: bool, workloads: object = None) -> bool:
+    def request_set_server_maintenance(self, enabled: bool, workloads: Iterable[object] | None = None) -> bool:
         self.maintenance.append(enabled)
         self.maintenance_workloads.append(None if workloads is None else tuple(workloads))
         return self.connected
+
+    def can_edit_config(self, path: Path) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.actions.append("close")
+
+
+def _application(monkeypatch: pytest.MonkeyPatch, supervisor: _NativeSupervisorDouble) -> web.Application:
+    """Mount the dashboard the way the launcher does, attached to the given double."""
+    monkeypatch.setattr(server, "AttachedWorkerSupervisor", lambda _address: supervisor)
+    app = web.Application()
+    DashboardServer(("127.0.0.1", 1)).register(app)
+    return app
+
+
+async def _activity_page(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Return the Activity page's markup as a browser receives it."""
+    app = _application(monkeypatch, _NativeSupervisorDouble())
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get(NATIVE_DASHBOARD_PATH, params={"view": "overview"})
+        assert response.status == 200
+        return await response.text()
+
+
+def _asset(name: str) -> str:
+    """Return one packaged browser file."""
+    return (STATIC / name).read_text(encoding="utf-8")
 
 
 def _snapshot() -> WorkerStateSnapshot:
@@ -301,42 +339,46 @@ def test_the_state_lists_each_enabled_role_as_its_own_horde_worker() -> None:
     ]
 
 
-def test_native_page_is_dependency_free_and_links_to_the_full_dashboard() -> None:
-    """The companion is one native page with no framework/build pipeline and an escape hatch to Textual."""
-    html = load_native_dashboard_html()
+async def test_native_page_is_dependency_free_and_links_to_the_full_dashboard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Activity page has no framework or build pipeline, and it links to the terminal dashboard."""
+    html = await _activity_page(monkeypatch)
+    script = _asset("activity.js")
+    style = _asset("activity.css")
 
     assert '<meta name="viewport"' in html
-    assert 'fetch("/native/api/state"' in html
-    assert 'fetch("/native/api/action"' in html
+    assert 'src="/native/assets/activity.js"' in html
+    assert 'href="/native/assets/activity.css"' in html
+    assert 'fetch("/native/api/state"' in script
+    assert 'fetch("/native/api/action"' in script
     assert 'href="/"' in html
     assert 'id="view-toggle"' in html
     assert 'id="active-jobs"' in html
     assert 'id="processes"' in html
-    assert "horde-native-glance" in html
-    assert "height: 100dvh" in html
-    assert 'style.setProperty("--entry-columns"' in html
-    assert "style.setProperty(shareProperty" in html
-    assert "scroll-snap-type" not in html
-    assert 'get("view") === "glance"' in html
-    assert "react" not in html.lower()
-    assert "htmx" not in html.lower()
+    assert "horde-native-glance" in script
+    assert "height: 100dvh" in style
+    assert 'style.setProperty("--entry-columns"' in script
+    assert "style.setProperty(shareProperty" in script
+    assert 'get("view") === "glance"' in script
+    for source in (html, *(_asset(name) for name in server.ASSETS)):
+        assert "scroll-snap-type" not in source
+        assert "react" not in source.lower()
+        assert "htmx" not in source.lower()
 
 
-async def test_native_http_handlers_serve_state_and_validate_actions() -> None:
+async def test_native_http_handlers_serve_state_and_validate_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     """The HTTP boundary returns projected JSON and rejects non-JSON or unknown controls."""
     supervisor = _NativeSupervisorDouble(_snapshot())
-    native = NativeDashboardWeb(("127.0.0.1", 1))
-    native._bridge = NativeDashboardBridge(supervisor)
-    app = web.Application()
-    app.router.add_get(NATIVE_DASHBOARD_PATH, native.handle_page)
-    app.router.add_get(NATIVE_STATE_PATH, native.handle_state)
-    app.router.add_post(NATIVE_ACTION_PATH, native.handle_action)
-    client = TestClient(TestServer(app))
+    client = TestClient(TestServer(_application(monkeypatch, supervisor)))
     await client.start_server()
     try:
-        page = await client.get(NATIVE_DASHBOARD_PATH)
+        page = await client.get(NATIVE_DASHBOARD_PATH, params={"view": "overview"})
         assert page.status == 200
-        assert "Worker overview" in await page.text()
+        html = await page.text()
+        assert '<h1 id="worker-name">Your worker</h1>' in html
+        token = html.split('name="csrf" content="')[1].split('"')[0]
+        headers = {"Origin": str(client.make_url("/")).rstrip("/"), "X-Horde-CSRF": token}
 
         state = await client.get(NATIVE_STATE_PATH)
         payload = await state.json()
@@ -347,13 +389,13 @@ async def test_native_http_handlers_serve_state_and_validate_actions() -> None:
         assert payload["process_states"][0]["state"] == "INFERENCE_STARTING"
         assert "config" not in payload
 
-        action = await client.post(NATIVE_ACTION_PATH, json={"action": "pause"})
+        action = await client.post(NATIVE_ACTION_PATH, headers=headers, json={"action": "pause"})
         assert action.status == 202
         assert supervisor.actions[-1] == "pause"
 
-        wrong_type = await client.post(NATIVE_ACTION_PATH, data="action=pause")
+        wrong_type = await client.post(NATIVE_ACTION_PATH, headers=headers, data="action=pause")
         assert wrong_type.status == 415
-        unknown = await client.post(NATIVE_ACTION_PATH, json={"action": "erase_everything"})
+        unknown = await client.post(NATIVE_ACTION_PATH, headers=headers, json={"action": "erase_everything"})
         assert unknown.status == 400
     finally:
         await client.close()
@@ -517,25 +559,27 @@ def test_the_projection_names_an_alchemist_only_worker_by_its_alchemy_identity()
     assert state.worker_name == "Native Alchemist"
 
 
-def test_the_native_page_renders_the_text_section_and_the_row_units() -> None:
-    """The page markup must include the projected fields so they can be displayed."""
-    page = load_native_dashboard_html()
+async def test_the_native_page_renders_the_text_section_and_the_row_units(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The page needs an element for each projected field and a script that fills it."""
+    page = await _activity_page(monkeypatch)
+    script = _asset("activity.js")
 
     assert 'id="text-section"' in page
     assert 'id="text-backend"' in page
     assert 'id="text-rate"' in page
-    assert "state.text_in_flight" in page
-    assert "job.progress_unit" in page
-    assert "text_generation" in page
+    assert "state.text_in_flight" in script
+    assert "job.progress_unit" in script
+    assert "text_generation" in script
 
 
-def test_the_native_page_renders_the_recent_section() -> None:
-    """The Recent rows need their own container and renderer in the markup, or the ring shows nowhere."""
-    page = load_native_dashboard_html()
+async def test_the_native_page_renders_the_recent_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Recent rows need a container and a renderer. Without them, the page does not show the events."""
+    page = await _activity_page(monkeypatch)
+    script = _asset("activity.js")
 
     assert 'id="recent-section"' in page
     assert 'id="recent-events"' in page
     assert 'id="recent-event-count"' in page
-    assert "renderRecentEvents(state)" in page
-    assert "event.sentence" in page
-    assert "event.age_seconds" in page
+    assert "renderRecentEvents(state)" in script
+    assert "event.sentence" in script
+    assert "event.age_seconds" in script

@@ -1,0 +1,243 @@
+/* The frame shared by every page: the side panel of further pages, connection status and the quick search.
+   The panel stays beside the page on a wide screen and opens from the More button on a narrow one. */
+#rail {
+    display: none;
+    background: var(--paper);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    padding: 14px 12px;
+}
+body.rail-open #rail {
+    display: block;
+    position: fixed;
+    z-index: 9;
+    top: 74px;
+    right: 4%;
+    width: min(260px, 92vw);
+    max-height: calc(100dvh - 96px);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 12px 40px #001c2026;
+}
+.rail-section {
+    display: grid;
+    gap: 2px;
+}
+.rail-section:not(:has(a:not([hidden]))) {
+    display: none;
+}
+.rail-section > strong,
+.rail-section > summary {
+    font-size: 0.72rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 12px 10px 4px;
+}
+.rail-section > summary {
+    font-weight: 700;
+    border-radius: 7px;
+}
+.rail-section > summary:hover {
+    color: var(--accent);
+}
+#rail a {
+    display: block;
+    padding: 6px 10px;
+    text-decoration: none;
+    font-size: 0.92rem;
+    color: var(--ink);
+    border-radius: 7px;
+}
+#rail a:hover,
+#rail a[aria-current] {
+    background: var(--soft);
+    color: var(--accent);
+}
+#rail a[aria-current] {
+    font-weight: 700;
+    box-shadow: inset 3px 0 var(--accent);
+}
+.rail-foot {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+}
+#rail .rail-foot a:not([data-page]) {
+    font-size: 0.87rem;
+    color: var(--muted);
+}
+#menu-toggle {
+    font-size: 0.88rem;
+    padding: 5px 12px;
+    min-height: 36px;
+}
+#menu-toggle[aria-expanded="true"] {
+    background: var(--soft);
+    border-color: var(--accent);
+}
+#connection {
+    font-size: 0.8rem;
+    color: var(--muted);
+    white-space: nowrap;
+}
+#connection:before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--accent);
+}
+#connection[data-offline="true"]:before {
+    background: var(--alert);
+}
+#find-command {
+    font-size: 0.88rem;
+    padding: 5px 10px;
+    min-height: 36px;
+}
+#find-command kbd {
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+#system-status {
+    background: var(--soft);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 0.89rem;
+    margin-bottom: 10px;
+}
+.unavailable #system-status {
+    background: var(--tint);
+    color: var(--alert);
+}
+.unavailable #readings {
+    opacity: 0.68;
+}
+.practice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 16px;
+    padding: 10px 16px;
+    border-radius: 12px;
+    background: var(--soft);
+    font-size: 0.93rem;
+}
+#palette {
+    width: min(94vw, 640px);
+}
+#lookup {
+    margin-block: 16px;
+}
+#results {
+    display: grid;
+    max-height: 52dvh;
+    overflow-y: auto;
+    gap: 4px;
+}
+#results a {
+    padding: 8px 12px;
+    display: grid;
+    color: var(--ink);
+    text-decoration: none;
+    border-radius: 6px;
+}
+#results a:focus,
+#results a:hover {
+    background: var(--soft);
+    outline-offset: -3px;
+}
+#results small {
+    color: var(--muted);
+    font-weight: 400;
+}
+footer details {
+    max-width: 34rem;
+}
+@media (min-width: 1130px) {
+    /* The compact view gives the whole width to live work, so the panel stays behind More there. */
+    body:not(.glance, [data-view="setup"]) {
+        padding-left: 216px;
+    }
+    body:not(.glance, [data-view="setup"]) #rail {
+        display: block;
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: 216px;
+        z-index: 8;
+        border-right: 1px solid var(--line);
+    }
+    body:not(.glance) #menu-toggle {
+        display: none;
+    }
+}
+@media (max-width: 1129px) {
+    nav {
+        gap: 14px;
+    }
+}
+@media (max-width: 860px) {
+    #find-command kbd {
+        display: none;
+    }
+    nav {
+        gap: 10px;
+    }
+    .brand span {
+        display: none;
+    }
+}
+@media (max-width: 700px) {
+    nav {
+        gap: 6px;
+        font-size: 0.9rem;
+    }
+    #connection {
+        position: absolute;
+        top: 20px;
+        right: calc(4% + 60px);
+        font-size: 0.75rem;
+    }
+    #find-command,
+    #menu-toggle {
+        padding: 4px 8px;
+    }
+    body.rail-open #rail {
+        top: 112px;
+        max-height: calc(100dvh - 124px);
+    }
+    body.glance #connection,
+    body.glance #find-command {
+        display: none;
+    }
+    body.glance.rail-open #rail {
+        top: 52px;
+    }
+    body.glance #system-status {
+        font-size: 0.76rem;
+        padding: 4px 8px;
+    }
+}
+@media (max-width: 420px) {
+    .brand {
+        font-size: 1rem;
+    }
+    #connection {
+        max-width: 103px;
+        text-overflow: ellipsis;
+        overflow: hidden;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        scroll-behavior: auto !important;
+        animation: none !important;
+        transition: none !important;
+    }
+}

@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block scripts %}<script defer src="/native/assets/availability.js"></script>{% endblock %}
+{% block content %}
+<div class="stack" id="availability">
+  <header class="page-head">
+    <div>
+      <h1>{{ page.title }}</h1>
+      <p class="muted">{{ page.summary }}</p>
+    </div>
+  </header>
+  <div class="card stack">
+    <div class="row between"><h2 id="intake">Checking the worker…</h2><span id="host-clock" class="muted"></span></div>
+    <p id="window" role="status"></p>
+    <div class="row"><button id="clear-window" hidden>Cancel the schedule</button><a href="{{ pages['control'].path }}">Worker controls</a></div>
+  </div>
+  <div class="grid">
+    <form class="card stack" id="timer">
+      <h2>Take a break</h2>
+      <p>The worker finishes its current requests, stops taking new ones, and starts taking them again by itself when the time is up.</p>
+      <label>Minutes<input name="minutes" type="number" min="1" max="1440" value="60" required></label>
+      <button class="primary" disabled>Pause for 1 hour</button>
+    </form>
+    <form class="card stack" id="quiet">
+      <h2>Quiet hours every day</h2>
+      <p>The worker pauses between these times each day, by the clock of the computer it runs on. The end may be after midnight.</p>
+      <div class="row"><label>Pause at<input type="time" name="start" value="22:00" required></label>
+      <label>Resume at<input type="time" name="end" value="07:00" required></label></div>
+      <button disabled>Set quiet hours</button>
+    </form>
+  </div>
+  <p class="muted">A new break or schedule replaces the one before it, and pressing Pause or Resume yourself cancels it. The schedule survives closing this tab and is cleared when the worker's launcher exits. It does not start a stopped worker and does not change maintenance mode on the horde.</p>
+  <form class="card stack" id="capacity">
+    <h2>Image jobs at the same time</h2>
+    <p id="capacity-status">Start a worker that generates images to see its limit.</p>
+    <label>How much of this computer to use<select name="profile">
+      <option value="background">Light · one image job at a time</option>
+      <option value="balanced">Balanced · half of the available slots, rounded up</option>
+      <option value="dedicated">Everything · all available slots</option>
+      <option value="custom">A number I choose</option>
+    </select></label>
+    <label id="custom-limit" hidden>Image jobs at the same time<input name="threads" type="number" min="1" value="1" required></label>
+    <p class="muted">This lasts until the worker restarts or re-reads its settings. One job can still use a whole graphics card. Text generation and image processing have their own limits, and this does not limit power use.</p>
+    <div class="row"><button disabled>Apply</button><a href="{{ pages['settings'].path }}?key=max_threads" data-page="settings">Change the saved limit</a></div>
+  </form>
+</div>
+{% endblock %}

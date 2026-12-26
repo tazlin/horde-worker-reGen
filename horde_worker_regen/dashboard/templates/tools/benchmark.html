@@ -1,0 +1,80 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import table, command %}
+{% set follow = "on" if data.active else "off" %}
+{% block controls %}
+<section class="card stack">
+  <h2>Measure this computer</h2>
+  <p>A benchmark runs sample jobs to find what this computer can sustain. Stop the worker first, and keep the launcher window open until it finishes. It uses the whole graphics card and can take a while, so preview the plan before you start.</p>
+  <form id="benchmark-options" class="stack">
+    <fieldset>
+      <legend>Model families to measure</legend>
+      <div class="row">
+        {% for item in data.tiers %}<label title="{{ item.help_text }}"><input name="tiers" type="checkbox" value="{{ item.tier.value }}" {% if item.default %}checked{% endif %}> {{ item.label }}</label>{% endfor %}
+      </div>
+    </fieldset>
+    <details>
+      <summary>Choose individual checks</summary>
+      {% for group, checks in data.groups %}
+        <fieldset><legend>{{ group }}</legend>
+          <div class="stack">{% for check in checks %}
+            <label><input name="checks" value="{{ check.axis.value }}" type="checkbox" checked> {{ check.label }} · {{ check.help_text }}</label>
+          {% endfor %}</div>
+        </fieldset>
+      {% endfor %}
+      <div class="stack">
+        <label><input name="downloads" type="checkbox"> Also check that models download</label>
+        <label><input name="per_card" type="checkbox"> Find separate limits for each graphics card</label>
+        <label><input name="validate" type="checkbox" checked> Run the suggested settings together before offering them</label>
+        <label><input name="verbose" type="checkbox"> Write detailed benchmark logs</label>
+        <label>Stop after this many minutes <input name="minutes" type="number" min="0" step="any" placeholder="No limit"></label>
+      </div>
+    </details>
+    <div class="row">{{ command("plan", "Preview the plan") }}{{ command("run", "Run the benchmark", data.status != "stopped" or data.active, true) }}</div>
+  </form>
+  <div id="preview" aria-live="polite"></div>
+</section>
+{% endblock %}
+{% block readings %}
+<section class="card stack">
+  <h2>{{ "Benchmark " ~ (data.assessment_status | humanize | lower) }}</h2>
+  {% if data.active %}<div class="row">{{ command("cancel", "Cancel the benchmark") }}</div>{% endif %}
+  {% if data.reason or (data.active and data.phase) %}<p>{{ data.reason or data.phase }}</p>{% endif %}
+  {% for line in data.guidance %}<p>{{ line }}</p>{% endfor %}
+  {% if data.suggestion %}
+  <details open>
+    <summary>Settings that passed</summary>
+    <dl class="explain">{% for key, value in data.suggestion.items() %}<dt>{{ key | humanize }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+    <button type="button" class="primary" data-command="apply" data-run="{{ data.run_id }}" data-revision="{{ data.revision }}" {% if data.status != "stopped" %}disabled{% endif %}>Save these settings</button>
+  </details>
+  {% endif %}
+  {% if data.saved_digest and not data.active %}
+  <div class="row"><button type="button" data-command="restore" data-digest="{{ data.saved_digest }}" data-revision="{{ data.revision }}" {% if data.status != "stopped" %}disabled{% endif %}>Go back to the last settings that worked</button></div>
+  {% endif %}
+</section>
+{{ table("Checks", data.levels, [("Check", "level_id", "words"), ("Stage", "phase", "words"), ("Completed", "jobs_completed", ""), ("Failed", "jobs_faulted", ""), ("Card memory", "vram_used_mb", "mb"), ("Steps per second", "iterations_per_second", ""), ("Result", "outcome", "words"), ("Notes", "reasons", "")]) }}
+{{ table("Suggested settings", data.decisions, [("Setting", "setting", "words"), ("Value", "value_text", ""), ("Based on", "basis_label", ""), ("Why", "detail", "")]) }}
+<section class="card stack">
+  <h2>Earlier benchmarks</h2>
+  {% if data.history | length > 1 %}
+  <form class="row" method="get">
+    <label>Benchmark <select name="run">{% for run in data.history %}<option value="{{ run.id }}" {% if run.id == data.selected_run %}selected{% endif %}>{{ run.when }} · {{ run.gpu or run.id }}</option>{% endfor %}</select></label>
+    <label>Compare with <select name="compare"><option value="">The one before it</option>{% for run in data.history %}<option value="{{ run.id }}" {% if data.comparison and run.id == data.comparison.older_run_id %}selected{% endif %}>{{ run.when }} · {{ run.gpu or run.id }}</option>{% endfor %}</select></label>
+    <button type="submit">Compare</button>
+  </form>
+  {% endif %}
+  {% for run in data.history %}<p><a href="?run={{ run.id | urlencode }}">{{ run.when }} · {{ run.gpu or "Unknown card" }}</a> · {{ run.passed }} checks passed · {{ run.findings }} findings</p>
+  {% else %}<p class="muted">Finished benchmarks are listed here.</p>{% endfor %}
+</section>
+{% if data.comparison %}
+<section class="card stack">
+  <h2>What changed between the two</h2>
+  <p>{{ data.comparison.older_findings }} findings before, {{ data.comparison.newer_findings }} after.</p>
+  {% if not data.comparison.has_changes %}<p>The two benchmarks measured the same.</p>{% endif %}
+</section>
+{{ table("Checks", data.comparison.outcome_changes, [("Check", "level_id", "words"), ("Before", "old", "words"), ("After", "new", "words")]) }}
+{% for heading, changes in [("What the computer can do", data.comparison.capability_changes), ("Suggested settings", data.comparison.suggested_changes), ("Steps per second", data.comparison.baseline_its_changes)] %}
+  {{ table(heading, changes, [("Item", "field", "words"), ("Before", "old", ""), ("After", "new", "")]) }}
+{% endfor %}
+{% endif %}
+{% if data.report %}<section class="card"><h2>Full report</h2><div class="scroll"><pre>{{ data.report }}</pre></div></section>{% endif %}
+{% endblock %}

@@ -1,0 +1,18 @@
+{% extends "tools/_layout.html" %}
+{% set follow = "off" %}
+{% block controls %}
+<form class="row" method="get">
+  <label>File <select name="file">{% for file in data.files %}<option {% if file == data.file %}selected{% endif %}>{{ file }}</option>{% endfor %}</select></label>
+  <label>Level <select name="level"><option value="">Every level</option>{% for level in data.levels %}<option value="{{ level }}" {% if level == data.level %}selected{% endif %}>{{ level | humanize }}</option>{% endfor %}</select></label>
+  <label>Containing <input type="search" name="search" value="{{ data.search }}" maxlength="128"></label>
+  <button type="submit">Show</button>
+</form>
+<p class="muted">Asking for help? <a href="{{ pages['help'].path }}#support">Make a support bundle</a> instead of copying lines from here. It gathers the logs needed for support and removes your keys.</p>
+{% endblock %}
+{% block readings %}
+<section class="card">
+  <h2>{{ data.file or "No log files yet" }}</h2>
+  <p class="muted">The newest lines first, up to 400. Your API key and tokens are removed. Read a line before you share it anyway.</p>
+  <div class="scroll"><pre>{{ data.lines | reverse | join("\n") or "No lines match." }}</pre></div>
+</section>
+{% endblock %}

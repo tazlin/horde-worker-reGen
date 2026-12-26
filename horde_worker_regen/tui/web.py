@@ -11,8 +11,8 @@ This is the default launch path for non-technical users. It does two things:
 Network exposure is conservative: the web server binds ``127.0.0.1`` by default. Binding the network is
 a deliberate power-user action, taken via ``--host``, ``HORDE_WORKER_WEB_HOST``, or ``dashboard_web_host``
 in the bridge data (in that order of precedence), and it exposes an unauthenticated dashboard. Doing so
-tells each dashboard session to withhold the credential fields from its config editor and prints what
-that does not cover. (The worker host always binds loopback.)
+hides the credential fields in the terminal dashboard's Config tab. The browser dashboard's Settings page
+never shows a saved credential and still lets a visitor replace one. The worker host always binds loopback.
 
 The served page is also fitted for a phone browser: see :func:`_inject_mobile_fit`.
 """
@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Protocol
 import psutil
 from ruamel.yaml.error import YAMLError
 
+from horde_worker_regen.app_state import AppStateStore
 from horde_worker_regen.process_management.lifecycle.owned_process_registry import kill_process_tree
 from horde_worker_regen.tui import config_form
 from horde_worker_regen.tui import socket_protocol as sp
@@ -178,6 +179,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open any window automatically.")
     parser.add_argument(
+        "--dashboard",
+        choices=("native", "textual"),
+        help=(
+            "Open the browser dashboard (native) or the terminal dashboard (textual) for this launch, "
+            "without changing which one opens by default."
+        ),
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Report whether a worker host is running and its status, then exit.",
@@ -208,6 +217,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--amd", "--amd-gpu", action="store_true", help="Enable AMD GPU optimisations on the worker.")
     parser.add_argument("-n", "--worker-name", type=str, default=None, help="Override the worker name.")
     parser.add_argument("--directml", type=int, default=None, help="Enable directml on the given device index.")
+    parser.set_defaults(host_auto_start=False)
     return parser.parse_args(argv)
 
 
@@ -295,6 +305,10 @@ def _build_served_command(args: argparse.Namespace, host_port: int, *, remote_ex
     ]
     if args.config:
         parts.append(f'--config "{args.config}"')
+    if args.load_config_from_env_vars:
+        parts.append("-e")
+    if not remote_exposed and not args.no_browser:
+        parts.append("--host-manages-auto-start")
     if remote_exposed:
         parts.append("--remote-exposed")
     return " ".join(parts)
@@ -327,6 +341,18 @@ _BODY_CLOSE_TAG = "</body>"
 _MOBILE_HEAD_TEMPLATE = Template(
     """<meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
+  #native-dashboard-link {
+    display: block;
+    position: fixed;
+    z-index: 30;
+    inset: 0 0 auto;
+    background: #12232d;
+    color: #95e8f1;
+    font: 500 14px/30px system-ui, sans-serif;
+    text-align: center;
+    text-underline-offset: 3px;
+  }
+  .textual-terminal { position: absolute; }
   @media (max-width: ${narrow_viewport_px}px) {
     html, body { width: 100%; height: 100%; overflow: hidden; }
     .intro { width: 100%; height: auto; padding: 1rem; box-sizing: border-box; }
@@ -392,7 +418,8 @@ session dialog is a fixed 640px, which overflows a phone once the layout viewpor
 """
 
 _MOBILE_FIT_SCRIPT_TEMPLATE = Template(
-    """<script>
+    """<a href="/native" id="native-dashboard-link">Prefer buttons and plain pages? Switch to the browser dashboard</a>
+<script>
   (function () {
     var terminal = document.querySelector(".textual-terminal");
     if (!terminal) {
@@ -421,9 +448,10 @@ _MOBILE_FIT_SCRIPT_TEMPLATE = Template(
         var width = Math.floor(visualViewport ? visualViewport.width : window.innerWidth);
         var height = Math.floor(visualViewport ? visualViewport.height : window.innerHeight);
         terminal.style.left = Math.floor(visualViewport ? visualViewport.offsetLeft : 0) + "px";
-        terminal.style.top = Math.floor(visualViewport ? visualViewport.offsetTop : 0) + "px";
+        var linkHeight = document.getElementById("native-dashboard-link").offsetHeight;
+        terminal.style.top = (Math.floor(visualViewport ? visualViewport.offsetTop : 0) + linkHeight) + "px";
         terminal.style.width = width + "px";
-        terminal.style.height = Math.max(1, height - keyboardRailHeight) + "px";
+        terminal.style.height = Math.max(1, height - keyboardRailHeight - linkHeight) + "px";
         positionMobileDock();
         if (typeof window.onresize === "function") {
           window.onresize();
@@ -735,6 +763,8 @@ def _build_server(
     title: str,
     host_address: tuple[str, int],
     session_processes: _DashboardSessionProcesses,
+    config_path: Path | None = None,
+    dashboard: str | None = None,
 ) -> _DashboardServer:
     """Create the textual-serve server, extended so the served page reaches back and fits a phone.
 
@@ -749,6 +779,8 @@ def _build_server(
         title: Name shown for the served application.
         host_address: Loopback address of the persistent worker host used by the native companion page.
         session_processes: Exact process ownership tracker for per-browser Textual sessions.
+        config_path: Local editor path, absent for synthetic and environment-managed workers.
+        dashboard: Optional per-launch dashboard override.
 
     Returns:
         An unstarted server; call ``serve()`` on it.
@@ -759,9 +791,19 @@ def _build_server(
     from textual_serve.server import Server as TextualServeServer
     from textual_serve.server import to_int
 
-    from horde_worker_regen.tui.native_dashboard import NativeDashboardWeb
+    from horde_worker_regen.dashboard.server import DashboardServer
 
-    native_dashboard = NativeDashboardWeb(host_address)
+    native_dashboard = DashboardServer(
+        host_address, config_path=config_path, network_host=None if _is_loopback(host) else host
+    )
+
+    async def open_preferred_dashboard(_request: aiohttp_web.Request) -> aiohttp_web.Response:
+        """Resolve the choice on every tray reopen, including a preference changed in a running session."""
+        choice = dashboard or await asyncio.to_thread(_preferred_dashboard)
+        raise aiohttp_web.HTTPFound(
+            location="/native" if choice == "native" else "/",
+            headers={"Cache-Control": "no-store"},
+        )
 
     class TrackedAppService(AppService):
         """A Textual session whose shell is recorded for precise bounded teardown."""
@@ -851,6 +893,7 @@ def _build_server(
         async def _make_app(self) -> aiohttp_web.Application:
             """Build the aiohttp application, adding the page rewrite to it."""
             app = await super()._make_app()
+            app.router.add_get("/open", open_preferred_dashboard)
             native_dashboard.register(app)
             app.middlewares.append(self._rewrite_page_middleware)
             return app
@@ -890,9 +933,9 @@ def _print_remote_exposure_warning(host: str, port: int) -> None:
         f"\nServing the dashboard on {host}:{port}, reachable from other machines.\n"
         "  There is no authentication and no encryption. Anyone who can reach this port can start and\n"
         "  stop the worker, change every setting, and read the worker's logs.\n"
-        "  The API key and Civitai token fields are withheld from the config editor, so they cannot be\n"
-        "  read or replaced from the dashboard. The keys themselves stay in bridgeData.yaml on this\n"
-        "  machine, and anything logged remains visible on the Logs tab.\n"
+        "  Both dashboards are served: the terminal dashboard at / and the browser dashboard at /native.\n"
+        "  Saved keys are never shown, but a visitor can replace them, and a key typed into the page\n"
+        "  crosses the network unencrypted.\n"
         "  Only do this on a network you trust.\n",
         file=sys.stderr,
     )
@@ -961,6 +1004,8 @@ def _spawn_host(host_port: int, web_port: int, args: argparse.Namespace) -> subp
     ]
     if args.load_config_from_env_vars:
         command.append("-e")
+    if args.host_auto_start:
+        command.append("--auto-start")
     if args.amd:
         command.append("--amd")
     if args.worker_name:
@@ -1204,11 +1249,33 @@ def _open_dashboard(url: str, *, app_window: bool) -> None:
     webbrowser.open(url)
 
 
-def _schedule_dashboard_open(host: str, port: int, *, app_window: bool) -> None:
+def _preferred_dashboard() -> str:
+    """Return which dashboard a local launch opens. The terminal dashboard opens when no choice is saved.
+
+    A new install has the browser dashboard saved as its choice by the bootstrap. An install from before
+    that choice existed does not have one, so it keeps opening the terminal dashboard.
+    """
+    return AppStateStore().load().browser_dashboard or "textual"
+
+
+def _host_auto_start(args: argparse.Namespace, *, local: bool) -> bool:
+    """Honor an explicit auto-start preference once per fresh local launch, never on a tab switch."""
+    if not local or args.no_browser or not AppStateStore().load().auto_start_worker:
+        return False
+    if args.process_mode == "fake" or args.load_config_from_env_vars:
+        return True
+    from horde_worker_regen.dashboard.configuration import is_setup_incomplete
+
+    return not is_setup_incomplete(config_form.DEFAULT_CONFIG_PATH)
+
+
+def _schedule_dashboard_open(host: str, port: int, *, app_window: bool, dashboard: str | None = None) -> None:
     """Open the dashboard shortly after the server starts (loopback only)."""
     if not _is_loopback(host):
         return
-    url = f"http://{host}:{port}"
+    authority = f"[{host}]" if ":" in host else host
+    path = "/native" if (dashboard or _preferred_dashboard()) == "native" else "/"
+    url = f"http://{authority}:{port}{path}"
     threading.Timer(1.5, lambda: _open_dashboard(url, app_window=app_window)).start()
 
 
@@ -1250,13 +1317,9 @@ def main(argv: list[str] | None = None) -> None:
     host_port = _resolve_host_port(args.host_port)
     host_address = ("127.0.0.1", host_port)
 
-    host_process = None if _host_running(host_address) else _spawn_host(host_port, web_port, args)
-    if host_process is None:
-        _announce_dashboard_port(host_address, web_port)
-
-    if not args.no_browser:
-        _schedule_dashboard_open(web_host, web_port, app_window=not args.browser)
-
+    config_path = None
+    if args.process_mode == "real" and not args.load_config_from_env_vars:
+        config_path = Path(args.config) if args.config else config_form.DEFAULT_CONFIG_PATH
     session_processes = _DashboardSessionProcesses()
     server = _build_server(
         _build_served_command(args, host_port, remote_exposed=remote_exposed),
@@ -1265,7 +1328,17 @@ def main(argv: list[str] | None = None) -> None:
         title="AI Horde Worker",
         host_address=host_address,
         session_processes=session_processes,
+        config_path=config_path,
+        dashboard=args.dashboard,
     )
+
+    args.host_auto_start = _host_auto_start(args, local=not remote_exposed)
+    host_process = None if _host_running(host_address) else _spawn_host(host_port, web_port, args)
+    if host_process is None:
+        _announce_dashboard_port(host_address, web_port)
+
+    if not args.no_browser:
+        _schedule_dashboard_open(web_host, web_port, app_window=not args.browser, dashboard=args.dashboard)
 
     # Follow the host to the grave: if it exits on its own (notably the tray's "Stop worker && exit"),
     # this launcher must not linger as an orphaned console serving a dead host. The watcher requests a normal

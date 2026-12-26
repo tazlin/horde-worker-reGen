@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block scripts %}{% if connecting %}<script src="/native/assets/retry.js" defer></script>{% endif %}{% endblock %}
+{% block content %}
+<section class="stack" id="unavailable">
+  <h1>{{ page.title }}</h1>
+  <p class="notice" role="status">{{ reason }}</p>
+  {% if connecting %}
+  <p class="muted">This page reloads by itself when the worker responds. If it does not, check that the launcher window is still open.</p>
+  {% endif %}
+  <div class="row"><a class="button primary" href="/native">Go to Home</a><a href="{{ pages['help'].path }}">Help</a></div>
+</section>
+{% endblock %}

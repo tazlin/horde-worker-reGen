@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="worker-instance" content="{{ instance }}">
+  <meta name="csrf" content="{{ token }}">
+  <title>{{ page.title }} · AI Horde Worker</title>
+  <link rel="stylesheet" href="/native/assets/dashboard.css">
+  <link rel="stylesheet" href="/native/assets/shell.css">
+  <script src="/native/assets/dashboard.js" defer></script>
+  <script src="/native/assets/shell.js" defer></script>
+  {% block scripts %}{% endblock %}
+</head>
+{# A link to a page that cannot open for the attached host is rendered hidden. shell.js reveals it when the host's
+   state allows the page, which can change while a tab stays open. #}
+{% macro page_link(spec) -%}
+<a href="{{ spec.path }}" data-page="{{ spec.page.value }}"
+   {%- if not can_open(spec.page) %} hidden{% endif %}
+   {%- if spec.page.value == name %} aria-current="page"{% endif %}>{{ spec.nav_label }}</a>
+{%- endmacro %}
+<body data-view="{{ name }}">
+  <a href="#main" class="skip">Skip to content</a>
+  <header class="bar">
+    <nav aria-label="Dashboard">
+      <a href="/native" class="brand">
+        <svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="currentColor">
+          <path d="m16 0 7 4v8l-7 4-7-4V4ZM8 15l7 4v8l-7 4-7-4v-8ZM24 15l7 4v8l-7 4-7-4v-8Z"/>
+        </svg>AI Horde <span>Worker</span>
+      </a>
+      {% for section, heading, specs in navigation if section.value == "everyday" %}
+      {% for spec in specs %}{{ page_link(spec) }}{% endfor %}
+      {% endfor %}
+      <button id="find-command" aria-label="Find a page or setting" title="Find a page or setting (Ctrl+K)">Find <kbd>Ctrl K</kbd></button>
+      <span id="connection" title="Waiting for the worker">Connecting</span>
+      <button id="menu-toggle" aria-expanded="false" aria-controls="rail">More</button>
+      <button class="theme" title="Switch light or dark theme" aria-label="Switch light or dark theme">◐</button>
+    </nav>
+  </header>
+  <aside id="rail" aria-label="More pages">
+    {% for section, heading, specs in navigation if section.value in ("worker", "advanced") %}
+    {% if section.value == "advanced" %}
+    <details class="rail-section" id="advanced-tools" {% if page.section.value == "advanced" %}open{% endif %}>
+      <summary>{{ heading }}</summary>
+      {% for spec in specs %}{{ page_link(spec) }}{% endfor %}
+    </details>
+    {% else %}
+    <div class="rail-section">
+      {% if heading %}<strong>{{ heading }}</strong>{% endif %}
+      {% for spec in specs %}{{ page_link(spec) }}{% endfor %}
+    </div>
+    {% endif %}
+    {% endfor %}
+    <div class="rail-section rail-foot">
+      {{ page_link(pages['help']) }}
+      <a href="/native?view=glance">Compact view</a>
+      {% if not remote %}<a href="/">Terminal dashboard</a>{% endif %}
+    </div>
+  </aside>
+  <dialog id="palette" aria-labelledby="palette-title">
+    <div class="row between"><h2 id="palette-title">Find a page or setting</h2>
+    <button id="close-find">Close</button></div>
+    <input type="search" placeholder="Search pages and settings" aria-label="Search the dashboard" id="lookup" autocomplete="off">
+    <div id="results"></div>
+  </dialog>
+  <script type="application/json" id="page-index">{{ page_index | tojson }}</script>
+  <main id="main">
+    <div class="row" id="system-status" role="status" hidden>
+      <span id="operation" hidden></span>
+      <a href="{{ pages['availability'].path }}" id="pause-state" hidden></a>
+      <a href="{{ pages['control'].path }}" id="restart-state" hidden></a>
+      <button id="renew" hidden>Reconnect</button>
+    </div>
+    {% if network %}<p class="notice">This dashboard is open to your network. Anyone who can reach this address can control the worker, and anything typed here travels unencrypted.</p>{% endif %}
+    <aside class="practice" id="demo" {% if not demo %}hidden{% endif %}>
+      <span><strong>Practice mode</strong> · Sample jobs without a GPU or an account. Changes here do not affect a real worker.</span>
+      {% if name not in ("setup", "settings") %}<a href="{{ pages['setup'].path }}" id="practice">Try guided setup</a>{% endif %}
+    </aside>
+    <div id="feedback" role="status" hidden></div>
+    {% block content %}{% endblock %}
+  </main>
+  <footer>
+    <span>AI Horde Worker · {{ "Signed-in administration" if remote else "Open to your network" if network else "Runs on this computer" }}</span>
+    <a href="{{ pages['help'].path }}">Help</a>
+    {% if not remote %}<details id="preference" {% if demo %}hidden{% endif %}><summary>Which dashboard opens at launch</summary>
+      <p>This is the browser dashboard. The terminal dashboard shows the same worker in a denser, keyboard-driven layout. Choose which one opens when you launch the worker.</p>
+      <div class="row">
+        <button data-preference="native">Open this dashboard</button>
+        <button data-preference="textual">Open the terminal dashboard</button>
+      </div>
+    </details>{% endif %}
+  </footer>
+</body>
+</html>

@@ -1,0 +1,490 @@
+/* Keep category navigation and review controls in reach while editing long forms. */
+body[data-view="settings"] main {
+    width: min(1220px, 94%);
+    padding: 24px 0;
+}
+.settings-title h1 {
+    font-size: 1.85rem;
+}
+.key-toggle {
+    gap: 8px;
+    cursor: pointer;
+    font-size: 0.92rem;
+}
+.config-key {
+    display: none;
+    color: var(--accent);
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+main:has(#show-keys:checked) .config-key {
+    display: block;
+}
+#demo {
+    padding: 12px 18px;
+    font-size: 0.9rem;
+}
+#editor {
+    gap: 16px;
+}
+.workspace {
+    display: grid;
+    grid-template-columns: 242px minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+}
+.directory {
+    display: grid;
+    gap: 10px;
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+    position: sticky;
+    top: 16px;
+    max-height: calc(100dvh - 112px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 6px;
+    scrollbar-width: thin;
+}
+.directory label {
+    display: grid;
+    gap: 6px;
+    font-size: 0.86rem;
+    font-weight: 650;
+}
+.directory .level {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.directory input,
+.directory select {
+    margin: 0;
+    min-height: 38px;
+    font-size: 0.94rem;
+    font-weight: 400;
+    padding: 6px 10px;
+}
+.directory .level select {
+    width: 58%;
+}
+.directory .mobile-category,
+.sr-only {
+    display: none;
+}
+#categories {
+    display: grid;
+    align-content: start;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    border-top: 1px solid var(--line);
+    padding: 8px 4px 4px;
+    gap: 1px;
+}
+#categories button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    text-align: left;
+    min-height: 33px;
+    padding: 4px 10px;
+    background: transparent;
+    color: var(--muted);
+    border: 0;
+    font-size: 0.94rem;
+    font-weight: 550;
+    border-radius: 8px;
+}
+#categories button:hover {
+    background: var(--paper);
+    color: var(--ink);
+}
+#categories button[aria-pressed="true"] {
+    background: var(--soft);
+    color: var(--accent);
+    box-shadow: inset 3px 0 var(--accent);
+    font-weight: 720;
+}
+#categories button span {
+    font-size: 0.74rem;
+    color: var(--accent);
+    font-weight: 650;
+}
+#settings-content {
+    min-width: 0;
+    scroll-margin-top: 18px;
+}
+.category-title {
+    min-height: 46px;
+    margin-bottom: 12px;
+}
+.category-title h2 {
+    font-size: 1.45rem;
+}
+.category-title button,
+.settings-title button {
+    font-size: 0.92rem;
+    min-height: 38px;
+    padding: 6px 12px;
+}
+#matches:not(:empty) {
+    margin-bottom: 12px;
+}
+#fields {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: minmax(0, 1fr);
+}
+#fields .settings-panel {
+    padding: 0;
+    border-radius: 14px;
+}
+.settings-panel h3 {
+    font-size: 1rem;
+    letter-spacing: 0;
+    padding: 12px 20px;
+    background: color-mix(in srgb, var(--soft) 55%, var(--paper));
+    border-radius: 14px 14px 0 0;
+    color: var(--accent);
+}
+#fields .field,
+#editor #fields .field + .field {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 24px;
+    padding: 16px 20px;
+    border-top: 1px solid var(--line);
+    scroll-margin-block: 104px;
+}
+#fields .field.modified {
+    box-shadow: inset 3px 0 var(--accent);
+    background: color-mix(in srgb, var(--soft) 36%, var(--paper));
+}
+.setting-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.setting-label {
+    display: block;
+    font-weight: 630;
+    font-size: 0.97rem;
+}
+.setting-info small {
+    display: block;
+    line-height: 1.45;
+    font-size: 0.86rem;
+    margin: 4px 0;
+    color: var(--muted);
+}
+.setting-value {
+    display: grid;
+    justify-items: end;
+    gap: 8px;
+    min-width: 0;
+}
+.setting-value :is(input:not([type="checkbox"]), select, textarea) {
+    margin: 0;
+    font-size: 0.95rem;
+    padding: 7px 11px;
+    min-height: 39px;
+    background: var(--bg);
+}
+.setting-value textarea {
+    min-height: 84px;
+    height: 6rem;
+}
+.setting-value input[type="number"] {
+    max-width: 150px;
+}
+.setting-value fieldset {
+    width: 100%;
+    display: grid;
+    gap: 6px;
+}
+.setting-value > input[type="checkbox"] {
+    appearance: none;
+    position: relative;
+    cursor: pointer;
+    width: 44px;
+    height: 25px;
+    min-height: 25px;
+    border: 1px solid transparent;
+    border-radius: 20px;
+    background: var(--muted);
+    margin: 3px 0;
+    padding: 0;
+}
+.setting-value > input[type="checkbox"]::before {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 17px;
+    height: 17px;
+    border-radius: 100%;
+    background: var(--paper);
+}
+.setting-value > input[type="checkbox"]:checked {
+    background: var(--accent);
+}
+.setting-value > input[type="checkbox"]:checked::before {
+    left: 22px;
+}
+.restart-tag,
+.undo {
+    display: inline-block;
+    font-size: 0.76rem;
+    font-weight: 600;
+    border-radius: 5px;
+    min-height: 0;
+    padding: 2px 6px;
+    margin-top: 4px;
+}
+.restart-tag {
+    background: var(--bg);
+    color: var(--muted);
+    margin-right: 8px;
+}
+.undo {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+#editor .actions {
+    align-items: center;
+    z-index: 3;
+    box-shadow: 0 4px 16px #101e2512;
+}
+.edit-state {
+    margin-right: auto;
+    font-size: 0.91rem;
+    font-weight: 600;
+}
+#changed {
+    border: 0;
+    padding: 0;
+    min-height: 32px;
+    color: var(--accent);
+    text-decoration: underline;
+}
+#summary p {
+    overflow-wrap: anywhere;
+}
+@media (max-width: 850px) {
+    .workspace {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+    }
+    .directory {
+        position: static;
+        grid-template-rows: auto auto;
+        grid-template-columns: 1fr 1fr;
+        max-height: none;
+        gap: 8px 12px;
+    }
+    .directory .mobile-category,
+    .directory .level {
+        display: grid;
+    }
+    .directory .level select {
+        width: 100%;
+    }
+    .search-box {
+        grid-column: 1/-1;
+    }
+    #categories {
+        display: none;
+    }
+    .edit-state {
+        width: 100%;
+        justify-content: space-between;
+        gap: 4px;
+    }
+    #editor .actions {
+        gap: 6px;
+        padding: 9px;
+        bottom: 0;
+    }
+    #editor .actions button {
+        font-size: 0.86rem;
+        padding: 5px 9px;
+    }
+}
+@media (max-width: 620px) {
+    #fields .field,
+    #editor #fields .field + .field {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+        padding: 14px;
+    }
+    #fields .field:has(.setting-value > [type="checkbox"]) {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .setting-value {
+        justify-items: start;
+    }
+    .setting-value input[type="number"] {
+        max-width: none;
+    }
+    .settings-panel h3 {
+        padding: 10px 14px;
+    }
+    .settings-title .row {
+        gap: 10px;
+        font-size: 0.88rem;
+    }
+    .settings-title h1 {
+        font-size: 1.55rem;
+    }
+    .category-title h2 {
+        font-size: 1.22rem;
+    }
+}
+@media (forced-colors: active) {
+    .setting-value > input[type="checkbox"] {
+        appearance: auto;
+    }
+    .setting-value > input[type="checkbox"]::before {
+        display: none;
+    }
+}
+
+#fields .settings-panel h3 {
+    margin-bottom: 0;
+}
+#fields .settings-panel h3[hidden] + .field {
+    border-top: 0;
+}
+@media (min-width: 851px) and (min-height: 700px) {
+    body[data-view="settings"] main {
+        display: flex;
+        flex-direction: column;
+        height: calc(100dvh - 75px);
+        min-height: 625px;
+        padding-block: 16px;
+    }
+    body[data-view="settings"] main > * + * {
+        margin-top: 12px;
+    }
+    #editor,
+    .workspace,
+    #settings-content {
+        flex: 1;
+        min-height: 0;
+    }
+    .workspace {
+        grid-template-rows: minmax(0, 1fr);
+        align-items: stretch;
+    }
+    .directory {
+        position: static;
+        max-height: none;
+    }
+    #settings-content {
+        display: flex;
+        flex-direction: column;
+    }
+    #fields {
+        overflow-y: auto;
+        align-content: start;
+        padding: 3px 8px 6px 0;
+        scrollbar-gutter: stable;
+        scrollbar-width: thin;
+    }
+    #editor .actions {
+        position: static;
+    }
+}
+@media (max-width: 480px) {
+    #editor .actions .edit-state {
+        font-size: 0.8rem;
+    }
+    #editor .actions #changed {
+        min-height: 24px;
+        padding: 0;
+    }
+    #editor .actions button {
+        font-size: 0.8rem;
+        padding: 4px 6px;
+    }
+}
+
+.favorite,
+.dependency button,
+#validation button {
+    padding: 3px 5px;
+    border: 0;
+    min-height: 26px;
+    color: var(--accent);
+    background: transparent;
+    font-size: 0.84rem;
+}
+.favorite {
+    font-size: 1.12rem;
+    min-width: 32px;
+}
+.favorite[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--soft);
+}
+.setting-title .favorite[aria-pressed="false"]:not(:hover, :focus-visible) {
+    color: var(--muted);
+}
+.facts {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 0.82rem;
+    color: var(--muted);
+    text-align: end;
+}
+.facts span {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 620px) {
+    .facts {
+        text-align: start;
+    }
+}
+.dependency button,
+#validation button {
+    text-decoration: underline;
+    text-underline-offset: 0.19em;
+    cursor: pointer;
+}
+.field-error:not(:empty),
+.dependency:not([hidden]) {
+    display: block;
+    margin-top: 4px;
+}
+.field-error:not(:empty),
+#validation {
+    color: var(--ink);
+    border-inline-start: 3px solid var(--accent);
+    padding-inline-start: 8px;
+}
+#validation {
+    max-height: 16vh;
+    overflow-y: auto;
+    margin-bottom: 8px;
+    flex-shrink: 0;
+}
+#validation button {
+    text-align: start;
+}
+#conflict {
+    margin-bottom: 12px;
+}
+.setting-value [aria-invalid="true"] {
+    outline: 2px solid var(--accent);
+}
+#settings-content .field {
+    scroll-margin-block: 18px;
+}
+@media (max-width: 850px) {
+    .directory .search-box {
+        grid-column: auto;
+    }
+}

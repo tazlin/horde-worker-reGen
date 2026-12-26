@@ -63,7 +63,7 @@ def open_dashboard(web_port: int = 8000) -> None:
     existing server or spawns a fresh launcher. A spawned launcher detects this host on its socket and
     serves a session *attached* to it rather than spawning a second worker.
     """
-    url = f"http://127.0.0.1:{web_port}"
+    url = f"http://127.0.0.1:{web_port}/open"
     if _web_server_running(web_port):
         import webbrowser
 

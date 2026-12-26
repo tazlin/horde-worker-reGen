@@ -1,0 +1,55 @@
+{% extends "tools/_layout.html" %}
+{% from "tools/_macros.html" import table, command %}
+{% set follow = "on" %}
+{% block controls %}
+{% if data.files and not demo %}
+<details class="card">
+  <summary>Download models before they are requested</summary>
+  <p>The worker normally fetches a model when it first needs it. To fetch some now, choose them here. The worker holds new requests while it downloads. Choose <strong>Take requests again</strong> in <a href="{{ pages['control'].path }}">Worker controls</a> when the files are here.</p>
+  {{ command("choices", "Find models I offer but do not have") }}
+  <div id="picker" hidden>
+    <div class="stack" id="models"></div>
+    <label><input type="checkbox" id="aux"> Include the supporting files needed by each model</label>
+    {{ command("fetch", "Hold requests and download these") }}
+  </div>
+</details>
+{% endif %}
+{% endblock %}
+{% block readings %}
+{% set d = data.downloads %}
+{% if d %}
+<section class="card stack">
+  <h2>{{ "Paused" if d.paused else "Downloading" if data.active else "Nothing downloading" }}</h2>
+  {% if d.error_message %}<p class="error">{{ d.error_message }}</p>{% endif %}
+  {% for job in data.active %}
+  <div>
+    <p>{{ job.model_name }} · {{ job.feature | humanize }}{% if job.percent is not none %} · {{ job.percent | round(1) }}%{% endif %}</p>
+    <progress aria-label="{{ job.model_name }}" max="100" {% if job.percent is not none %}value="{{ job.percent }}"{% endif %}></progress>
+  </div>
+  {% else %}
+  {% if not d.pending %}<p class="muted">Every file needed by the worker is here.</p>{% endif %}
+  {% endfor %}
+  {% if not demo %}
+  <div class="row">
+    {{ command("resume" if d.paused else "pause", "Resume downloads" if d.paused else "Pause downloads", not data.running) }}
+  </div>
+  <details>
+    <summary>Speed limit and download order</summary>
+    <div class="row">
+      <label>Speed limit in KB/s (0 for no limit) <input id="limit" type="number" min="0" value="{{ d.rate_limit_kbps or 0 }}"></label>
+      {{ command("rate", "Set limit", not data.running) }}
+    </div>
+    <div class="row">
+      <label>Download order <select id="policy">{% for policy in data.policies %}<option value="{{ policy }}" {% if policy == d.priority_policy %}selected{% endif %}>{{ policy | humanize }}</option>{% endfor %}</select></label>
+      {{ command("policy", "Set order", not data.running) }}
+    </div>
+  </details>
+  {% endif %}
+</section>
+{{ table("Waiting to download", d.pending, [("Name", "model_name", ""), ("Used for", "feature", "words")]) }}
+{{ table("Could not download", d.failures, [("Name", "model_name", ""), ("Used for", "feature", "words"), ("Reason", "reason", "")]) }}
+<details class="card"><summary>Already here · {{ d.present_model_names | length }}</summary><ul>{% for model in d.present_model_names %}<li>{{ model }}</li>{% endfor %}</ul></details>
+{% else %}
+<p class="notice">The worker has not reported its downloads yet.</p>
+{% endif %}
+{% endblock %}
