@@ -8140,6 +8140,17 @@ class InferenceScheduler:
                 granted_as = "granted at its partial-load seat"
             else:
                 granted_as = "granted by price"
+            measured = plan.verdict.measured
+            observation = ", ".join(
+                f"{name}={value}" for name, value in self._clearance_observation_inputs(plan).items()
+            )
+            request = plan.priced.request
+            logger.debug(
+                f"Clearance grant for job {str(job.id_)[:8]} on process {process_id} ({job.model}): {granted_as}. "
+                f"Candidate {request.candidate_delta_mb} MB net of {request.candidate_held_mb} MB held, "
+                f"device free {measured.device_free_mb} MB, available {measured.available_mb} MB, "
+                f"outstanding reservations {measured.outstanding_reservations_mb:.0f} MB. Observed: {observation}.",
+            )
             self._record_clearance_decision(
                 job,
                 plan,
@@ -8278,6 +8289,7 @@ class InferenceScheduler:
         if self._decision_sink is None or job.id_ is None:
             return
         inputs: FlatScalarMap = {"model": str(job.model), "process_id": plan.process_id}
+        inputs.update(self._clearance_observation_inputs(plan))
         if waiting_can_help is not None:
             inputs["waiting_can_help"] = waiting_can_help
         if booking_change is not None:
@@ -8324,6 +8336,26 @@ class InferenceScheduler:
             reason=reason,
             inputs=inputs,
         )
+
+    def _clearance_observation_inputs(self, plan: ClearancePlan) -> FlatScalarMap:
+        """Return the two observations combined by a clearance price, each with its age in seconds.
+
+        The price nets the slot's reported reservation out of the job's need and compares the rest with the
+        card's measured free memory. The two figures come from different sources at different times. Memory
+        that the slot's process loads or releases between the two is counted on both sides of the comparison
+        or on neither. The verdict is reliable only when the two were taken close together.
+        """
+        observation: FlatScalarMap = {}
+        process_info = self._process_map.get(plan.process_id)
+        if process_info is not None:
+            observation["slot_reserved_mb"] = process_info.process_reserved_mb
+            if process_info.report_sampled_at is not None:
+                observation["slot_report_age_seconds"] = round(time.time() - process_info.report_sampled_at, 3)
+        if plan.priced is not None:
+            measured_at = self._measured_device_free_at(plan.priced.device_index)
+            if measured_at is not None:
+                observation["device_reading_age_seconds"] = round(time.monotonic() - measured_at, 3)
+        return observation
 
     def _terminal_refusal_evidence(self, plan: ClearancePlan, model: str) -> str | None:
         """Name why a refused staged waiter's unpriced sample would crash natively, or None to keep it held.

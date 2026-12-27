@@ -834,6 +834,16 @@ class HordeInferenceProcess(HordeProcess):
         return True
 
     @logger.catch(reraise=True)
+    def _device_reservation_mb(self) -> int | None:
+        """Return this process's allocator reservation on its device (MB), or None without a GPU allocator.
+
+        The reading does not reset the allocator's peak counter, because the memory report resets it.
+        """
+        from hordelib.api import get_process_vram_stats
+
+        stats = get_process_vram_stats(reset_peak=False)
+        return stats.reserved_mb if stats is not None else None
+
     def preload_model(
         self,
         horde_model_name: str,
@@ -902,6 +912,7 @@ class HordeInferenceProcess(HordeProcess):
 
         time_start = time.time()
         peak_sampler = PrivateRamPeakSampler()
+        device_reserved_before_mb = self._device_reservation_mb()
 
         if not self._dry_run_skip_inference:
             with contextlib.nullcontext():  # self.disk_lock:
@@ -963,6 +974,14 @@ class HordeInferenceProcess(HordeProcess):
                     raise
 
         logger.info(f"Preloaded model {horde_model_name}")
+        # The parent prices a preload under the clearance lease as a load into system RAM, so any device memory
+        # taken by the load is outside that price. The backend chooses the diffusion model's first device from
+        # its reading of free memory, and the parent does not control that choice.
+        device_reserved_after_mb = self._device_reservation_mb()
+        logger.debug(
+            f"Preload of {horde_model_name} moved this process's device reservation from "
+            f"{device_reserved_before_mb} MB to {device_reserved_after_mb} MB.",
+        )
         self._active_model_name = horde_model_name
         self._active_model_diffusion_model_only = diffusion_model_only
         self._pending_load_peak_bytes = peak_sampler.peak_bytes
