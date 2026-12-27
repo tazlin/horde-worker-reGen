@@ -67,7 +67,11 @@ from horde_worker_regen.process_management.models.download_scheduler import Down
 from horde_worker_regen.process_management.models.horde_model_map import HordeModelMap
 from horde_worker_regen.process_management.models.model_sizing import any_offered_model_wants_whole_card
 from horde_worker_regen.process_management.resources.admission_identity import admission_margin_mb
-from horde_worker_regen.process_management.resources.device_free_governor import GovernorState, soft_floor_mb
+from horde_worker_regen.process_management.resources.device_free_governor import (
+    GovernorState,
+    hard_floor_mb,
+    soft_floor_mb,
+)
 from horde_worker_regen.process_management.resources.device_memory_source import DeviceMemoryReading
 from horde_worker_regen.process_management.resources.resource_budget import ram_pressure_floor_mb
 from horde_worker_regen.process_management.scheduling.clearance_lease import (
@@ -558,6 +562,25 @@ def is_sampling_at_final_step(process_info: HordeProcessInfo) -> bool:
     return total_steps is not None and total_steps > 0 and current_step is not None and current_step >= total_steps
 
 
+def is_reported_mid_sample(process_info: HordeProcessInfo) -> bool:
+    """Whether the slot's last beat was a sampling step short of the last step of a known schedule.
+
+    The lane keeps ``INFERENCE_STARTING`` from its first step until its job ends, through the decode. A step
+    beat with a position inside the schedule is the evidence that the denoise loop is still running. Once the
+    first sampling pass ends the child sends pipeline beats, including for the steps of a later pass.
+    """
+    current_step = process_info.last_current_step
+    total_steps = process_info.last_total_steps
+    return (
+        process_info.last_heartbeat_type == HordeHeartbeatType.INFERENCE_STEP
+        and current_step is not None
+        and current_step > 0
+        and total_steps is not None
+        and total_steps > 0
+        and not is_sampling_at_final_step(process_info)
+    )
+
+
 def effective_stuck_step_repeat_limit(configured_limit: int, process_info: HordeProcessInfo) -> int:
     """Return how many non-advancing reports this slot may make before the stuck-step watchdog reaps it.
 
@@ -656,6 +679,8 @@ class ProcessLifecycleManager:
     _post_process_processes_should_be_replaced: bool
     _post_process_processes_ending: bool
     _recently_recovered: bool
+    _launches_running_at_recovery: set[int]
+    """Launch identifiers of the inference processes that were already running at the last heuristic recovery."""
     _hung_processes_detected: bool
     _hung_processes_detected_time: float
     _slot_recovery_history: dict[int, list[float]]
@@ -977,6 +1002,7 @@ class ProcessLifecycleManager:
         # ``_vae_lane_replacement_intentional``), so its completion is not counted as a crash recovery.
         self._component_lane_replacement_intentional = False
         self._recently_recovered = False
+        self._launches_running_at_recovery: set[int] = set()
         self._hung_processes_detected = False
         self._hung_processes_detected_time = 0.0
         self._any_replaced = False
@@ -6027,12 +6053,22 @@ class ProcessLifecycleManager:
         # saturation lingering into that gap would reap a healthy idle slot.
         if process_info.last_process_state != HordeProcessState.INFERENCE_STARTING:
             return False
+        # The crawl signals are latched while sampling and outlive it. A slot past its last step is decoding,
+        # and replacing it discards an image that is about to return.
+        if not is_reported_mid_sample(process_info):
+            return False
 
         device_index = process_info.device_index
         saturated_seconds = self._device_saturation_duration_provider(device_index)
         if saturated_seconds < SATURATION_KILL_MIN_SECONDS:
             return False
         if not self._saturation_unresolved_provider(device_index):
+            return False
+        # The saturation episode is debounced and stays open for a sample or two after the card recovers. A
+        # softer rung or a sibling's unload may have just returned the memory, so the latest reading has to be
+        # under the hard floor as well.
+        reading = self._device_reading_provider(device_index)
+        if reading is not None and reading.is_device_wide and reading.free_mb >= hard_floor_mb(reading.total_mb):
             return False
 
         crawling = (
@@ -6161,6 +6197,92 @@ class ProcessLifecycleManager:
             return max(base, min(ceiling, scaled))
         return base
 
+    def _begin_recovery_cooldown(self, replaced: HordeProcessInfo, launches_before: set[int]) -> None:
+        """Open the recovery cooldown and note which other launches were already running.
+
+        The cooldown keeps the startup and pool watchdogs off a replacement while it boots. A launch that was
+        running before the recovery is not booting, and its inference watchdogs keep the deadlines it had.
+        ``launches_before`` is read before the replacement, which puts the new launch in the map.
+        """
+        self._recently_recovered = True
+        self._launches_running_at_recovery = launches_before - {replaced.process_launch_identifier}
+
+    def _replace_if_wedged_mid_inference(
+        self,
+        process_info: HordeProcessInfo,
+        first_step_timeout: int,
+        stuck_step_limit: int | None,
+    ) -> bool:
+        """Replace a slot that is silent past its step timeout or repeats one sampling step, and say whether it was.
+
+        Both watchdogs read the slot's own clocks, so they are also sound for a launch that was running when
+        another slot was recovered.
+        """
+        bridge_data = self._runtime_config.bridge_data
+        if self._process_map.is_stuck_on_inference(
+            process_info.process_id,
+            self._effective_inference_step_timeout(bridge_data, process_info),
+            self._effective_first_step_timeout(bridge_data, process_info, first_step_timeout),
+        ):
+            logger.error(f"{process_info} seems to be stuck mid inference, replacing it")
+            self._action_ledger.record(
+                LedgerEventType.TIMEOUT_DETECTED,
+                process_id=process_info.process_id,
+                os_pid=process_info.os_pid,
+                launch_identifier=process_info.process_launch_identifier,
+                reason="stuck mid inference (no step progress within inference_step_timeout)",
+            )
+            self._replace_inference_process(process_info)
+            return True
+        if stuck_step_limit is not None and self._process_map.is_stuck_on_nonadvancing_step(
+            process_info.process_id,
+            effective_stuck_step_repeat_limit(stuck_step_limit, process_info),
+        ):
+            # Captured before the replacement clears the slot's sampling position, since it decides
+            # whether the in-flight job is retried or handed straight back to the horde.
+            overtime_reap = is_sampling_at_final_step(process_info)
+            if overtime_reap:
+                overtime_reason = (
+                    f"past the doubled ceiling its {process_info.last_total_steps}-step schedule earns for a "
+                    f"legitimate adaptive-solver overshoot; faulting the job without retry"
+                )
+            else:
+                overtime_reason = f"past the configured limit of {stuck_step_limit}"
+            logger.error(
+                f"Inference slot {process_info.process_id} is stuck on a non-advancing sampling step "
+                f"(reported step {process_info.last_current_step}/{process_info.last_total_steps} without "
+                f"advancing {process_info.nonadvancing_step_repeats} times, {overtime_reason}); treating the "
+                f"generation as wedged and replacing it (stuck-step watchdog).",
+            )
+            hung_model = process_info.loaded_horde_model_name
+            # Captured before the replacement, which clears the slot's execution ownership: the quarantine
+            # counter needs to know which job hung so repeated kills of one job cannot look like a
+            # pattern across jobs.
+            owned_job = process_info.current_inference_job()
+            hung_job_id = str(owned_job.id_) if owned_job is not None else None
+            self._action_ledger.record(
+                LedgerEventType.TIMEOUT_DETECTED,
+                process_id=process_info.process_id,
+                os_pid=process_info.os_pid,
+                launch_identifier=process_info.process_launch_identifier,
+                reason="stuck on a non-advancing sampling step (stuck-step watchdog)",
+                detail={"model": hung_model},
+            )
+            self._replace_inference_process(process_info, sampler_overtime_reap=overtime_reap)
+            # Attribute the hang to the model that was sampling. A checkpoint that cannot finish a
+            # generation here kills whichever slot it lands on, and those kills round-robin across slots,
+            # so the per-slot breaker never sees them; only the per-model counter can stop the storm.
+            # Recorded after the replacement so the quarantine sweep also catches the job this slot was
+            # holding, whatever the replacement did with it.
+            if hung_model is not None:
+                self.record_model_incident(
+                    hung_model,
+                    ModelIncidentKind.SAMPLER_HANG,
+                    job_id=hung_job_id,
+                )
+            return True
+        return False
+
     def replace_hung_processes(self) -> bool:
         """Replaces processes that haven't checked in since `process_timeout` seconds in bridgeData."""
         import threading
@@ -6218,11 +6340,6 @@ class ProcessLifecycleManager:
                 daemon=True,
             ).start()
 
-        # The hang/timeout heuristics below are debounced: a just-replaced process is still spinning
-        # up and would otherwise trip the startup / all-processes-timed-out checks before it reports in.
-        if self._recently_recovered:
-            return any_replaced or any_started_pending
-
         # The first sampling step (which trails the cold model-load/encode work) gets a longer grace than
         # a steady step; is_stuck_on_inference floors this at the per-step timeout, so a config value
         # below it is harmless.
@@ -6235,6 +6352,25 @@ class ProcessLifecycleManager:
         if not isinstance(stuck_step_limit, int) or isinstance(stuck_step_limit, bool):
             stuck_step_limit = None
 
+        # The hang/timeout heuristics below are debounced: a just-replaced process is still spinning
+        # up and would otherwise trip the startup / all-processes-timed-out checks before it reports in.
+        # A launch that was already running at the recovery is not spinning up, so its inference watchdogs
+        # still run, one replacement a pass.
+        if self._recently_recovered:
+            for process_info in list(self._process_map.values()):
+                if process_info.process_launch_identifier not in self._launches_running_at_recovery:
+                    continue
+                if self._replace_if_wedged_mid_inference(process_info, first_step_timeout, stuck_step_limit):
+                    self._launches_running_at_recovery.discard(process_info.process_launch_identifier)
+                    any_replaced = True
+                    threading.Thread(
+                        target=timed_unset_recently_recovered,
+                        name="process-recovery-cooldown",
+                        daemon=True,
+                    ).start()
+                    break
+            return any_replaced or any_started_pending
+
         # The parent's freshest WDDM paging attribution (os_pid -> shared MB), empty when there is no
         # current verdict. Read once so every slot is judged against the same snapshot this tick.
         paging_victims = self._wddm_paging_victims_provider(WDDM_PAGING_VICTIM_MAX_AGE_SECONDS)
@@ -6244,145 +6380,80 @@ class ProcessLifecycleManager:
         # its last value, so the raw flag alone would disable the only remedy for that wedge.
         no_jobs_evidence_fresh = self._state.pop_no_jobs_evidence_fresh(now)
 
-        for process_info in list(self._process_map.values()):
-            if self._replace_if_paged_and_slow(process_info, paging_victims, now):
-                any_replaced = True
-                self._recently_recovered = True
-                threading.Thread(
-                    target=timed_unset_recently_recovered,
-                    name="process-recovery-cooldown",
-                    daemon=True,
-                ).start()
-                continue
-            if self._process_map.is_stuck_on_inference(
-                process_info.process_id,
-                self._effective_inference_step_timeout(bridge_data, process_info),
-                self._effective_first_step_timeout(bridge_data, process_info, first_step_timeout),
-            ):
-                logger.error(f"{process_info} seems to be stuck mid inference, replacing it")
-                self._action_ledger.record(
-                    LedgerEventType.TIMEOUT_DETECTED,
-                    process_id=process_info.process_id,
-                    os_pid=process_info.os_pid,
-                    launch_identifier=process_info.process_launch_identifier,
-                    reason="stuck mid inference (no step progress within inference_step_timeout)",
-                )
-                self._replace_inference_process(process_info)
-                any_replaced = True
-                self._recently_recovered = True
-                threading.Thread(
-                    target=timed_unset_recently_recovered,
-                    name="process-recovery-cooldown",
-                    daemon=True,
-                ).start()
-            elif stuck_step_limit is not None and self._process_map.is_stuck_on_nonadvancing_step(
-                process_info.process_id,
-                effective_stuck_step_repeat_limit(stuck_step_limit, process_info),
-            ):
-                # Captured before the replacement clears the slot's sampling position, since it decides
-                # whether the in-flight job is retried or handed straight back to the horde.
-                overtime_reap = is_sampling_at_final_step(process_info)
-                if overtime_reap:
-                    overtime_reason = (
-                        f"past the doubled ceiling its {process_info.last_total_steps}-step schedule earns for a "
-                        f"legitimate adaptive-solver overshoot; faulting the job without retry"
-                    )
-                else:
-                    overtime_reason = f"past the configured limit of {stuck_step_limit}"
-                logger.error(
-                    f"Inference slot {process_info.process_id} is stuck on a non-advancing sampling step "
-                    f"(reported step {process_info.last_current_step}/{process_info.last_total_steps} without "
-                    f"advancing {process_info.nonadvancing_step_repeats} times, {overtime_reason}); treating the "
-                    f"generation as wedged and replacing it (stuck-step watchdog).",
-                )
-                hung_model = process_info.loaded_horde_model_name
-                # Captured before the replacement, which clears the slot's execution ownership: the quarantine
-                # counter needs to know which job hung so repeated kills of one job cannot look like a
-                # pattern across jobs.
-                owned_job = process_info.current_inference_job()
-                hung_job_id = str(owned_job.id_) if owned_job is not None else None
-                self._action_ledger.record(
-                    LedgerEventType.TIMEOUT_DETECTED,
-                    process_id=process_info.process_id,
-                    os_pid=process_info.os_pid,
-                    launch_identifier=process_info.process_launch_identifier,
-                    reason="stuck on a non-advancing sampling step (stuck-step watchdog)",
-                    detail={"model": hung_model},
-                )
-                self._replace_inference_process(process_info, sampler_overtime_reap=overtime_reap)
-                # Attribute the hang to the model that was sampling. A checkpoint that cannot finish a
-                # generation here kills whichever slot it lands on, and those kills round-robin across slots,
-                # so the per-slot breaker never sees them; only the per-model counter can stop the storm.
-                # Recorded after the replacement so the quarantine sweep also catches the job this slot was
-                # holding, whatever the replacement did with it.
-                if hung_model is not None:
-                    self.record_model_incident(
-                        hung_model,
-                        ModelIncidentKind.SAMPLER_HANG,
-                        job_id=hung_job_id,
-                    )
-                any_replaced = True
-                self._recently_recovered = True
-                threading.Thread(
-                    target=timed_unset_recently_recovered,
-                    name="process-recovery-cooldown",
-                    daemon=True,
-                ).start()
-            else:
-                # (timeout, state, message, use_state_duration, suppressed_by_fresh_no_jobs_evidence). Only
-                # the idle condition is about work arriving, so only it is excused while the horde is known
-                # to have nothing: a slot that cannot finish starting, preloading, or post-processing is
-                # broken whatever the horde is sending.
-                conditions: list[tuple[float, HordeProcessState, str, bool, bool]] = [
-                    (
-                        bridge_data.preload_timeout,
-                        HordeProcessState.PRELOADING_MODEL,
-                        "seems to be stuck preloading a model",
-                        False,
-                        False,
-                    ),
-                    (
-                        bridge_data.preload_timeout,
-                        HordeProcessState.PROCESS_STARTING,
-                        "seems to be stuck starting",
-                        False,
-                        False,
-                    ),
-                    (
-                        bridge_data.post_process_timeout + (3 * bridge_data.max_batch),
-                        HordeProcessState.POST_PROCESSING,
-                        "seems to be stuck post processing",
-                        False,
-                        False,
-                    ),
-                    (
-                        bridge_data.post_process_timeout + (3 * bridge_data.max_batch),
-                        HordeProcessState.ALCHEMY_STARTING,
-                        "seems to be stuck running an alchemy form",
-                        True,
-                        False,
-                    ),
-                    (
-                        bridge_data.process_timeout,
-                        HordeProcessState.WAITING_FOR_JOB,
-                        "seems to be stuck idle (silent) while there is work to do",
-                        False,
-                        True,
-                    ),
-                ]
+        launches_before = {process_info.process_launch_identifier for process_info in self._process_map.values()}
+        inference_watchdogs_open = True
 
-                for timeout, state, error_message, use_state_duration, suppressed_when_no_jobs in conditions:
-                    if suppressed_when_no_jobs and no_jobs_evidence_fresh:
-                        continue
-                    if self._check_and_replace_process(
-                        process_info,
-                        timeout,
-                        state,
-                        error_message,
-                        use_state_duration=use_state_duration,
-                    ):
-                        any_replaced = True
-                        self._recently_recovered = True
+        for process_info in list(self._process_map.values()):
+            replaced = False
+            if inference_watchdogs_open:
+                replaced = self._replace_if_paged_and_slow(process_info, paging_victims, now)
+                if not replaced:
+                    replaced = self._replace_if_wedged_mid_inference(
+                        process_info, first_step_timeout, stuck_step_limit
+                    )
+            if replaced:
+                # Ending a child blocks this loop for seconds while the others keep running. Their inference
+                # clocks here are then older than messages already queued. The inference watchdogs close for
+                # the rest of the pass, and the next pass judges the other slots after the control loop has
+                # applied those messages.
+                any_replaced = True
+                inference_watchdogs_open = False
+                self._begin_recovery_cooldown(process_info, launches_before)
+                continue
+            # (timeout, state, message, use_state_duration, suppressed_by_fresh_no_jobs_evidence). Only
+            # the idle condition is about work arriving, so only it is excused while the horde is known
+            # to have nothing: a slot that cannot finish starting, preloading, or post-processing is
+            # broken whatever the horde is sending.
+            conditions: list[tuple[float, HordeProcessState, str, bool, bool]] = [
+                (
+                    bridge_data.preload_timeout,
+                    HordeProcessState.PRELOADING_MODEL,
+                    "seems to be stuck preloading a model",
+                    False,
+                    False,
+                ),
+                (
+                    bridge_data.preload_timeout,
+                    HordeProcessState.PROCESS_STARTING,
+                    "seems to be stuck starting",
+                    False,
+                    False,
+                ),
+                (
+                    bridge_data.post_process_timeout + (3 * bridge_data.max_batch),
+                    HordeProcessState.POST_PROCESSING,
+                    "seems to be stuck post processing",
+                    False,
+                    False,
+                ),
+                (
+                    bridge_data.post_process_timeout + (3 * bridge_data.max_batch),
+                    HordeProcessState.ALCHEMY_STARTING,
+                    "seems to be stuck running an alchemy form",
+                    True,
+                    False,
+                ),
+                (
+                    bridge_data.process_timeout,
+                    HordeProcessState.WAITING_FOR_JOB,
+                    "seems to be stuck idle (silent) while there is work to do",
+                    False,
+                    True,
+                ),
+            ]
+
+            for timeout, state, error_message, use_state_duration, suppressed_when_no_jobs in conditions:
+                if suppressed_when_no_jobs and no_jobs_evidence_fresh:
+                    continue
+                if self._check_and_replace_process(
+                    process_info,
+                    timeout,
+                    state,
+                    error_message,
+                    use_state_duration=use_state_duration,
+                ):
+                    any_replaced = True
+                    self._begin_recovery_cooldown(process_info, launches_before)
 
         if no_jobs_evidence_fresh:
             return any_replaced or any_started_pending

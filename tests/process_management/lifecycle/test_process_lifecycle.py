@@ -19,7 +19,11 @@ from horde_worker_regen.process_management.config.worker_state import (
     WorkerState,
 )
 from horde_worker_regen.process_management.ipc.action_ledger import ActionLedger
-from horde_worker_regen.process_management.ipc.messages import HordeControlFlag, HordeProcessState
+from horde_worker_regen.process_management.ipc.messages import (
+    HordeControlFlag,
+    HordeHeartbeatType,
+    HordeProcessState,
+)
 from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerEventKind
 from horde_worker_regen.process_management.jobs.job_tracker import JobStage, JobTracker
 from horde_worker_regen.process_management.lifecycle import process_lifecycle as process_lifecycle_module
@@ -43,6 +47,11 @@ from horde_worker_regen.process_management.models.aux_prefetch_coordinator impor
 from horde_worker_regen.process_management.process_manager import HordeWorkerProcessManager
 from horde_worker_regen.process_management.resources.admission_identity import admission_margin_mb
 from horde_worker_regen.process_management.resources.device_free_governor import GovernorState
+from horde_worker_regen.process_management.resources.device_memory_source import (
+    DeviceMemoryReading,
+    DeviceMemorySourceKind,
+    ReadingProvenance,
+)
 from horde_worker_regen.process_management.resources.reclaim_ladder import LadderCandidates
 from horde_worker_regen.process_management.resources.resource_budget import CommittedReserveLedger
 from tests.process_management.conftest import (
@@ -1341,6 +1350,85 @@ def test_get_processes_with_model_for_queued_job_preloaded() -> None:
     result = plm.get_processes_with_model_for_queued_job()
 
     assert 1 in result
+
+
+def _silent_sampling_slot(process_id: int, *, launch_identifier: int) -> HordeProcessInfo:
+    """A slot in the denoise loop whose last beat is far older than any step timeout."""
+    proc = make_mock_process_info(process_id, model_name="model", state=HordeProcessState.INFERENCE_STARTING)
+    proc.process_launch_identifier = launch_identifier
+    proc.last_heartbeat_type = HordeHeartbeatType.INFERENCE_STEP
+    proc.last_current_step = 3
+    proc.last_total_steps = 8
+    proc.last_heartbeat_timestamp = time.time() - 10_000
+    proc.last_received_timestamp = time.time()
+    return proc
+
+
+def _replaced_process_ids(plm: ProcessLifecycleManager) -> list[int]:
+    return [call.args[0].process_id for call in plm._replace_inference_process.call_args_list]  # type: ignore[attr-defined]
+
+
+def test_a_pass_replaces_one_silent_slot_and_leaves_the_other_for_a_fresh_pass() -> None:
+    """Ending a slot blocks the parent, so every other slot's clock in the same pass is older than its messages.
+
+    A second slot that resumed during the block would still read as silent. One replacement ends the pass, and
+    the next pass judges the rest after the control loop has applied what arrived.
+    """
+    first = _silent_sampling_slot(1, launch_identifier=11)
+    second = _silent_sampling_slot(2, launch_identifier=12)
+    plm = _make_plm(process_map=ProcessMap({1: first, 2: second}))
+    plm._replace_inference_process = Mock()  # type: ignore[method-assign]
+
+    plm.replace_hung_processes()
+
+    assert _replaced_process_ids(plm) == [1]
+
+
+def test_recovery_rechecks_sibling_progress_after_blocking_retirement() -> None:
+    """A sibling whose progress arrived while the first slot was being ended is not replaced on the next pass."""
+    first = _silent_sampling_slot(1, launch_identifier=11)
+    second = _silent_sampling_slot(2, launch_identifier=12)
+    plm = _make_plm(process_map=ProcessMap({1: first, 2: second}))
+    plm._replace_inference_process = Mock()  # type: ignore[method-assign]
+
+    plm.replace_hung_processes()
+    second.last_heartbeat_timestamp = time.time()
+    plm.replace_hung_processes()
+
+    assert _replaced_process_ids(plm) == [1]
+
+
+def test_recovery_cooldown_preserves_other_launch_silence_deadline() -> None:
+    """A second slot that stays silent is replaced on the next pass, inside the cooldown of the first recovery.
+
+    The cooldown covers a replacement while it boots. A launch that was already running when the recovery
+    happened keeps the deadline it had.
+    """
+    first = _silent_sampling_slot(1, launch_identifier=11)
+    second = _silent_sampling_slot(2, launch_identifier=12)
+    plm = _make_plm(process_map=ProcessMap({1: first, 2: second}))
+    plm._replace_inference_process = Mock()  # type: ignore[method-assign]
+
+    plm.replace_hung_processes()
+    assert plm.recently_recovered is True
+    plm._process_map.pop(1)
+    plm.replace_hung_processes()
+
+    assert _replaced_process_ids(plm) == [1, 2]
+
+
+def test_recovery_cooldown_still_protects_a_launch_started_after_the_recovery() -> None:
+    """A launch that did not exist at the recovery is not judged inside the cooldown, however stale it reads."""
+    first = _silent_sampling_slot(1, launch_identifier=11)
+    plm = _make_plm(process_map=ProcessMap({1: first}))
+    plm._replace_inference_process = Mock()  # type: ignore[method-assign]
+
+    plm.replace_hung_processes()
+    plm._process_map[1] = _silent_sampling_slot(1, launch_identifier=21)
+    plm.replace_hung_processes()
+
+    assert _replaced_process_ids(plm) == [1]
+    assert plm._replace_inference_process.call_args_list[0].args[0] is first  # type: ignore[attr-defined]
 
 
 def test_recently_recovered_property() -> None:
@@ -2671,12 +2759,92 @@ class TestPagedSlowdownWatchdog:
         proc.current_first_step_at = time.time() - elapsed_seconds
         proc.last_heartbeat_timestamp = time.time()
         proc.last_received_timestamp = time.time()
+        proc.last_heartbeat_type = HordeHeartbeatType.INFERENCE_STEP
+        proc.last_current_step = 5
+        proc.last_total_steps = 8
         return proc
 
     @staticmethod
     def _arm_saturation(plm: ProcessLifecycleManager, *, seconds: float = 15.0, unresolved: bool = True) -> None:
         plm._device_saturation_duration_provider = lambda _device_index: seconds
         plm._saturation_unresolved_provider = lambda _device_index: unresolved
+
+    @staticmethod
+    def _set_device_reading(plm: ProcessLifecycleManager, *, free_mb: float) -> None:
+        reading = DeviceMemoryReading(
+            free_mb=free_mb,
+            total_mb=16376.0,
+            source=DeviceMemorySourceKind.NVML,
+            provenance=ReadingProvenance.DEVICE_WIDE,
+        )
+        plm._device_reading_provider = lambda _device_index: reading
+
+    def _replaced(self, proc: HordeProcessInfo, *, free_mb: float | None = None) -> bool:
+        """Run one watchdog pass over a saturated card holding ``proc`` and return whether it was replaced."""
+        plm = _make_plm(process_map=ProcessMap({1: proc}))
+        plm._replace_inference_process = Mock()  # type: ignore[method-assign]
+        self._arm_saturation(plm)
+        if free_mb is not None:
+            self._set_device_reading(plm, free_mb=free_mb)
+        plm.replace_hung_processes()
+        return bool(plm._replace_inference_process.called)
+
+    def test_paging_kill_spares_final_step_despite_latched_crawl(self) -> None:
+        """A slot that reported its last step is decoding, and the crawl signals it latched while sampling stay set.
+
+        Replacing it reclaims nothing the finished sample still holds, and discards an image that is about to
+        return.
+        """
+        proc = self._crawling_slot()
+        proc.last_heartbeat_type = HordeHeartbeatType.PIPELINE_STATE_CHANGE
+        proc.last_current_step = 8
+
+        assert self._replaced(proc) is False
+
+    def test_paging_kill_spares_pipeline_beat_with_later_pass_position(self) -> None:
+        """After the first pass ends, later beats are pipeline beats, whatever step position they report."""
+        proc = self._crawling_slot()
+        proc.last_heartbeat_type = HordeHeartbeatType.PIPELINE_STATE_CHANGE
+        proc.last_current_step = 2
+
+        assert self._replaced(proc) is False
+
+    @pytest.mark.parametrize(
+        ("current_step", "total_steps"),
+        [
+            pytest.param(None, None, id="no-position"),
+            pytest.param(0, 8, id="before-the-first-step"),
+            pytest.param(5, None, id="no-total"),
+            pytest.param(5, 0, id="empty-schedule"),
+        ],
+    )
+    def test_paging_kill_requires_known_positive_sampling_position(
+        self,
+        current_step: int | None,
+        total_steps: int | None,
+    ) -> None:
+        """Without a known position inside the schedule, the silence and stuck-step watchdogs own the slot."""
+        proc = self._crawling_slot()
+        proc.last_current_step = current_step
+        proc.last_total_steps = total_steps
+
+        assert self._replaced(proc) is False
+
+    def test_paging_kill_vetoed_by_raw_recovery_before_governor_debounce(self) -> None:
+        """A reading above the hard floor spares the slot while the debounced saturation episode is still open.
+
+        The governor leaves SATURATED only after consecutive samples, so the episode outlives the memory that a
+        sibling's unload or a paused lane has just returned.
+        """
+        proc = self._crawling_slot()
+
+        assert self._replaced(proc, free_mb=2499.0) is False
+
+    def test_paging_kill_proceeds_on_a_reading_under_the_hard_floor(self) -> None:
+        """A reading that still shows the card under the hard floor leaves the kill as it was."""
+        proc = self._crawling_slot()
+
+        assert self._replaced(proc, free_mb=120.0) is True
 
     def test_saturated_exhausted_and_crawling_slot_is_replaced(self) -> None:
         """All three device-level gates met (SATURATED past horizon, ladder exhausted, slot crawling) replace it."""
