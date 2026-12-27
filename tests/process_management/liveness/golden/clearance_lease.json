@@ -40,6 +40,7 @@
             "candidate_held_mb": 2048.0,
             "device_free_mb": 12598.0,
             "device_index": null,
+            "device_reading_age_seconds": 0.0,
             "encode_boundary_arrived": true,
             "idle_contexts_teardownable": false,
             "lease_wait_seconds": 0.0,
@@ -52,6 +53,7 @@
             "process_id": 0,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "slot_reserved_mb": 2048,
             "sole_residency_holder": false,
             "starved_seconds": 0.0
           },
@@ -152,6 +154,7 @@
             "candidate_held_mb": 6419.0,
             "device_free_mb": 7698.0,
             "device_index": null,
+            "device_reading_age_seconds": 0.0,
             "encode_boundary_arrived": true,
             "idle_contexts_teardownable": false,
             "lease_wait_seconds": 0.0,
@@ -164,6 +167,7 @@
             "process_id": 0,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "slot_reserved_mb": 6948,
             "sole_residency_holder": false,
             "starved_seconds": 0.0
           },
@@ -217,6 +221,7 @@
             "candidate_held_mb": 2048.0,
             "device_free_mb": 12598.0,
             "device_index": null,
+            "device_reading_age_seconds": 0.0,
             "encode_boundary_arrived": true,
             "idle_contexts_teardownable": false,
             "lease_wait_seconds": 0.0,
@@ -229,6 +234,7 @@
             "process_id": 1,
             "reclaimable_idle_model": false,
             "reclaimable_idle_tenancy": false,
+            "slot_reserved_mb": 2048,
             "sole_residency_holder": false,
             "starved_seconds": 0.0
           },

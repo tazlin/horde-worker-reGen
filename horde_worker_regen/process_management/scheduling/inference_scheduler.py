@@ -8350,11 +8350,11 @@ class InferenceScheduler:
         if process_info is not None:
             observation["slot_reserved_mb"] = process_info.process_reserved_mb
             if process_info.report_sampled_at is not None:
-                observation["slot_report_age_seconds"] = round(time.time() - process_info.report_sampled_at, 3)
+                observation["slot_report_age_seconds"] = round(self._clock() - process_info.report_sampled_at, 1)
         if plan.priced is not None:
             measured_at = self._measured_device_free_at(plan.priced.device_index)
             if measured_at is not None:
-                observation["device_reading_age_seconds"] = round(time.monotonic() - measured_at, 3)
+                observation["device_reading_age_seconds"] = round(time.monotonic() - measured_at, 1)
         return observation
 
     def _terminal_refusal_evidence(self, plan: ClearancePlan, model: str) -> str | None:
