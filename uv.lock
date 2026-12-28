@@ -1221,7 +1221,7 @@ wheels = [
 
 [[package]]
 name = "horde-engine"
-version = "7.15.0"
+version = "7.15.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "accelerate" },
@@ -1289,9 +1289,9 @@ dependencies = [
     { name = "yapf" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f4/b5/56b5947b6196240943d9eb5a26796ee4fa460417c4ee90f716e316a92c8d/horde_engine-7.15.0.tar.gz", hash = "sha256:11fbe39c3f5e5d262349049185b459d228c245552697077847c15db8c38a17cb", size = 667487, upload-time = "2026-12-26T18:47:00.271Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fe/17/dc466fd24889e9ade0c5719631aa7b5e7c5786d1433ffeb68de462e817f4/horde_engine-7.15.1.tar.gz", hash = "sha256:c07d8c928d2091148ad3977c3c9df70fa35d6d4b915c7b2bd4e132f89f332eca", size = 670792, upload-time = "2026-12-28T17:07:56.278Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/06/7a/1c647929ccf04f03cb5db27899f9a681170da3c75480ec1bd472e6d07286/horde_engine-7.15.0-py3-none-any.whl", hash = "sha256:a3720f4bc14d53cff6c28bf7395d476a64e805bd84aeab9d54704c8b4d4426aa", size = 816385, upload-time = "2026-12-26T18:46:58.495Z" },
+    { url = "https://files.pythonhosted.org/packages/46/fa/9e344d50e101313de6989e7a9590d699e658e3c1a875876b67e162213e21/horde_engine-7.15.1-py3-none-any.whl", hash = "sha256:8a3d463a209c5e6b3edeb8d926dc97b9118330328a1db2116d1d3b67efa77f64", size = 819739, upload-time = "2026-12-28T17:07:54.755Z" },
 ]
 
 [package.optional-dependencies]
@@ -1512,7 +1512,7 @@ requires-dist = [
     { name = "certifi" },
     { name = "filelock", specifier = ">=3.16" },
     { name = "horde-engine", extras = ["controlnet"], marker = "extra == 'controlnet'" },
-    { name = "horde-engine", extras = ["layerdiffuse", "upscale-extra"], specifier = ">=7.15.0,<8.0.0" },
+    { name = "horde-engine", extras = ["layerdiffuse", "upscale-extra"], specifier = ">=7.15.1,<8.0.0" },
     { name = "horde-engine", extras = ["rembg"], marker = "extra == 'post-processing'" },
     { name = "horde-image-utilities", specifier = "~=0.3.2" },
     { name = "horde-model-reference", specifier = ">=8.7.1,<9.0.0" },
