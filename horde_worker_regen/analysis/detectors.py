@@ -844,6 +844,8 @@ class _OfferEdge:
     timestamp: datetime
     withheld_reason: _OfferWithheldReason | None
     """Why the offer went off at this line, or None where it came back on."""
+    offered_before: bool = False
+    """Whether the line states that the offer was on until this change."""
 
 
 @dataclass(frozen=True)
@@ -888,7 +890,12 @@ def _offer_edge(record: LogRecord) -> _OfferEdge | None:
         return None
     withheld = _OFFER_WITHHELD_RE.search(record.message)
     if withheld is not None:
-        return _OfferEdge(record, record.timestamp, _classify_offer_reason(withheld.group("reason")))
+        return _OfferEdge(
+            record,
+            record.timestamp,
+            _classify_offer_reason(withheld.group("reason")),
+            offered_before=withheld.group("before") == "offered",
+        )
     if any(pattern.search(record.message) for pattern in _LEGACY_ADVERTISING_CLOSED_RES):
         return _OfferEdge(record, record.timestamp, _OfferWithheldReason.LEGACY_HEADROOM_GATE)
     if (
@@ -928,16 +935,23 @@ def _offer_timeline(
     edges: list[_OfferEdge],
     session_end: datetime,
     silences: list[tuple[datetime, datetime]],
+    evidence_start: datetime | None = None,
 ) -> _OfferTimeline:
     """Walk the edges in order and total the recorded time on each side, up to ``session_end``.
 
-    Time before the first edge and log silences after it are unknown and not counted. A repeated edge for the
-    state already in force (a legacy gate's hold line while it was already closed) changes nothing.
+    Log silences are unknown and not counted. Time before the first edge is unknown too, unless that edge
+    states that the offer was on until then. A capture that begins mid-run, such as a rotated log, then
+    counts as offered from ``evidence_start``, so a brief withhold near its start is weighed against the
+    time the capture shows. A repeated edge for the state already in force (a legacy gate's hold line
+    while it was already closed) changes nothing.
     """
     timeline = _OfferTimeline()
     offered: bool | None = None
     reason: _OfferWithheldReason | None = None
     since: datetime | None = None
+    if edges and edges[0].offered_before and evidence_start is not None:
+        offered = True
+        since = evidence_start
     stretch_open: _OfferEdge | None = None
 
     def accrue(until: datetime) -> None:
@@ -995,8 +1009,9 @@ def detect_post_processing_offer_withheld(context: SessionContext) -> list[Findi
 
     The offer's state is rebuilt from its edge lines alone: a current worker's offer-changed line, or the
     headroom gate's advertising lines from a worker up to 18.8.1. The state is unknown until the first edge,
-    and that time is left out, so a capture that begins mid-run is not read as either side. A log silence
-    after it is left out the same way (:data:`_OFFER_EVIDENCE_GAP_SECONDS`). Fires on the
+    and that time is left out, so a capture that begins mid-run is not read as either side. The exception is
+    a first edge that states the offer was on until then, which counts the capture's start as offered. A log
+    silence after it is left out the same way (:data:`_OFFER_EVIDENCE_GAP_SECONDS`). Fires on the
     withheld share or on one long stretch, since a short session can hide a long outage behind a low share.
     The advice follows the reason that held the offer off longest.
     """
@@ -1006,7 +1021,8 @@ def detect_post_processing_offer_withheld(context: SessionContext) -> list[Findi
     if not edges:
         return []
     session_end = end or max(record.timestamp for record in records if record.timestamp is not None)
-    timeline = _offer_timeline(edges, session_end, _log_silences(records))
+    evidence_start = min((record.timestamp for record in records if record.timestamp is not None), default=None)
+    timeline = _offer_timeline(edges, session_end, _log_silences(records), evidence_start)
     withheld_seconds = sum(timeline.withheld_seconds.values())
     observed_seconds = withheld_seconds + timeline.offered_seconds
     if withheld_seconds <= 0 or not timeline.stretches:
@@ -1017,7 +1033,10 @@ def detect_post_processing_offer_withheld(context: SessionContext) -> list[Findi
         return []
 
     dominant = max(timeline.withheld_seconds, key=lambda kind: timeline.withheld_seconds[kind])
-    before_first_edge = (edges[0].timestamp - start).total_seconds() if start is not None else 0.0
+    first_edge_dates_the_start = edges[0].offered_before and evidence_start is not None
+    before_first_edge = (
+        (edges[0].timestamp - start).total_seconds() if start is not None and not first_edge_dates_the_start else 0.0
+    )
     unknown_seconds = before_first_edge + timeline.silent_seconds
     closed_line = (
         f"longest stretch ended: {_evidence(longest.closed_by)}"

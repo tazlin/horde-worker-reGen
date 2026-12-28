@@ -2987,6 +2987,42 @@ class TestPostProcessingOfferWithheld:
             "21 min were left out, because they came before the first logged change or while the log was silent."
         )
 
+    def test_a_first_edge_that_states_the_offer_was_on_counts_the_time_before_it(self, tmp_path: Path) -> None:
+        """Twenty minutes off after 21 on and before 1 on is 48 percent, with nothing left out."""
+        bridge = self._bridge(
+            _post_processing_offer("17:14:00.000", "offered", withheld_reason=_ARBITER_WITHHELD_REASON),
+            _post_processing_offer("17:34:00.000", "withheld"),
+        )
+        finding = _diagnose(tmp_path, bridge)[self._FINDING]
+        assert "off for 48 percent" in finding.headline
+        assert finding.evidence[0].startswith("Off for 20 min and on for 22 min. 0 min were left out")
+
+    def test_a_log_silence_before_a_first_edge_that_dates_the_start_is_left_out_once(self, tmp_path: Path) -> None:
+        """Twenty silent minutes before the first edge count toward neither side, so 9 of 22 recorded minutes are off."""
+        bridge = self._bridge(
+            "2026-06-28 17:00:00.000 | INFO | x:y:1 - Last line before the silence",
+            "2026-06-28 17:20:00.000 | INFO | x:y:1 - First line after the silence",
+            _post_processing_offer("17:25:00.000", "offered", withheld_reason=_ARBITER_WITHHELD_REASON),
+            _post_processing_offer("17:34:00.000", "withheld"),
+            silent_minutes=range(7, 27),
+        )
+        finding = _diagnose(tmp_path, bridge)[self._FINDING]
+        assert "off for 41 percent" in finding.headline
+        assert finding.evidence[0].startswith("Off for 9 min and on for 13 min. 20 min were left out")
+
+    def test_a_brief_withhold_at_the_start_of_a_capture_that_began_mid_run_does_not_fire(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A rotated log opens on an offer that was on, so 20 seconds off is weighed against its minutes."""
+        bridge = self._bridge(
+            _post_processing_offer("16:57:00.000", "offered", withheld_reason=_ARBITER_WITHHELD_REASON),
+            _post_processing_offer("16:57:20.000", "withheld"),
+            "2026-06-28 16:57:25.000 | INFO | x:y:1 - Last line of the capture",
+        )
+        truncated = bridge[: bridge.index("Last line of the capture") + len("Last line of the capture")]
+        assert self._FINDING not in _diagnose(tmp_path, truncated)
+
     def test_a_log_silence_inside_a_stretch_is_not_counted(self, tmp_path: Path) -> None:
         """Twenty silent minutes inside a stretch count toward neither side, so 10 of 21 recorded minutes are off.
 
