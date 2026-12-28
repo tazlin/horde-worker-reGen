@@ -372,8 +372,18 @@ class WorkerConfigSummary(BaseModel):
     custom_model_issues: tuple[str, ...] = ()
     max_power: int = 8
     max_threads: int = 1
+    configured_max_threads: int | None = None
+    """Image limit from the loaded configuration before session controls or capacity clamps."""
     max_threads_ceiling: int | None = None
     """Current provisioned limit for live image concurrency. Older workers omit it."""
+
+    @property
+    def temporary_image_limit(self) -> bool:
+        """Whether the live cap differs from what a reload of the same settings would apply."""
+        if not self.dreamer or self.configured_max_threads is None or self.max_threads_ceiling is None:
+            return False
+        return self.max_threads != max(1, min(self.configured_max_threads, self.max_threads_ceiling))
+
     queue_size: int = 1
     standby_job_when_busy: bool = True
     """Whether a busy card may request one more job shortly before a running job finishes."""

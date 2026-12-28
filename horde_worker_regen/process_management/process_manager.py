@@ -9261,6 +9261,7 @@ class HordeWorkerProcessManager:
             custom_model_issues=bridge_data.custom_model_issue_summaries,
             max_power=capacity_settings.max_power,
             max_threads=capacity_settings.max_threads,
+            configured_max_threads=bridge_data.max_threads,
             max_threads_ceiling=self._runtime_config.max_threads_ceiling,
             queue_size=capacity_settings.queue_size,
             standby_job_when_busy=bridge_data.standby_job_when_busy,

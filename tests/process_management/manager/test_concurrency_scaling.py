@@ -56,9 +56,12 @@ class TestManagerSetConcurrency:
     def test_apply_set_concurrency_updates_threads_and_scales(self) -> None:
         """Applying SET_CONCURRENCY adjusts the live cap and scales the process count."""
         manager = make_testable_process_manager(max_threads=4)
-        manager._process_lifecycle = Mock()
+        manager._process_lifecycle.scale_inference_processes = Mock()
         manager._apply_set_concurrency(target_threads=2, target_processes=3)
         assert manager._runtime_config.effective_max_threads == 2
+        config = manager._build_worker_state_snapshot().config
+        assert config.configured_max_threads == 4 and config.max_threads == 2
+        assert config.temporary_image_limit
         assert manager.max_concurrent_inference_processes == 2
         manager._process_lifecycle.scale_inference_processes.assert_called_once_with(3)
 
