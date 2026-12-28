@@ -58,20 +58,20 @@ def detect_holds(*, idle_minutes: int, on_battery: bool, applications: tuple[str
         except (AttributeError, OSError):
             idle = None
         if idle is None:
-            reasons.append("Could not check how long this session has been idle.")
+            reasons.append("Could not check how long the worker's Windows session has been idle.")
         elif idle < idle_minutes * 60:
-            reasons.append("Waiting for this computer to be idle.")
+            reasons.append("Waiting for the worker's Windows session to be idle.")
     if on_battery:
         try:
             battery = psutil.sensors_battery()
         except (AttributeError, NotImplementedError, OSError, psutil.Error):
-            reasons.append("Could not check whether this computer is on battery power.")
+            reasons.append("Could not check whether the worker computer is on battery power.")
         else:
             # psutil returns None on a machine without a battery.
             if battery is not None and battery.power_plugged is None:
-                reasons.append("Could not check whether this computer is on battery power.")
+                reasons.append("Could not check whether the worker computer is on battery power.")
             elif battery is not None and not battery.power_plugged:
-                reasons.append("This computer is on battery power.")
+                reasons.append("The worker computer is on battery power.")
     if applications and (reason := _application_hold(applications)):
         reasons.append(reason)
     return tuple(reasons)

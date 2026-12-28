@@ -107,7 +107,7 @@
         busy = true;
         ticket++;
         button.disabled = true;
-        showMessage(action === "plan" ? "Checking this computer and its model files…" : "Sending…");
+        showMessage(action === "plan" ? "Checking the worker computer and its model files…" : "Sending…");
         try {
             const result = await api("/native/api/" + page, payload);
             showMessage(result.message);

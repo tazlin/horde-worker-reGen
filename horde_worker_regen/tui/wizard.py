@@ -282,7 +282,7 @@ class GettingStartedScreen(Screen[bool]):
                 for key, label in (("max_context_length", "Context length"), ("max_length", "Longest response")):
                     yield Static(f"{label} (tokens)")
                     yield Input(id=f"gs-{key}", type="integer")
-            yield Static("What will this computer offer?", id="gs-offer", classes="horde-card-title")
+            yield Static("What will the worker offer?", id="gs-offer", classes="horde-card-title")
             with Vertical(id="gs-presets"):
                 yield Checkbox("Keep current image models and features", id="gs-keep")
                 with Horizontal(id="gs-preset-row"):

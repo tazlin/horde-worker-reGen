@@ -11,7 +11,7 @@
   </header>
   <section class="card stack">
     <h2>Current settings</h2>
-    <p>Profiles include {{ data.count }} portable settings from the saved configuration, including switches, limits and menu choices. Credentials, names, addresses, paths, model lists and custom YAML stay on this computer.</p>
+    <p>Profiles include {{ data.count }} portable settings from the saved configuration, including switches, limits and menu choices. Credentials, names, addresses, paths, model lists and custom YAML stay on the worker computer.</p>
     <div class="row">
       <button id="capture" {% if data.warning %}disabled{% endif %}>Save a version</button>
       <button id="export">Download profile</button>
@@ -21,7 +21,7 @@
   </section>
   <section class="card stack">
     <h2>Saved versions</h2>
-    <p>The last {{ data.limit }} versions from native setup and settings saves are kept on this computer.</p>
+    <p>The last {{ data.limit }} versions from native setup and settings saves are kept on the worker computer.</p>
     {% if data.warning %}
       <p class="error" role="alert">{{ data.warning }}</p>
     {% elif data.entries %}

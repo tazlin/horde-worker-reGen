@@ -46,7 +46,7 @@
       <dt>Model</dt><dd>A large file used to make one kind of image or text. Your worker can only serve requests for models that are already downloaded.</dd>
       <dt>Worker name</dt><dd>The public name of your worker in the horde's list. Each kind of work has a separate name.</dd>
       <dt>Pause</dt><dd>Stop taking new requests for now. The worker keeps running.</dd>
-      <dt>Maintenance mode</dt><dd>A flag stored on the horde. While it is on, the horde does not send your worker any requests. Pause exists only on this computer.</dd>
+      <dt>Maintenance mode</dt><dd>A flag stored on the horde. While it is on, the horde does not send your worker any requests. Pause affects only this worker and leaves the horde flag unchanged.</dd>
       <dt>Graphics card memory</dt><dd>Also called VRAM. It limits how large a model your worker can load and how many requests it can run together.</dd>
     </dl>
   </section>
@@ -55,7 +55,7 @@
     <h2>Ask for help</h2>
     <p>Volunteers answer questions in <a href="https://discord.com/channels/781145214752129095/1076124012305993768" rel="noopener noreferrer" target="_blank">#local-workers on the AI Horde Discord ↗</a>. New here? <a href="https://discord.gg/3DxrhksKzn" rel="noopener noreferrer" target="_blank">Join the Discord first ↗</a>.</p>
     <div data-page="logs" {% if not can_open(pages['logs'].page) %}hidden{% endif %} class="stack">
-      <p>A helper will usually ask for a <strong>support bundle</strong>. It is one zip file with the worker's recent logs and a summary of this computer. Your API key and tokens are removed from it.</p>
+      <p>A helper will usually ask for a <strong>support bundle</strong>. It is one zip file with the worker's recent logs and a summary of the worker computer. Your API key and tokens are removed from it.</p>
       <div class="row">
         <button type="button" class="primary" id="make-bundle">Make a support bundle</button>
         <a id="bundle-link" class="button" hidden download>Download the bundle</a>

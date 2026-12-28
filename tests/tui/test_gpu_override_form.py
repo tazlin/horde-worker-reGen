@@ -141,7 +141,7 @@ def test_banner_wording_per_probe_state(tmp_path: Path) -> None:
 
     editor.set_probing(True)
     probing = editor._banner_text()
-    assert "Looking for this machine's GPUs now" in probing and "below" not in probing
+    assert "Looking for installed GPUs now" in probing and "below" not in probing
 
     # An empty probe result is reported as such, with the next step, not by reverting to the pre-probe text.
     editor.set_installed_cards([])

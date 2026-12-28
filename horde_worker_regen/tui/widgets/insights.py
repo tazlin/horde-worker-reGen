@@ -291,7 +291,7 @@ class InsightsView(VerticalScroll):
         """A static pointer to the full benchmark sweep (the in-TUI Benchmark tab, or the CLI)."""
         body = Text.assemble(
             (
-                "The benchmark finds the load this machine sustains and suggests bridgeData settings. Run it "
+                "The benchmark finds the load the hardware sustains and suggests bridgeData settings. Run it "
                 "from the ",
                 "grey70",
             ),

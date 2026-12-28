@@ -36,7 +36,7 @@ function setupForm() {
     const cpu = model.cpu_only;
     const available = model.keep_images || model.presets.some((p) => p.selectable);
     $("#recommendation").textContent = model.demo
-        ? "The simulation uses sample hardware. It cannot measure your computer's performance."
+        ? "The simulation uses sample hardware. It cannot measure the worker computer's performance."
         : cpu
           ? "This installation uses the CPU. Start with image processing. Generating images needs graphics card support."
           : !available

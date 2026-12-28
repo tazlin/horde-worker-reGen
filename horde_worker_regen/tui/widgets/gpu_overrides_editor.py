@@ -305,7 +305,7 @@ class GpuOverridesEditor(Vertical):
         count = self._detected_count or len(self._installed)
         if count:
             prefix = ""
-            headline = "This machine has 1 GPU detected." if count == 1 else f"{count} GPUs detected."
+            headline = "1 GPU detected." if count == 1 else f"{count} GPUs detected."
         elif self._remembered:
             count = len(self._remembered)
             prefix = f"{self._saved_list_note()} "
@@ -329,7 +329,7 @@ class GpuOverridesEditor(Vertical):
         """The banner while no source has named a card: probing, probed and empty, or not yet probed."""
         lead = "[b]Per-card overrides[/b] apply only when this worker drives more than one GPU."
         if self._probing:
-            return f"{lead} Looking for this machine's GPUs now."
+            return f"{lead} Looking for installed GPUs now."
         if self._probe_answered:
             # The probe runs once per session, so the next step is the worker, which reports its own cards.
             return f"{lead} [b]No GPUs were found by the probe.[/b] Start the worker to list the cards it drives."

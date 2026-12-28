@@ -128,7 +128,7 @@ class Availability:
             from horde_worker_regen.tui.device_activity import supports_idle
 
             if request.idle_minutes and not supports_idle():
-                self.error = "Idle detection is unavailable on this computer."
+                self.error = "Idle detection is unavailable on the worker computer."
                 return
             policy = DevicePausePolicy(
                 idle_minutes=request.idle_minutes, on_battery=request.on_battery, applications=request.applications
