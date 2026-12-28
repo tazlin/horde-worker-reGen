@@ -23,9 +23,11 @@ def _idle_seconds() -> float | None:
         return None
     info = _LastInputInfo()
     info.cbSize = ctypes.sizeof(info)
-    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+    # ``windll`` exists only on Windows, and the platform check above guards these reads.
+    windll = ctypes.windll  # pyrefly: ignore[missing-attribute]
+    if not windll.user32.GetLastInputInfo(ctypes.byref(info)):
         return None
-    return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+    return ((windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
 
 
 def _executable_key(name: str) -> str:
