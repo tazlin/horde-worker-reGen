@@ -497,6 +497,32 @@ class TestDominantRunCopy:
         )
         assert run_lane.last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM  # type: ignore[attr-defined]
 
+    async def test_the_sweep_spares_a_teardown_residencys_copy_while_it_has_a_next_job(self) -> None:
+        """The head escalation leaves a rung-2 residency's copy on the card while a job for its model can be seated.
+
+        The head's model cannot load while the residency stands, so the unload would only make the residency's
+        next job reload the weights. With no job left for the model the copy is an idle resident and is taken.
+        """
+        scheduler, _jobs = await _worker(
+            slots={0: _slot(0, model=None), 1: _slot(1, model="heavy")}, pending=["other", "heavy"]
+        )
+        scheduler._whole_card_ledger.record_grant(None, model="heavy", forecast=None, cooldown_until=0.0, now=0.0)
+        snapshot = scheduler.snapshot()
+        assert snapshot.dominant_runs == {}, "a teardown residency is not a run"
+        assert pricing.has_reclaimable_idle_model(snapshot, 0, for_head_of_queue=True, device_index=None) is False
+        assert (
+            scheduler.unload_models_from_vram(scheduler._process_map[0], under_pressure=True, for_head_of_queue=True)
+            is False
+        )
+
+        scheduler, _jobs = await _worker(
+            slots={0: _slot(0, model=None), 1: _slot(1, model="heavy")}, pending=["other"]
+        )
+        scheduler._whole_card_ledger.record_grant(None, model="heavy", forecast=None, cooldown_until=0.0, now=0.0)
+        snapshot = scheduler.snapshot()
+        assert snapshot.pop_claim_model is None, "precondition: no claim stands in for a queued job"
+        assert pricing.has_reclaimable_idle_model(snapshot, 0, for_head_of_queue=True, device_index=None) is True
+
     async def _stranger_beside_run(self, *, room_closable: bool):  # noqa: ANN202
         """The run's copy idle on slot 1, a different-model job dispatched to slot 0, the run's next job held.
 

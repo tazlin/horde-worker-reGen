@@ -1372,6 +1372,12 @@ def sweep_spares_idle_copy(
     included. Another head that needs its room waits for the run to end, since the run's next job would
     otherwise reload the weights the sweep took.
 
+    The copy of any model that holds a whole-card residency is spared on the same terms while the model has a
+    next job that can be seated (:func:`model_has_next_job`), the head escalation included. Another model cannot
+    load while the residency stands, so the unload would free room that only the residency's next job can
+    take, and that job would reload the weights. Once the residency has no next job the copy is an idle
+    resident again and the escalation takes it.
+
     A ready seat (:func:`ready_seat_process_ids`) is spared first. Dispatch runs later in the same cycle and
     starts its job there with no load. Unloading the copy frees room the reload takes back a tick later, and
     the job's start pays a load it did not need.
@@ -1390,6 +1396,8 @@ def sweep_spares_idle_copy(
     if slot.model is None:
         return False
     if copy_belongs_to_dominant_run(snapshot, slot.model, snapshot.routing_device_index(slot)):
+        return True
+    if slot.model in snapshot.whole_card_held_models and model_has_next_job(snapshot, slot.model):
         return True
     in_progress = frozenset(snapshot.queue.in_progress)
     head_id = next((job_id for job_id in snapshot.queue.pending_in_pop_order if job_id not in in_progress), None)
