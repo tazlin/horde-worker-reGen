@@ -354,6 +354,23 @@ class ClearanceLeaseProxy:
         self._granted_device_free_measured_at = None
         return measured_at
 
+    def peek_cleared_device_free_measured_at(self) -> float | None:
+        """Child-side: return when the standing grant's figure was read, without taking the permit.
+
+        The parent rewrites the figure of a grant whose permit is untaken at each control step, so hordelib
+        polls this before its acquire to wait for a reading taken after its own text encoder release. None once
+        this job consumed its grant, and None when the parent has not written a figure for this job.
+        """
+        if self._grant_consumed:
+            return None
+        return _read_shared_figure(self._cleared_device_free_at)
+
+    def _peek_staged_device_free_measured_at(self) -> float | None:
+        """Child-side: the stage grant's counterpart of :meth:`peek_cleared_device_free_measured_at`."""
+        if self._stage_consumed:
+            return None
+        return _read_shared_figure(self._staged_device_free_at)
+
     def take_cleared_sampling_reserve_mb(self) -> float | None:
         """Return the activation reserve (MB) the parent priced this child's grant with, once.
 
@@ -619,9 +636,9 @@ class ClearanceStageLease:
 
     A view over one :class:`ClearanceLeaseProxy`, which owns the permit and its per-job state, registered with
     hordelib as its stage lease. It satisfies hordelib's ``SamplingLease``, ``ClearanceTruthLease``,
-    ``ClearanceFigureTimeLease`` and ``ClearanceReserveLease`` protocols. The parent reconciles a stage grant by
-    job correlation, so :meth:`release` does not signal the parent. The release runs the proxy's stage-release
-    callback, which the child uses to report the uploaded weights.
+    ``ClearanceFigureTimeLease``, ``ClearanceFigurePeekLease`` and ``ClearanceReserveLease`` protocols. The parent
+    reconciles a stage grant by job correlation, so :meth:`release` does not signal the parent. The release runs
+    the proxy's stage-release callback, which the child uses to report the uploaded weights.
     """
 
     def __init__(self, proxy: ClearanceLeaseProxy) -> None:
@@ -657,6 +674,13 @@ class ClearanceStageLease:
         None when :meth:`take_cleared_device_free_mb` would be None, or the parent had no time for the reading.
         """
         return self._proxy._take_staged_device_free_measured_at()
+
+    def peek_cleared_device_free_measured_at(self) -> float | None:
+        """Return when the standing stage grant's figure was read, without taking the stage permit.
+
+        None once this job took its stage permit, and None when the parent has not written a stage figure.
+        """
+        return self._proxy._peek_staged_device_free_measured_at()
 
     def take_cleared_sampling_reserve_mb(self) -> float | None:
         """Return the activation reserve (MB) the parent priced this child's stage grant with, once.
@@ -1408,6 +1432,7 @@ class ClearanceController:
         time beside the figure.
 
         Once a cleared child takes its stage permit, keep the sample grant's free-VRAM reading from before upload.
+        The last reading before upload is the one the stage figure was last rewritten with.
         The child subtracts allocation growth using reservation checkpoints taken after each load. Refreshing the
         reading during upload would count uploaded weights twice. ComfyUI would then unload those weights to
         restore the reserve and reload them repeatedly during sampling.
@@ -1426,14 +1451,17 @@ class ClearanceController:
             if proxy is None:
                 continue
             sampling_reserve_mb = sampling_reserve_by_pid.get(process_id)
-            proxy._parent_refresh_stage_figure(
+            stage_rewritten = proxy._parent_refresh_stage_figure(
                 device_free_mb=device_free_mb,
                 sampling_reserve_mb=sampling_reserve_mb,
                 device_free_measured_at=device_free_measured_at,
             )
             if state is not GrantState.CLEARED:
                 continue
-            upload_begun = proxy._parent_stage_permit_taken()
+            # A stage figure rewritten in this step shows the upload had not begun at this step's reading, so the
+            # sample figure takes the same reading even when the child takes the stage permit before the probe.
+            # The two figures then describe the same card, and the sample rebase does not return to an older one.
+            upload_begun = not stage_rewritten and proxy._parent_stage_permit_taken()
             refresh = proxy._parent_refresh_grant_figure(
                 device_free_mb=None if upload_begun else device_free_mb,
                 sampling_reserve_mb=sampling_reserve_mb,

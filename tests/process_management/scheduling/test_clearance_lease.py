@@ -1492,6 +1492,40 @@ class TestGrantCarriesMeasurementTime:
         assert proxy.take_cleared_device_free_mb() == 16_500.0
         assert proxy.take_cleared_device_free_measured_at() == 102.0
 
+    def test_the_child_can_read_the_time_of_a_standing_figure_without_taking_the_permit(self) -> None:
+        """The peek follows each rewrite, leaves the grant for the acquire, and is None once the grant is consumed."""
+        controller = _controller()
+        proxy = _timed_proxy()
+        controller.register(2, proxy)
+        staged = _staged_child(proxy, job_id="job-a")
+        assert proxy.peek_cleared_device_free_measured_at() is None, "no figure before the grant"
+
+        controller.step(_inputs(staged=staged, device_free_mb=13_500.0, measured_at=100.0), admit_fn=_always_admit)
+        assert proxy.peek_cleared_device_free_measured_at() == 100.0
+        controller.step(_inputs(staged=staged, device_free_mb=16_500.0, measured_at=101.0), admit_fn=_always_admit)
+        assert proxy.peek_cleared_device_free_measured_at() == 101.0, "the peek left the permit for the rewrite"
+
+        assert proxy.acquire(True, 0.0) is True
+        assert proxy.take_cleared_device_free_mb() == 16_500.0
+        assert proxy.take_cleared_device_free_measured_at() == 101.0
+        assert proxy.peek_cleared_device_free_measured_at() is None, "a consumed grant has no standing figure"
+
+    def test_the_stage_lease_peeks_the_stage_figures_time(self) -> None:
+        """The stage view reads the stage grant's time, apart from the sampling grant's, until the stage is taken."""
+        proxy = _timed_proxy(with_stage=True)
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        proxy.begin_job()
+        assert stage_lease.peek_cleared_device_free_measured_at() is None
+
+        proxy._parent_grant_stage(device_free_mb=9_000.0, sampling_reserve_mb=None, device_free_measured_at=200.0)
+
+        assert stage_lease.peek_cleared_device_free_measured_at() == 200.0
+        assert proxy.peek_cleared_device_free_measured_at() is None, "the sampling grant has no figure yet"
+        assert stage_lease.acquire(True, 0.0) is True
+        assert stage_lease.take_cleared_device_free_measured_at() == 200.0
+        assert stage_lease.peek_cleared_device_free_measured_at() is None
+
     def test_a_step_without_a_reading_keeps_the_last_time(self) -> None:
         """An unread step leaves the unconsumed grant's time beside the figure it kept."""
         controller = _controller()
@@ -1668,6 +1702,53 @@ class TestGrantCarriesMeasurementTime:
         assert proxy.acquire(True, 0.0) is True
         assert proxy.take_cleared_device_free_mb() == 9_373.0
         assert proxy.take_cleared_device_free_measured_at() == 300.0
+
+    def test_a_stage_take_right_after_the_stage_rewrite_leaves_both_figures_on_one_reading(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A child that takes the stage permit between the stage rewrite and the probe gets the same reading twice.
+
+        The stage figure sizes the upload and the sample figure is rebased on afterwards. A sample figure left on
+        the reading before would undo the stage rebase.
+        """
+        controller = _controller(tail=False)
+        proxy = _timed_proxy(with_stage=True)
+        controller.register(2, proxy)
+        proxy.begin_job()
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        waiters = (_job_waiter(2, 1),)
+        controller.step(
+            _inputs(staged=waiters, device_free_mb=4_544.0, measured_at=300.0),
+            admit_fn=_always_admit,
+            stage_admit_fn=_RecordingAdmit(True),
+        )
+        assert controller.grant_state(2) is GrantState.CLEARED
+        rewrite_stage = proxy._parent_refresh_stage_figure
+
+        def rewrite_then_child_takes_the_stage(**figures: float | None) -> bool:
+            rewritten = rewrite_stage(**figures)  # type: ignore[arg-type]
+            assert stage_lease.acquire(True, 0.0) is True
+            return rewritten
+
+        monkeypatch.setattr(proxy, "_parent_refresh_stage_figure", rewrite_then_child_takes_the_stage)
+        controller.step(
+            _inputs(staged=waiters, device_free_mb=11_547.0, measured_at=300.3),
+            admit_fn=_always_admit,
+            stage_admit_fn=_RecordingAdmit(True),
+        )
+        monkeypatch.undo()
+        controller.step(
+            _inputs(staged=waiters, device_free_mb=6_000.0, measured_at=300.6),
+            admit_fn=_always_admit,
+            stage_admit_fn=_RecordingAdmit(True),
+        )
+
+        assert stage_lease.take_cleared_device_free_mb() == 11_547.0
+        assert proxy.acquire(True, 0.0) is True
+        assert proxy.take_cleared_device_free_mb() == 11_547.0
+        assert proxy.take_cleared_device_free_measured_at() == 300.3
 
     def test_the_reserve_is_restored_after_the_stage_take_without_a_new_figure(self) -> None:
         """Job start clears both grant figures. After the stage permit is taken, refresh restores only the reserve.
