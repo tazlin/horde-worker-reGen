@@ -16,6 +16,7 @@ from textual.widgets import Button, Checkbox, Input, Static
 from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerStateSnapshot
 from horde_worker_regen.tui.availability import AvailabilityRequest
 from horde_worker_regen.tui.formatters import held_workers_phrase
+from horde_worker_regen.tui.health import snapshot_is_stale
 from horde_worker_regen.tui.worker_launcher import SupervisorStatus
 
 
@@ -127,7 +128,7 @@ class ControlView(VerticalScroll):
             yield Checkbox("Pause on battery power", id="pause-battery")
             with Horizontal(classes="schedule-row responsive-toolbar", id="idle-row"):
                 yield Input("0", type="integer", id="idle-minutes", tooltip="0 disables, 1 to 1440 minutes")
-                yield Static("Minutes idle before contributing (0 disables)")
+                yield Static("Minutes idle in the worker’s Windows session (0 disables)")
             yield Static("Pause while these applications run (up to 12 executable names, separated by commas)")
             yield Input(placeholder="game.exe, editor.exe", id="pause-applications")
             yield Button("Save automatic pauses", id="device-set")
@@ -200,14 +201,17 @@ class ControlView(VerticalScroll):
             available and running and not a.get("manual") and (not self._paused or a.get("owned"))
         )
         self.query_one("#break-clear", Button).disabled = not (available and until)
-        config = snapshot.config if snapshot and running else None
+        stale = bool(snapshot and running and snapshot_is_stale(snapshot, time.time() - snapshot.timestamp))
+        config = snapshot.config if snapshot and running and not stale else None
         self._ceiling = (config.max_threads_ceiling or 0) if config and config.dreamer else 0
         self.query_one("#image-limit-row").display = bool(self._ceiling)
-        self.query_one("#image-limit-status", Static).update(
-            f"Concurrent image jobs: {config.max_threads} (1 to {self._ceiling}, until restart or settings reload)"
-            if config and self._ceiling
-            else ""
-        )
+        limit = "Waiting for a fresh image limit reading." if stale and snapshot and snapshot.config.dreamer else ""
+        if config and self._ceiling:
+            limit = f"Concurrent image jobs: {config.max_threads} (1 to {self._ceiling})"
+            if config.temporary_image_limit:
+                limit += f" · Temporary limit. Configured: {config.configured_max_threads}"
+            limit += ". Changes last until restart or settings reload."
+        self.query_one("#image-limit-status", Static).update(limit)
 
     def _sync_fields(self, schedule: dict[str, object]) -> None:
         """Load confirmed preferences without replacing edits in progress between status updates."""

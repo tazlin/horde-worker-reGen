@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from horde_worker_regen.app_state import (
     OverviewViewMode,
 )
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
+    SUPERVISOR_PROTOCOL_VERSION,
     HordeWorkerDetailsSnapshot,
     WorkerConfigSummary,
     WorkerStateSnapshot,
@@ -308,8 +310,8 @@ async def test_control_schedule_and_temporary_image_cap(tmp_path: Path) -> None:
     async with app.run_test(size=(120, 48)) as pilot:
         app.query_one("#main-tabs", TabbedContent).active = "tab-control"
         app._tick()
-        await pilot.pause()
-        await pilot.click("#quiet-set")
+        await pilot.wait_for_scheduled_animations()
+        assert await pilot.click("#quiet-set")
         await pilot.click("#break-set")
         app._tick()
         await pilot.pause()
@@ -323,6 +325,11 @@ async def test_control_schedule_and_temporary_image_cap(tmp_path: Path) -> None:
         await pilot.pause()
         assert fake.resume_calls == 1
         assert fake.set_concurrency_calls == [(None, 2)]
+        fake.latest_snapshot.timestamp -= 3600
+        app._tick()
+        await pilot.pause()
+        assert not app.query_one("#image-limit-row").display
+        assert "fresh" in str(app.query_one("#image-limit-status", Static).render())
 
 
 async def test_control_tab_forwards_relegated_controls(tmp_path: Path) -> None:
@@ -517,6 +524,10 @@ async def test_saved_setup_is_recorded_as_complete(tmp_path: Path, monkeypatch: 
         app._on_getting_started_closed(True)
         await pilot.pause()
         assert store.load().setup_complete is True
+        editor = app.query_one(ConfigEditorView)
+        assert editor.query_one("#cfg-dreamer_name", Input).value == "MyWorker"
+        key = editor.query_one("#cfg-api_key", Input)
+        assert not key.disabled and key.value == "real-key"
 
 
 async def test_tick_clears_optimistic_maintenance_after_successful_pop(
@@ -816,7 +827,7 @@ async def test_a_withheld_credential_keeps_its_value_for_the_next_save(tmp_path:
     store.record_onboarding_choice(OnboardingChoice.DECLINED)
     store.set_experience_level(ExperienceLevel.ADVANCED)
     app = HordeWorkerTUI(
-        FakeSupervisor(alive=True),
+        FakeSupervisor(alive=True, mode=WorkerProcessMode.REAL),
         config_path=config_path,
         app_state_store=store,
         remote_exposed=True,
@@ -878,3 +889,98 @@ async def test_the_maintenance_key_opens_a_per_worker_modal_for_two_roles(tmp_pa
         assert fake.server_maintenance == [False]
         assert fake.server_maintenance_workloads == [(WorkloadKind.TEXT_GENERATION,)]
         assert app._intended_server_maintenance == {WorkloadKind.TEXT_GENERATION: False}
+
+
+async def test_environment_settings_block_file_actions(tmp_path: Path) -> None:
+    """Even a queued benchmark restore cannot write a file the worker is ignoring."""
+    from horde_worker_regen.app_state import KnownGoodSettings, KnownGoodSource
+    from horde_worker_regen.tui.widgets.benchmark import BenchmarkView
+
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text("api_key: private-key\nqueue_size: 1\n", encoding="utf-8")
+    original = path.read_bytes()
+    store = AppStateStore(tmp_path / "state.json")
+    store.record_onboarding_choice(OnboardingChoice.DECLINED)
+    store.record_known_good(
+        KnownGoodSettings(
+            config_digest="test",
+            config_snapshot={"queue_size": 2},
+            validated_at=1,
+            worker_version="test",
+            source=KnownGoodSource.BENCHMARK,
+        )
+    )
+    supervisor = FakeSupervisor(mode=WorkerProcessMode.REAL, alive=True)
+    app = HordeWorkerTUI(supervisor, config_path=path, app_state_store=store, load_config_from_env_vars=True)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        editor = app.query_one(ConfigEditorView)
+        assert editor.query_one("#cfg-api_key", Input).value != "private-key"
+        assert not editor._save()
+        assert not app._setup_allowed(demo=False)
+        app.on_benchmark_view_restore_known_good_requested(BenchmarkView.RestoreKnownGoodRequested())
+        assert path.read_bytes() == original
+        assert not supervisor.requests
+
+
+async def test_late_local_attachment_configures_catalog_and_preserves_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late host status must precede catalog warmup and preserve a prior session's draft."""
+    from horde_worker_regen.tui.widgets.config_tools import EditorPreferences
+
+    monkeypatch.setattr(AttachedWorkerSupervisor, "_read_loop", lambda self: None)
+    monkeypatch.setattr(AttachedWorkerSupervisor, "connected", property(lambda self: True))
+    monkeypatch.setattr(AttachedWorkerSupervisor, "_identify_local_process", lambda self, message: (1, 1.0))
+    for key in (
+        "AIWORKER_CACHE_HOME",
+        "HORDELIB_BETA_MODELS_API_KEY",
+        "HORDELIB_BETA_MODEL_CATEGORIES",
+        "HORDE_MODEL_REFERENCE_PRIMARY_API_URL",
+    ):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text(
+        "dreamer_name: Local\napi_key: test-key\ncache_home: test-volume\nqueue_size: 1\n", encoding="utf-8"
+    )
+    prefs = EditorPreferences(path)
+    prefs.save_draft({"queue_size": 2}, {"queue_size": 1})
+    original = prefs.draft.read_bytes()
+    store = AppStateStore(tmp_path / "state.json")
+    store.set_setup_complete(True)
+    store.record_onboarding_choice(OnboardingChoice.DECLINED)
+    supervisor = AttachedWorkerSupervisor(("127.0.0.1", 0))
+    app = HordeWorkerTUI(supervisor, config_path=path, app_state_store=store)
+    warmed: list[tuple[str | None, str | None]] = []
+
+    def warm() -> None:
+        warmed.append((os.getenv("AIWORKER_CACHE_HOME"), os.getenv("HORDELIB_BETA_MODELS_API_KEY")))
+
+    monkeypatch.setattr(app, "_warm_model_catalog", warm)
+    try:
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.pause()
+            editor = app.query_one(ConfigEditorView)
+            key_field = editor.query_one("#cfg-api_key", Input)
+            assert key_field.disabled and key_field.value != "test-key"
+            assert not warmed and "AIWORKER_CACHE_HOME" not in os.environ
+            supervisor._apply_status(
+                {
+                    "status": "running",
+                    "worker_running": True,
+                    "mode": WorkerProcessMode.REAL.value,
+                    "editable_config_path": str(path),
+                    "protocol_version": SUPERVISOR_PROTOCOL_VERSION,
+                }
+            )
+            app._tick()
+            await pilot.pause()
+            app._tick()
+            assert warmed == [("test-volume", "test-key")]
+            assert not key_field.disabled and key_field.value == "test-key"
+            assert editor.has_pending_changes() and editor._recovering
+            assert "earlier draft" in str(editor.query_one("#config-status", Static).render())
+            assert prefs.draft.read_bytes() == original
+    finally:
+        supervisor.close()

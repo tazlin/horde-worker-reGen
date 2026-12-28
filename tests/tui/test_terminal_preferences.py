@@ -35,7 +35,7 @@ async def test_terminal_launch_help_and_commands(tmp_path: Path, monkeypatch: py
         assert not app._config_is_dirty()
         assert app._app_state_store.load().terminal_first_tab == "live"
         await pilot.press("?", "end")
-        await pilot.pause()
+        await pilot.wait_for_scheduled_animations()
         assert "Getting help" in _screen_text(app)
 
     relaunched = HordeWorkerTUI(
@@ -56,6 +56,20 @@ async def test_terminal_launch_help_and_commands(tmp_path: Path, monkeypatch: py
         await pilot.pause()
         assert app._app_state_store.load().browser_dashboard == "native"
         assert not relaunched._config_is_dirty()
+
+
+@pytest.mark.slow
+async def test_worker_context_fits_narrow_status_bar(tmp_path: Path) -> None:
+    """A long worker name stays visible as literal text beside the connection and simulation indicators."""
+    fake, app = _make_app(tmp_path)
+    config = WorkerConfigSummary(worker_version="test", dreamer_name="[red]Ginkgo Garden Volunteer run")
+    async with app.run_test(size=(52, 24)) as pilot:
+        await pilot.pause()
+        fake.latest_snapshot = WorkerStateSnapshot(config=config, timestamp=1)
+        app._tick()
+        await pilot.pause()
+        status = _screen_text(app).splitlines()[0]
+        assert "Simulation" in status and "Local [red]Ginkgo" in status and "…" in status
 
 
 @pytest.mark.slow

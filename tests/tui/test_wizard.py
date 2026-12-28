@@ -30,6 +30,8 @@ from horde_worker_regen.tui.app import HordeWorkerTUI
 from horde_worker_regen.tui.config_form import load_config, save_config
 from horde_worker_regen.tui.horde_validation import AdvisoryStatus, check_worker_name_available, verify_api_key
 from horde_worker_regen.tui.model_catalog import ModelInfo
+from horde_worker_regen.tui.widgets.config_editor import ConfigEditorView
+from horde_worker_regen.tui.widgets.config_tools import EditorPreferences
 from horde_worker_regen.tui.widgets.simple import SimpleHomeView
 from horde_worker_regen.tui.wizard import (
     DEFAULT_API_KEY,
@@ -41,6 +43,7 @@ from horde_worker_regen.tui.wizard import (
     preset_entries,
     suggested_default_models,
 )
+from horde_worker_regen.tui.worker_launcher import WorkerProcessMode
 from tests.tui._fake_supervisor import FakeSupervisor
 
 pytestmark = pytest.mark.slow
@@ -725,6 +728,14 @@ async def test_simulated_setup_never_saves_real_settings_or_history(
     original = path.read_bytes()
     async with app.run_test(size=(120, 60)) as pilot:
         await pilot.pause()
+        editor = app.query_one(ConfigEditorView)
+        name = editor.query_one("#cfg-dreamer_name", Input)
+        assert name.value == "Demo Images"
+        assert editor.query_one("#cfg-api_key", Input).disabled
+        assert app._benchmark_edit_target() is None
+        name.value = "Trial"
+        assert editor._save()
+        assert path.read_bytes() == original
         app._open_getting_started()
         await pilot.pause()
         await pilot.pause()
@@ -733,13 +744,14 @@ async def test_simulated_setup_never_saves_real_settings_or_history(
         assert "Simulation mode" in _plain(page.query_one("#gs-what-is", Static))
         assert "public" not in _plain(page.query_one("#gs-dreamer-label", Static))
         assert page.query_one("#gs-api-key", Input).disabled
-        assert page.query_one("#gs-name", Input).value == "Demo Images"
+        assert page.query_one("#gs-name", Input).value == "Trial"
         page.query_one("#gs-name", Input).value = "Example"
         page.query_one("#gs-save", Button).press()
         await pilot.pause()
         app.screen.query_one("#gs-later", Button).press()
         await pilot.pause()
         assert load_config(page._config_path)["dreamer_name"] == "Example"
+        assert name.value == "Example"
         assert not (page._config_path.parent / ".horde_worker_regen/settings-history.json").exists()
     assert not page._config_path.exists()
     assert path.read_bytes() == original
@@ -780,3 +792,37 @@ async def test_review_rechecks_permission_and_preserves_custom_images(
     saved = load_config(path)
     assert saved["models_to_load"] == ["Custom"] and saved["allow_controlnet"]
     assert saved["alchemist"]
+
+
+async def test_setup_and_benchmark_protect_settings_edits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inline edit or a prior draft must survive opening another settings writer."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "bridgeData.yaml"
+    path.write_text("dreamer_name: Original\napi_key: private\nqueue_size: 1\n", encoding="utf-8")
+    original = path.read_bytes()
+    store = AppStateStore(tmp_path / ".horde_worker_regen" / "state.json")
+    store.record_onboarding_choice(OnboardingChoice.DECLINED)
+    store.set_setup_complete(True)
+    app = HordeWorkerTUI(
+        FakeSupervisor(mode=WorkerProcessMode.REAL, alive=True), config_path=path, app_state_store=store
+    )
+    async with app.run_test(size=(100, 48)) as pilot:
+        await pilot.pause()
+        editor = app.query_one(ConfigEditorView)
+        assert app._benchmark_edit_target() is editor
+        name = editor.query_one("#cfg-dreamer_name", Input)
+        name.value = "Edited"
+        app._open_getting_started()
+        await pilot.pause()
+        assert not isinstance(app.screen, GettingStartedScreen)
+        assert name.value == "Edited"
+        assert app._benchmark_edit_target() is None
+        editor.reload_from_disk()
+        prefs = EditorPreferences(path)
+        prefs.save_draft({"queue_size": 2}, {"queue_size": 1})
+        app._open_getting_started()
+        await pilot.pause()
+        assert not isinstance(app.screen, GettingStartedScreen)
+        assert app._benchmark_edit_target() is None
+        assert prefs.draft.is_file()
+        assert path.read_bytes() == original

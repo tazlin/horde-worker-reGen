@@ -12,6 +12,7 @@ import contextlib
 import enum
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from rich.console import Group, RenderableType
@@ -239,10 +240,11 @@ class BenchmarkView(VerticalScroll):
     class RestoreKnownGoodRequested(Message):
         """Posted when the user asks to restore the last known-good configuration."""
 
-    def __init__(self, *, worker_mode: str) -> None:
+    def __init__(self, *, worker_mode: str, can_write: Callable[[], bool] = lambda: True) -> None:
         """Store the worker's process mode, which decides the benchmark's default process mode."""
         super().__init__()
         self._worker_mode = worker_mode
+        self._can_write = can_write
         self._app_state_summary: Text = Text("Loading benchmark status…", style="grey70")
         self._has_known_good = False
         self._plan_rows: list[LevelPlanRow] = []
@@ -281,7 +283,7 @@ class BenchmarkView(VerticalScroll):
             yield Static(
                 Text(
                     "Model families to benchmark, in order. Most workers serve SD 1.5 and SDXL. Flux and Qwen "
-                    "are very large and are skipped if they do not fit this machine.",
+                    "are very large and are skipped if they do not fit in memory.",
                     style="grey50",
                 ),
                 classes="adv-section-help",
@@ -391,7 +393,7 @@ class BenchmarkView(VerticalScroll):
             ("1. ", "bold cyan"),
             ("Preview plan", "bold"),
             (
-                ". Shows what each level needs and which levels will run on this machine. It does not use the GPU.\n",
+                ". Shows what each level needs and which levels fit. It does not use the GPU.\n",
                 "grey70",
             ),
             ("2. ", "bold cyan"),
@@ -693,10 +695,10 @@ class BenchmarkView(VerticalScroll):
         skipped = total - will_run
         headline = Text()
         headline.append(f"{will_run} of {total} ", style="bold green")
-        headline.append("levels will run on this machine.", style="grey85")
+        headline.append("levels fit the available hardware.", style="grey85")
         if skipped:
             reasons = sorted({_short_verdict(row.verdict) for row in rows if not row.will_run and row.verdict})
-            detail = "; ".join(reasons) if reasons else "they do not fit this machine"
+            detail = "; ".join(reasons) if reasons else "they do not fit in memory"
             headline.append(f"  {skipped} skipped: {detail}.", style="grey62")
 
         lines: list[RenderableType] = [headline]
@@ -860,10 +862,15 @@ class BenchmarkView(VerticalScroll):
         # History only reads completed runs from disk, so it is safe (and useful) at any time.
         self.query_one("#benchmark-history", Button).disabled = False
         self.query_one("#benchmark-cancel", Button).disabled = not running
-        self.query_one("#benchmark-apply", Button).disabled = not (
+        can_write = self._can_write()
+        for action in ("apply", "restore"):
+            self.query_one(f"#benchmark-{action}", Button).tooltip = (
+                None if can_write else "Needs a real worker with a confirmed settings file."
+            )
+        self.query_one("#benchmark-apply", Button).disabled = not can_write or not (
             status is BenchmarkSupervisorStatus.FINISHED and has_suggestion
         )
-        self.query_one("#benchmark-restore", Button).disabled = active or not self._has_known_good
+        self.query_one("#benchmark-restore", Button).disabled = not can_write or active or not self._has_known_good
 
     def _build_app_state_summary(self) -> Text:
         """Render the persisted last-benchmark status (and any known-good config) as a short summary."""
@@ -942,7 +949,7 @@ class BenchmarkView(VerticalScroll):
             ("Start with ", "grey70"),
             ("Preview plan", "bold cyan"),
             (
-                ". It shows what each level needs and which levels will run on this machine, without starting "
+                ". It shows what each level needs and which levels fit, without starting "
                 "the worker or using the GPU. ",
                 "grey70",
             ),

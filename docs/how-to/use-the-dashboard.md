@@ -185,8 +185,9 @@ starts the same jobs. All tabs share the temporary settings until the dashboard 
 Changing the settings does not change the simulated workload. Logs, Diagnostics, Benchmark and
 Settings history need a real worker.
 
-For the terminal dashboard, run `horde-worker --process-mode fake`. **Getting started** uses
-temporary settings. **Config** still edits the local configuration file.
+For the terminal dashboard, run `horde-worker --process-mode fake`. **Getting started** and
+**Config** share temporary sample settings until the TUI closes. Applying or restoring benchmark
+settings is disabled. Your real worker configuration stays untouched.
 
 The rest of this page describes the terminal dashboard.
 
@@ -270,10 +271,9 @@ as it finishes, so leave the window open. Once one is done, the Overview shows a
 
 To change any of this later, the **Getting started** action stays on the Simple home screen. Existing
 installs with complete config are never sent to the page. In simulation mode, Getting started
-uses a sample account and temporary settings. This applies
-only to Getting started. The separate Config tab still saves to the local file it displays.
-Setup is unavailable
-for environment configuration (`-e`) or when the connected host cannot confirm the settings file.
+and Config share a temporary file with a sample account. Closing the TUI removes it.
+Setup is unavailable when the worker uses environment settings (`-e`), the host cannot confirm the
+local file, or the TUI is shared over an exposed network connection.
 
 ## Choose how much detail you see
 
@@ -703,6 +703,24 @@ bar, and the VAE lane shows one during a tiled decode.
 
 A form over `bridgeData.yaml`, grouped by operator workflow, with inline help, enforced bounds, masked
 secrets, and checkboxes for the alchemy forms. Comments and keys you never touch are preserved.
+
+#### Which settings will change?
+
+In **Find / history**, compare the form with **Saved** on disk and **Active** on the running worker.
+Some settings require a restart after editing. The worker reports only a subset of its settings.
+An unavailable or unreported value means there is no active value to compare. If a temporary limit
+changes how many images can run at once, see **Control** before changing the saved limit.
+
+With environment settings (`-e`) or an attached host that cannot confirm this computer and file,
+Config cannot save to disk. If the connection drops, reconnect to the same host to continue editing.
+During simulation, saves affect only this terminal session's temporary settings. Sample jobs stay
+the same, credentials are locked, and history and drafts are unavailable.
+
+Save or discard unsaved edits and review any earlier draft before opening **Getting started** or
+applying or restoring benchmark settings. Those benchmark actions require a confirmed real settings
+file. If the file changed elsewhere, review the latest version in Config first.
+
+#### Find and review settings
 
 Choose **Find / history** to search labels, help, familiar terms or YAML keys across categories.
 **Open field** jumps to the control. **Open Advanced** or **Open Developer** changes detail level

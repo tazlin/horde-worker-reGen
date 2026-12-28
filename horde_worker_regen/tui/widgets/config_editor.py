@@ -6,6 +6,7 @@ import contextlib
 import enum
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -380,6 +381,15 @@ def _preset_by_id(preset_id: str) -> ConfigPreset:
     return BUILT_IN_PRESETS[0]
 
 
+@dataclass(frozen=True)
+class EditorSource:
+    """A confirmed settings file or the reason the dashboard cannot edit it."""
+
+    path: Path | None
+    simulation: bool = False
+    reason: str = ""
+
+
 class ConfigEditorView(Vertical):
     """Edit bridgeData.yaml through typed widgets; save and (optionally) reload/restart the worker."""
 
@@ -510,6 +520,8 @@ class ConfigEditorView(Vertical):
         first_tab: str = "overview",
         browser_dashboard: str | None = None,
         history_allowed: Callable[[], bool] = lambda: False,
+        source: Callable[[], EditorSource] | None = None,
+        temporary_image_limit: Callable[[], bool] = lambda: False,
         live_settings: Callable[[], dict[str, object]] = dict,
         remote_exposed: bool = False,
     ) -> None:
@@ -519,18 +531,22 @@ class ConfigEditorView(Vertical):
         stays a pure form over what it is given and remains constructible in isolation by tests.
         """
         super().__init__()
-        self._config_path = config_path
-        self._data, self._revision = load_revision(config_path)
+        self._resolve_source = source or (lambda: EditorSource(config_path))
+        self._source = self._resolve_source()
+        self._last_access: EditorSource | None = None
+        self._config_path = self._source.path or config_path
+        self._data, self._revision = load_revision(self._config_path) if self._source.path else ({}, "")
         self._mode = OverviewViewMode.NORMAL
         self._experience_level = experience_level
         self._display_density = display_density
         self._theme_name = theme_name
         self._first_tab = first_tab
         self._browser_dashboard = browser_dashboard
-        self._history_allowed = history_allowed
+        self._history_allowed = lambda: history_allowed() and self._can_edit() and not self._source.simulation
         self._live_settings = live_settings
+        self._temporary_image_limit = temporary_image_limit
         self._remote_exposed = remote_exposed
-        self._prefs = EditorPreferences(config_path)
+        self._prefs = EditorPreferences(self._config_path)
         self._draft_timer: Timer | None = None
         self._was_allowed = False
         self._recovering = False
@@ -605,11 +621,7 @@ class ConfigEditorView(Vertical):
             yield Static("", id="config-actions-spacer")
             yield Static("|", id="config-actions-separator")
             yield Button("Apply preset", id="config-preset", variant="default")
-        yield Static(
-            f"Editing {self._config_path}  ·  A running worker applies saved changes without a restart  ·  "
-            "⟳ marks fields that need a restart",
-            id="config-status",
-        )
+        yield Static("", id="config-status")
         yield Static(
             "Showing the settings most contributors need. Switch to the Advanced experience on the "
             "Dashboard page below to see performance tuning, timeouts, and per-GPU settings.",
@@ -801,7 +813,7 @@ class ConfigEditorView(Vertical):
             self._clean_state = self._widget_state()
         self._update_process_preview()
         self._refresh_action_variants()
-        self._check_recovery()
+        self.update_history_access()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Refresh the process-count preview when any numeric/text field changes."""
@@ -934,8 +946,54 @@ class ConfigEditorView(Vertical):
                     state[field.key] = widget.value
         return state
 
+    def _can_edit(self) -> bool:
+        return self._source.path is not None and self._resolve_source() == self._source
+
+    def can_apply_saved_settings(self) -> bool:
+        """Revalidate the file binding before any out-of-form write or restart."""
+        return self._can_edit()
+
+    def has_pending_changes(self) -> bool:
+        """Protect live edits and an earlier recovery draft from another settings writer."""
+        return self.is_dirty() or (self._history_allowed() and self._prefs.draft.is_file())
+
+    @property
+    def saved_revision(self) -> str:
+        """Return the revision that the operator last saw in the editor."""
+        return self._revision
+
     def update_history_access(self) -> None:
-        """Check for a draft once the attached host confirms the settings file."""
+        """Wait for the host to confirm its file and preserve unsaved edits over disconnects."""
+        access = self._resolve_source()
+        if access != self._last_access:
+            self._last_access = access
+            if access.path and access != self._source and not self.is_dirty() and self._reload_from_disk():
+                # The reload refreshed access and may already have shown a recovery prompt.
+                return
+            editable = self._can_edit()
+            for group in self.query(".config-field, GpuOverridesEditor, ModelManagerView"):
+                group.disabled = not editable
+            for name in ("save", "restart", "preset", "tools"):
+                self.query_one(f"#config-{name}", Button).disabled = not editable
+            self.query_one("#config-reload", Button).disabled = access.path is None
+            for field in _RENDERED_FIELDS:
+                if field.secret:
+                    self.query_one(f"#cfg-{field.key}", Input).disabled = (
+                        not editable or access.simulation or self._remote_exposed
+                    )
+            if not editable:
+                self._set_status(
+                    access.reason or "Worker changed. Reload to discard edits and open its settings.",
+                    "yellow",
+                )
+            elif access.simulation:
+                self._set_status(
+                    "Simulation. Setup and Config share temporary settings until this dashboard closes.", "cyan"
+                )
+            else:
+                self.query_one("#config-status", Static).update(
+                    Text(f"Editing {access.path}. Only marked changes need a restart.")
+                )
         allowed = self._history_allowed()
         if allowed and not self._was_allowed:
             self._check_recovery()
@@ -1024,7 +1082,7 @@ class ConfigEditorView(Vertical):
                 fields,
                 values,
                 saved,
-                self._live_settings(),
+                lambda: (self._live_settings(), self._temporary_image_limit()),
                 edited,
                 self._revision,
                 self._history_allowed,
@@ -1085,7 +1143,7 @@ class ConfigEditorView(Vertical):
                 self.query_one(f"#gpucfg-{key}").focus()
             return
         field = _FIELD_BY_KEY[key]
-        if action in ("default", "undo") and not field.secret:
+        if action in ("default", "undo") and not field.secret and self._can_edit():
             self._set_widget_value(key, field.default() if action == "default" else current_value(field, self._data))
         self.open_subtab(_subtab_id(_SECTION_TO_SUBTAB[field.section]))
         selector = f"#cfg-{key}"
@@ -1174,12 +1232,22 @@ class ConfigEditorView(Vertical):
 
     def _reload_from_disk(self, *, expected_revision: str | None = None) -> bool:
         """Re-read the file and push values back into the widgets only for the reviewed revision."""
-        data, revision = load_revision(self._config_path)
+        source = self._resolve_source()
+        if source.path is None or (expected_revision is not None and source != self._source):
+            self._set_status(source.reason or "Reconnect and review the worker settings.", "yellow")
+            return False
+        data, revision = load_revision(source.path)
         if expected_revision is not None and revision != expected_revision:
             self._set_status("Settings changed again. Review edits before reloading.", "yellow")
             return False
-        self._data, self._revision = data, revision
         self._clear_draft()
+        if source != self._source:
+            self._source = source
+            self._config_path = source.path
+            self._prefs = EditorPreferences(source.path)
+            self._draft_written = self._recovering = False
+            self._last_access = None
+        self._data, self._revision = data, revision
         for field in _RENDERED_FIELDS:
             value = current_value(field, self._data)
             if field.kind is FieldKind.MODEL_LIST:
@@ -1210,7 +1278,10 @@ class ConfigEditorView(Vertical):
             self._clean_state = self._widget_state()
         self._update_process_preview()
         self._refresh_action_variants()
-        self._set_status("Reloaded from disk.", "green")
+        self._set_status(
+            "Reloaded temporary simulation settings." if source.simulation else "Reloaded from disk.", "green"
+        )
+        self.update_history_access()
         return True
 
     def _save(self) -> bool:
@@ -1223,6 +1294,9 @@ class ConfigEditorView(Vertical):
         All errors are surfaced together and the editor jumps to the first one, so nothing is hidden on
         another sub-tab.
         """
+        if not self._can_edit():
+            self._set_status(self._resolve_source().reason or "Worker changed. Reload before saving.", "yellow")
+            return False
         try:
             current = self._widget_state()
         except Exception:  # noqa: BLE001 - a DOM read glitch must not strand the operator on an unsaveable form
@@ -1254,6 +1328,9 @@ class ConfigEditorView(Vertical):
         for field in _RENDERED_FIELDS:
             if field.key not in changed_keys:
                 continue
+            if field.secret and (self._source.simulation or self._remote_exposed):
+                self._set_status("Credential changes are unavailable in this dashboard.", "yellow")
+                return False
             try:
                 coerced.append((field, self._coerce_field(field)))
             except ValueError as error:
@@ -1268,7 +1345,7 @@ class ConfigEditorView(Vertical):
         gpu_dirty = gpu_editor.is_dirty() if gpu_editor is not None else False
         # The per-card editor validates and writes its own nested block; an error here aborts the save
         # alongside any flat-field error so the operator sees both at once.
-        original = deepcopy(self._data) if self._history_allowed() else None
+        original = deepcopy(self._data)
         saved_issues = frozenset(validate_config_interlocks(self._merged_config_state([])))
         gpu_errors = gpu_editor.apply_to(self._data) if gpu_editor is not None else []
         validation_issues = validate_config_interlocks(self._merged_config_state(coerced))
@@ -1282,6 +1359,7 @@ class ConfigEditorView(Vertical):
         ]
 
         if errors or identity_errors or gpu_errors or interlock_errors:
+            self._data = original
             self._report_save_errors(
                 errors + identity_errors + gpu_errors + interlock_errors,
                 gpu_error_field_ids={id(field) for field, _message in gpu_errors},
@@ -1299,11 +1377,14 @@ class ConfigEditorView(Vertical):
             if field_key_present(field, self._data) or value != field.default():
                 set_field_value(field, self._data, value)
 
+        if not self._can_edit():
+            self._data = original
+            self._set_status("Worker changed. Reconnect before saving.", "yellow")
+            return False
         try:
             self._revision = save_config(self._data, self._config_path, expected_revision=self._revision)
         except OSError as error:
-            if original is not None:
-                self._data = original
+            self._data = original
             if isinstance(error, FileExistsError) and self._history_allowed():
                 self._set_status("Settings changed elsewhere. Use Find / history then Review to keep edits.", "yellow")
             else:
@@ -1314,21 +1395,24 @@ class ConfigEditorView(Vertical):
         self._clear_draft()
         if self._recovering:
             validation_warnings.append("An earlier draft still awaits review under Find / history.")
-        if original is not None and self._history_allowed():
+        if self._history_allowed():
             before = history.record(self._config_path, data=original)
             if not history.record(self._config_path, data=self._data) or not before:
                 validation_warnings.append("Settings history could not be updated.")
         if gpu_editor is not None:
             gpu_editor.mark_saved()
         self._refresh_action_variants()
+        if self._source.simulation:
+            saved = "Saved to this simulation only. Temporary settings disappear when the dashboard closes."
+        elif gpu_dirty or any(field.requires_restart for field, _ in coerced):
+            saved = "Saved. Restart the worker to apply all changes."
+        else:
+            saved = "Saved. A running worker reloads these changes automatically."
         if validation_warnings:
             warnings_text = " ".join(_sentence(warning) for warning in validation_warnings)
-            self._set_status(f"Saved {self._config_path}. Warnings: {warnings_text}", "yellow")
+            self._set_status(f"{saved} Warnings: {warnings_text}", "yellow")
         else:
-            self._set_status(
-                f"Saved {self._config_path}. A running worker reloads it without a restart. Only ⟳ fields need one.",
-                "green",
-            )
+            self._set_status(saved, "green")
         return True
 
     def _coerce_field(self, field: ConfigField) -> object:

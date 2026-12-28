@@ -360,7 +360,7 @@ async def test_plan_table_states_readiness_in_plain_language(tmp_path: Path, mon
         rows = _plan_rows()
 
         summary = _render_to_text(view._plan_summary(rows))
-        assert "levels will run on this machine" in summary
+        assert "levels fit the available hardware" in summary
         assert "not enough VRAM" in summary  # the skip reason is condensed to plain words
 
         table = _render_to_text(view._plan_table(rows))

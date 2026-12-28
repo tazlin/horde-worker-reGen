@@ -112,7 +112,7 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
         fields: list[ConfigField],
         values: dict[str, object],
         saved: dict[str, object],
-        live: dict[str, object],
+        readings: Callable[[], tuple[dict[str, object], bool]],
         edited: set[str],
         revision: str,
         allowed: Callable[[], bool],
@@ -129,7 +129,8 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
         self._fields = fields
         self._values = values
         self._saved = saved
-        self._live = live
+        self._readings = readings
+        self._live, self._temporary_limit = readings()
         self._edited = edited
         self._revision = revision
         self._allowed = allowed
@@ -210,6 +211,7 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
 
     def on_mount(self) -> None:
         """Read only the metadata for this worker and offer a draft if one was left behind."""
+        self.set_interval(4, self._refresh_readings)
         self.query_one("#tools-use-draft", Button).display = False
         available = self._allowed()
         self.query_one("#tools-favorite", Button).disabled = not available
@@ -281,7 +283,17 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
         if page["warning"]:
             self._note(page["warning"])
 
-    def _filter(self) -> None:
+    def _refresh_readings(self) -> None:
+        live, temporary = self._readings() if self._allowed() else ({}, False)
+        if (live, temporary) == (self._live, self._temporary_limit):
+            return
+        self._live, self._temporary_limit = live, temporary
+        if self.query_one("#tools-filter", Select).value == "Differs from live":
+            self._filter(keep=self._selected())
+        else:
+            self._detail()
+
+    def _filter(self, *, keep: ConfigField | None = None) -> None:
         query = self.query_one("#tools-search", Input).value.casefold().split()
         group = self.query_one("#tools-filter", Select).value
         self._matches.clear()
@@ -311,7 +323,7 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
             labels.append(Text(f"{'* ' if key in self._favorites else ''}{field.label}  ({field.section})"))
         results = self.query_one("#tools-list", OptionList)
         results.clear_options().add_options(labels)
-        results.highlighted = 0 if labels else None
+        results.highlighted = self._matches.index(keep) if keep and keep in self._matches else (0 if labels else None)
         self._detail()
 
     def _selected(self) -> ConfigField | None:
@@ -332,7 +344,7 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
         detail = "No matching settings at this level. Check the Dashboard tab for more detail levels."
         if field:
             key = field.key
-            detail = ".".join(field_yaml_path(field)) + (" (restart required)" if field.requires_restart else "")
+            detail = ".".join(field_yaml_path(field)) + (" (restart after changing)" if field.requires_restart else "")
             level = self._hidden.get(key)
             self.query_one("#tools-open", Button).label = f"Open {level.value.title()}" if level else "Open field"
             if field.section == "Multi-GPU":
@@ -342,7 +354,11 @@ class ConfigTools(ResponsiveModalScreen[tuple[str, str] | MergeEdits | Recovered
                     f"\nDraft {self._values.get(key)!r}   Saved {self._saved.get(key)!r}   Default {field.default()!r}"
                 )[:400]
                 if key in self._live:
-                    detail += f"   Live {self._live[key]!r}"[:150]
+                    detail += f"   Active {self._live[key]!r}"[:150]
+                    if key == "max_threads" and self._temporary_limit:
+                        detail += " (temporary limit, see Control)"
+                else:
+                    detail += "   Active value not reported" if self._live else "   Active values unavailable"
             self.query_one("#tools-favorite", Button).label = "Unfavorite" if key in self._favorites else "Favorite"
         self.query_one("#tools-detail", Static).update(detail)
 

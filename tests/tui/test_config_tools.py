@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Input, Select, SelectionList, TextArea
+from textual.widgets import Button, Input, Select, SelectionList, Static, TextArea
 
 from horde_worker_regen.dashboard import history
 from horde_worker_regen.tui import config_form
-from horde_worker_regen.tui.widgets.config_editor import ConfigEditorView
+from horde_worker_regen.tui.widgets.config_editor import ConfigEditorView, EditorSource
 from horde_worker_regen.tui.widgets.config_tools import ConfigTools, EditorPreferences
 
 
@@ -48,12 +48,13 @@ async def test_terminal_history_transfer_and_selective_restore(settings: Path) -
     data, revision = config_form.load_revision(settings)
     fields = [field for field in config_form.CONFIG_FIELDS if field.key in ("max_threads", "queue_size")]
     connected = True
+    live = {"max_threads": 1}
     modal = ConfigTools(
         settings,
         fields,
         dict(data),
         dict(data),
-        {"max_threads": 1},
+        lambda: (dict(live), True),
         set(),
         revision,
         lambda: connected,
@@ -67,11 +68,18 @@ async def test_terminal_history_transfer_and_selective_restore(settings: Path) -
         await pilot.pause()
         selected = modal._selected()
         assert selected and selected.key == "max_threads"
+        assert "Active 1 (temporary limit" in str(modal.query_one("#tools-detail", Static).render())
         modal._perform("favorite")
         assert EditorPreferences(settings).read_favorites() == {"max_threads"}
         modal.query_one("#tools-filter", Select).value = "Differs from live"
         await pilot.pause()
         assert len(modal._matches) == 1
+        live.clear()
+        modal._refresh_readings()
+        assert not modal._matches
+        live["max_threads"] = 1
+        modal._refresh_readings()
+        assert modal._selected() == selected
         modal._perform("capture")
         modal._perform("export")
         profile = modal.query_one("#tools-json", TextArea)
@@ -176,3 +184,35 @@ async def test_late_attach_recovers_as_unsaved_form_and_resumes_drafting(setting
         assert json.loads(prefs.draft.read_text(encoding="utf-8"))["changes"] == {"queue_size": 2, "max_threads": 3}
         assert editor._save()
         assert not prefs.draft.exists()
+
+
+@pytest.mark.slow
+async def test_file_access_changes_while_editing(settings: Path) -> None:
+    """Wait for confirmation, preserve edits on disconnect, and check again at Save."""
+    source = EditorSource(None, reason="Waiting for host")
+
+    class Harness(App[None]):
+        def compose(self) -> ComposeResult:
+            yield ConfigEditorView(config_path=settings, source=lambda: source, history_allowed=lambda: True)
+
+    original = settings.read_bytes()
+    app = Harness()
+    async with app.run_test(size=(100, 48)) as pilot:
+        editor = app.query_one(ConfigEditorView)
+        name = editor.query_one("#cfg-dreamer_name", Input)
+        save = editor.query_one("#config-save", Button)
+        assert name.value != "PrivateWorker"
+        assert save.disabled and not editor._save()
+        source = EditorSource(settings)
+        editor.update_history_access()
+        await pilot.pause()
+        assert not save.disabled and name.value == "PrivateWorker"
+        name.value = "Reviewed"
+        source = EditorSource(None, reason="Disconnected")
+        assert not editor._save()
+        editor.update_history_access()
+        assert save.disabled and settings.read_bytes() == original
+        source = EditorSource(settings)
+        editor.update_history_access()
+        assert name.value == "Reviewed" and editor._save()
+        assert config_form.load_revision(settings)[0]["dreamer_name"] == "Reviewed"

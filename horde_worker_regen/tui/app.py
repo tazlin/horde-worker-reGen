@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import multiprocessing
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, override
 
 from loguru import logger
+from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, SystemCommand
@@ -86,6 +88,7 @@ from horde_worker_regen.tui.widgets.config_editor import (
     ConfigEditorView,
     ConfigLeaveChoice,
     ConfigLeaveModal,
+    EditorSource,
 )
 from horde_worker_regen.tui.widgets.control import ControlView
 from horde_worker_regen.tui.widgets.diagnostics import DiagnosticsView
@@ -271,14 +274,12 @@ class WebQuitWarningModal(ResponsiveModalScreen[bool]):
     @staticmethod
     def _message() -> Text:
         return Text.assemble(
-            ("Worker stays running after you close this tab\n\n", "bold"),
+            ("Closing this tab does not stop the worker\n\n", "bold"),
             (
-                "This dashboard is a browser view of a worker process running on your computer. "
-                "Closing this tab or pressing Ctrl+Q only closes the view. The worker keeps "
-                "contributing to the horde.\n\n"
-                "To stop the worker completely, right-click the AI Horde icon in the taskbar "
-                "notification area (the small icons in the bottom-right corner of your screen) "
-                "and choose 'Stop worker'.",
+                "Closing this tab or pressing Ctrl+Q closes only the dashboard. "
+                "A running worker continues in the background.\n\n"
+                "To stop it, choose Stay and use Stop worker in Control. On the worker computer, "
+                "you can also right-click the AI Horde tray icon if present and choose Stop worker.",
                 "grey70",
             ),
         )
@@ -681,6 +682,7 @@ class HordeWorkerTUI(App[None]):
         # The probe runs at most once per session: it takes a context on every card, and the installed set
         # does not change while the dashboard runs.
         self._gpu_probe_started = False
+        self._catalog_started = False
         self._benchmark_supervisor = BenchmarkSupervisor(config_path=config_path)
         self._config_path = config_path
         self._simulation_setup: tempfile.TemporaryDirectory[str] | None = None
@@ -810,7 +812,7 @@ class HordeWorkerTUI(App[None]):
                 yield OverviewView()
             with TabPane("Stats", id="tab-stats"):
                 yield TabPrimer(
-                    "Totals and averages for work done by this computer. Nothing here needs "
+                    "Totals and averages for work done by the worker. Nothing here needs "
                     "changing. It is a record of what happened.",
                     PRIMERS.get("Stats", ()),
                 )
@@ -849,6 +851,8 @@ class HordeWorkerTUI(App[None]):
                     first_tab=self._first_tab,
                     browser_dashboard=self._browser_dashboard,
                     history_allowed=self._can_manage_settings_history,
+                    source=self._editor_source,
+                    temporary_image_limit=self._temporary_image_limit,
                     live_settings=self._reported_settings,
                     remote_exposed=self._remote_exposed,
                 )
@@ -861,15 +865,17 @@ class HordeWorkerTUI(App[None]):
                 yield InsightsView()
             with TabPane("Diagnostics", id="tab-diagnostics"):
                 yield TabPrimer(
-                    "Checks on this computer's setup, and the details to include when reporting a problem.",
+                    "Checks on the dashboard host's setup, and the details to include when reporting a problem.",
                 )
                 yield DiagnosticsView()
             with TabPane("Benchmark", id="tab-benchmark"):
                 yield TabPrimer(
-                    "Measures what this computer can handle and suggests settings to match. Running one "
+                    "Measures what the available hardware can handle and suggests settings to match. Running one "
                     "is the easiest way to get good settings without tuning by hand.",
                 )
-                yield BenchmarkView(worker_mode=self._supervisor.mode.value)
+                yield BenchmarkView(
+                    worker_mode=self._supervisor.mode.value, can_write=self._can_manage_settings_history
+                )
         # The level rides the Footer's row rather than claiming one of its own: at the 80x24 floor a
         # dedicated indicator strip costs a line of content for information that changes rarely.
         with Horizontal(id="footer-bar"):
@@ -915,20 +921,12 @@ class HordeWorkerTUI(App[None]):
         else:
             self.set_interval(0.1, self._tick)
             self.set_interval(1.0, self._refresh_title)
-        # Resolve the models volume from config before any disk figures are computed, so free space and
-        # on-disk checks match the worker's configured cache_home instead of defaulting to ./models.
-        with contextlib.suppress(Exception):
-            apply_cache_home_env(self._config_path)
-        # Mirror the worker's default beta opt-in into this process before the catalog warms, so the model
-        # picker surfaces pending-queue (beta) models instead of the canonical-only set.
-        with contextlib.suppress(Exception):
-            apply_beta_model_env(self._config_path)
+        self._prepare_model_catalog()
         self._maybe_check_for_updates()
         from horde_worker_regen.update_check import UPDATE_CHECK_INTERVAL_SECONDS
 
         if not testing:
             self.set_interval(UPDATE_CHECK_INTERVAL_SECONDS, self._periodic_update_check)
-        self._warm_model_catalog()
         # Fixed for the life of the session (the bind address cannot change under a running server), so it
         # is stamped once here rather than re-evaluated with the level and density classes.
         if self._remote_exposed:
@@ -961,6 +959,7 @@ class HordeWorkerTUI(App[None]):
             # an already-running worker. Re-check without issuing any lifecycle intent.
             self.set_timer(0.1, self._resume_launch_flow)
             return
+        self._prepare_model_catalog()
         if self._should_show_getting_started():
             self._open_getting_started()
         elif self._supervisor.is_alive():
@@ -987,6 +986,20 @@ class HordeWorkerTUI(App[None]):
         if isinstance(supervisor, AttachedWorkerSupervisor):
             return supervisor.connected
         return True
+
+    def _prepare_model_catalog(self) -> None:
+        """Apply the confirmed model volume and beta defaults before warming the shared catalog once."""
+        if self._catalog_started or self._attached_lifecycle_pending(self._supervisor):
+            return
+        settings_path = self._editor_source().path
+        if settings_path is not None:
+            for apply_defaults in (apply_cache_home_env, apply_beta_model_env):
+                try:
+                    apply_defaults(settings_path)
+                except (OSError, ValueError):
+                    logger.debug("Could not set model environment defaults from the confirmed settings.")
+        self._catalog_started = True
+        self._warm_model_catalog()
 
     def _warm_model_catalog(self) -> None:
         """Pre-load the image-model catalog in the background so views open instantly (best-effort).
@@ -1096,10 +1109,32 @@ class HordeWorkerTUI(App[None]):
             self._simulation_setup.cleanup()
             self._simulation_setup = None
 
+    def _editor_source(self) -> EditorSource:
+        """Bind setup and Config to one session-local simulation file or the confirmed worker file."""
+        if self._supervisor.mode is WorkerProcessMode.FAKE:
+            if not self._setup_allowed(demo=True):
+                return EditorSource(None, reason="Waiting for the host to confirm simulation mode.")
+            if self._simulation_setup is None:
+                from horde_worker_regen.dashboard.configuration import SIMULATION_CONFIG
+
+                self._simulation_setup = tempfile.TemporaryDirectory(prefix="horde-simulation-")
+                path = Path(self._simulation_setup.name) / "bridgeData.yaml"
+                path.write_text(SIMULATION_CONFIG, encoding="utf-8")
+            return EditorSource(Path(self._simulation_setup.name) / "bridgeData.yaml", simulation=True)
+        if self._load_config_from_env_vars:
+            return EditorSource(None, reason="This worker uses environment settings. File editing is unavailable.")
+        if not self._can_manage_settings_history():
+            return EditorSource(None, reason="File editing needs a connected host using this settings file.")
+        return EditorSource(self._config_path)
+
+    def _temporary_image_limit(self) -> bool:
+        snapshot = self._supervisor.latest_snapshot
+        return bool(snapshot and snapshot.config.temporary_image_limit)
+
     def _setup_allowed(self, *, demo: bool) -> bool:
         """Recheck host identity and write authority before reading, committing or starting."""
         if not demo:
-            return self._can_manage_settings_history()
+            return not self._remote_exposed and self._can_manage_settings_history()
         return (
             self._supervisor.mode is WorkerProcessMode.FAKE
             and self._worker_in_contact(self._supervisor)
@@ -1108,21 +1143,30 @@ class HordeWorkerTUI(App[None]):
 
     def _open_getting_started(self) -> None:
         """Show the Getting started page; fall back to the usual start prompt if it cannot be shown."""
-        from horde_worker_regen.dashboard.configuration import SIMULATION_CONFIG
-
         demo = self._supervisor.mode is WorkerProcessMode.FAKE
-        allowed = partial(self._setup_allowed, demo=demo)
-        if not allowed():
+        if not self._setup_allowed(demo=demo):
             self.notify("Getting started needs the worker's confirmed settings file.", severity="warning")
             return
         try:
-            path = self._config_path
-            if demo:
-                if self._simulation_setup is None:
-                    self._simulation_setup = tempfile.TemporaryDirectory(prefix="horde-simulation-")
-                path = Path(self._simulation_setup.name) / "bridgeData.yaml"
-                if not path.exists():
-                    path.write_text(SIMULATION_CONFIG, encoding="utf-8")
+            editor = self.query_one(ConfigEditorView)
+            editor.update_history_access()
+            if editor.has_pending_changes():
+                self.notify(
+                    "Review unsaved changes or an earlier draft under Config before opening setup.", severity="warning"
+                )
+                self.query_one("#main-tabs", TabbedContent).active = "tab-config"
+                return
+            path = self._editor_source().path
+            if path is None:
+                return
+
+            def allowed() -> bool:
+                return (
+                    self._setup_allowed(demo=demo)
+                    and self._editor_source().path == path
+                    and not editor.has_pending_changes()
+                )
+
             page = GettingStartedScreen(
                 config_path=path, allow_start=not self._supervisor.is_alive(), allowed=allowed, demo=demo
             )
@@ -1145,6 +1189,7 @@ class HordeWorkerTUI(App[None]):
             )
             return
         if demo:
+            self.query_one(ConfigEditorView).reload_from_disk()
             if start and not self._supervisor.is_alive():
                 self._supervisor.start()
             self.notify("Setup saved until this terminal dashboard closes.")
@@ -1230,6 +1275,7 @@ class HordeWorkerTUI(App[None]):
     def _tick(self) -> None:
         """Drain worker state, restart on crash, derive health, and refresh the data views."""
         self._supervisor.tick()
+        self._prepare_model_catalog()
         if self._availability:
             self._availability.tick(self._supervisor, time.time())
         self._benchmark_supervisor.tick()
@@ -1283,7 +1329,9 @@ class HordeWorkerTUI(App[None]):
         # snapshot age for an older worker that never sends liveness frames.
         liveness_wall_time = self._supervisor.last_liveness_wall_time
         liveness_age = (now - liveness_wall_time) if liveness_wall_time is not None else snapshot_age
-        offline_checks = build_offline_checks(self._config_path) if snapshot is None else None
+        offline_checks = None
+        if snapshot is None and (settings_path := self._editor_source().path) is not None:
+            offline_checks = build_offline_checks(settings_path)
         report = derive(
             snapshot,
             self._supervisor.status,
@@ -1489,12 +1537,14 @@ class HordeWorkerTUI(App[None]):
 
     def _reported_settings(self) -> dict[str, object]:
         from horde_worker_regen.dashboard.configuration import reported_settings
+        from horde_worker_regen.tui.health import snapshot_is_stale
 
         snapshot = self._supervisor.latest_snapshot
         if (
             not self._can_manage_settings_history()
             or not snapshot
             or self._supervisor.status is not SupervisorStatus.RUNNING
+            or snapshot_is_stale(snapshot, time.time() - snapshot.timestamp)
         ):
             return {}
         return reported_settings(snapshot.config)
@@ -1701,6 +1751,7 @@ class HordeWorkerTUI(App[None]):
 
     # Status-bar segments are laid out most-important-first and shed from the end on a narrow terminal.
     _STATUS_BAR_SEPARATOR = "   "
+    _last_worker_names: tuple[str, ...] = ()
 
     def _update_status_bar(self, report: HealthReport, snapshot: WorkerStateSnapshot | None) -> None:
         """Render the always-visible top status bar: phase, a health summary, and at-a-glance vitals.
@@ -1718,11 +1769,12 @@ class HordeWorkerTUI(App[None]):
             if source:
                 phase_text = f"PAUSED·{source}"
 
-        # Priority order: the phase badge and any instability signal lead, then the health summary and live
-        # vitals, then the slower-moving identity/session counters that shed first.
+        # The operator needs to know which worker a command affects even with only one narrow line.
         parts = [f"[black on {self._badge_colour(report.severity)}] {phase_text} [/]"]
         if self._supervisor.mode is WorkerProcessMode.FAKE:
             parts.append("[bold]Simulation[/]")
+        used = Text.from_markup(self._STATUS_BAR_SEPARATOR.join(parts)).cell_len
+        parts.append(self._worker_identity_markup(snapshot, self.size.width - used - 5))
         if self._supervisor.restart_attempts:
             parts.append(f"[yellow]restarts {self._supervisor.restart_attempts}[/]")
         stall_markup = self._supervisor_stall_markup(self._supervisor.stall_stats)
@@ -1740,25 +1792,45 @@ class HordeWorkerTUI(App[None]):
             parts.append(f"[grey62]kudos/hr[/] {kudos}")
             parts.append(f"[grey62]done[/] {snapshot.num_jobs_submitted}")
             parts.append(f"[yellow]faulted[/] {snapshot.num_jobs_faulted}" if snapshot.num_jobs_faulted else "")
-            parts.append(f"[grey62]worker[/] {self._worker_identity_markup(snapshot)}")
         if self._supervisor.mode is not WorkerProcessMode.FAKE:
             parts.append(f"[grey62]mode[/] {self._supervisor.mode.value}")
 
         parts = [part for part in parts if part]
         self.query_one("#status-bar", Static).update(Text.from_markup(self._fit_status_parts(parts)))
 
-    @staticmethod
-    def _worker_identity_markup(snapshot: WorkerStateSnapshot) -> str:
-        """Name the worker for the status bar, the first enabled role's name plus a count of the others.
-
-        The bar sheds whole segments when the terminal is too narrow, so a multi-role worker's full identity
-        would cost the segments after it rather than being shortened; the count keeps the fact that there are
-        more names, and the Overview's identity line spells them out.
-        """
-        names = snapshot.config.enabled_worker_names
-        if len(names) <= 1:
-            return snapshot.config.worker_display_name
-        return f"{names[0]} +{len(names) - 1}"
+    def _worker_identity_markup(self, snapshot: WorkerStateSnapshot | None, available: int) -> str:
+        """Keep the connection and a literal public name visible. Overview lists all enabled roles."""
+        location = "Local"
+        if isinstance(self._supervisor, AttachedWorkerSupervisor):
+            location = "Local host" if self._supervisor.confirmed_local else "Unverified"
+            if self._supervisor.remote_peer:
+                location = "Remote"
+            self._last_worker_names = self._supervisor.public_worker_names
+        if self._remote_exposed:
+            location = "Network"
+        elif self._host_manages_auto_start and location == "Local host":
+            location = "Local address"
+        if snapshot is not None:
+            self._last_worker_names = snapshot.config.enabled_worker_names
+        names = self._last_worker_names
+        computer = ""
+        if not self._remote_exposed:
+            if isinstance(self._supervisor, AttachedWorkerSupervisor):
+                computer = self._supervisor.worker_computer
+            else:
+                computer = socket.gethostname()
+        if not names:
+            label = f"{location} · {computer}" if computer and len(location + computer) + 3 <= available else location
+            return f"[bold]{escape(label)}[/]"
+        if snapshot is None:
+            location += " · last"
+        suffix = f" +{len(names) - 1}" if len(names) > 1 else ""
+        name = Text(" ".join(names[0].split()))
+        name.truncate(max(0, min(24, available - len(location + suffix) - 1)), overflow="ellipsis")
+        identity = f"[grey74]{location}[/] {escape(name.plain)}{suffix}"
+        if computer and name.cell_len + len(location + suffix + computer) + 4 <= available:
+            identity += f" [grey74]· {escape(computer)}[/]"
+        return identity
 
     def _fit_status_parts(self, parts: list[str]) -> str:
         """Join ``parts`` (priority-ordered markup) with separators, dropping the tail that will not fit.
@@ -2541,6 +2613,10 @@ class HordeWorkerTUI(App[None]):
         so only restart-locked fields (⟳) need the app to act.
         """
         if message.restart:
+            editor = self.query_one(ConfigEditorView)
+            if not editor.can_apply_saved_settings():
+                self.notify("Settings were saved. Reconnect before restarting the worker.", severity="warning")
+                return
             self.action_restart_worker()
 
     def on_config_editor_view_gpu_inventory_wanted(self, _message: ConfigEditorView.GpuInventoryWanted) -> None:
@@ -2917,17 +2993,34 @@ class HordeWorkerTUI(App[None]):
         self._benchmark_supervisor.cancel()
         self.call_from_thread(self.notify, "Benchmark cancelled.")
 
+    def _benchmark_edit_target(self) -> ConfigEditorView | None:
+        """Do not apply another writer's settings on top of a draft or a different host's file."""
+        if not self._can_manage_settings_history():
+            self.notify("Applying settings needs a real worker with a confirmed settings file.", severity="warning")
+            return None
+        editor = self.query_one(ConfigEditorView)
+        if not editor.can_apply_saved_settings() or editor.has_pending_changes():
+            self.notify("Review pending edits or a recovery draft in Config first.", severity="warning")
+            return None
+        return editor
+
     def on_benchmark_view_apply_config_requested(self, message: BenchmarkView.ApplyConfigRequested) -> None:
         """Write the benchmark's suggested bridgeData to disk and restart the worker to use it."""
+        editor = self._benchmark_edit_target()
+        if editor is None:
+            return
         report = self._benchmark_supervisor.report
         if report is None:
             self.notify("No benchmark result to apply.", severity="warning")
             return
         try:
-            apply_suggested_to_config(report.suggested_bridge_data, self._config_path)
+            apply_suggested_to_config(
+                report.suggested_bridge_data, self._config_path, expected_revision=editor.saved_revision
+            )
         except (OSError, ValueError) as write_error:
             self.notify(f"Failed to write {self._config_path}: {write_error}", severity="error")
             return
+        editor.reload_from_disk()
         record_suggested_as_known_good(report.suggested_bridge_data, worker_version=__version__)
         with contextlib.suppress(NoMatches):
             self.query_one(BenchmarkView).refresh_app_state_summary()
@@ -2936,6 +3029,9 @@ class HordeWorkerTUI(App[None]):
 
     def on_benchmark_view_restore_known_good_requested(self, message: BenchmarkView.RestoreKnownGoodRequested) -> None:
         """Write the last benchmark/clean-run known-good config back to disk and restart the worker."""
+        editor = self._benchmark_edit_target()
+        if editor is None:
+            return
         try:
             known_good = self._app_state_store.load().last_known_good_settings
         except Exception as load_error:  # noqa: BLE001 - reading app state must not crash the TUI
@@ -2945,10 +3041,16 @@ class HordeWorkerTUI(App[None]):
             self.notify("No known-good settings on record.", severity="warning")
             return
         try:
-            apply_known_good_to_config(known_good.config_snapshot, self._config_path)
-        except OSError as write_error:
+            if not editor.can_apply_saved_settings():
+                self.notify("The settings file changed. Reconnect before restoring.", severity="warning")
+                return
+            apply_known_good_to_config(
+                known_good.config_snapshot, self._config_path, expected_revision=editor.saved_revision
+            )
+        except (OSError, ValueError) as write_error:
             self.notify(f"Failed to write {self._config_path}: {write_error}", severity="error")
             return
+        editor.reload_from_disk()
         self.notify(f"Restored last known-good config ({known_good.source.value}). Restarting worker…")
         self.action_restart_worker()
 
