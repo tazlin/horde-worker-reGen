@@ -166,6 +166,70 @@ class TestResidentIdleDispatchReleasesImmediately:
         # No eviction was needed: the dispatch materialises nothing, so no reclaim was routed.
         scheduler.unload_models_from_vram.assert_not_called()
 
+    async def _resident_scheduler_beside_a_job_in_progress(self):  # noqa: ANN202
+        """The resident scheduler under the clearance lease, with another lane's job in progress and not held."""
+        scheduler, job, target = await self._resident_scheduler()
+        scheduler._runtime_config.bridge_data.gpu_sampling_lease_enabled = True
+        sibling = make_mock_process_info(3, model_name="other_model", state=HordeProcessState.INFERENCE_STARTING)
+        scheduler._process_map[3] = sibling
+        sibling_job = make_job_pop_response("other_model")
+        await track_popped_job_async(scheduler._job_tracker, sibling_job)
+        await scheduler._job_tracker.mark_inference_started(sibling_job)
+        return scheduler, job, target
+
+    @staticmethod
+    def _card_with_free_mb(device_free_mb: float) -> DeviceVramState:
+        total, baseline = 16384.0, 512.0
+        return DeviceVramState(
+            total_vram_mb=total,
+            baseline_mb=baseline,
+            committed_vram_mb=total - device_free_mb,
+            planned_unmaterialized_mb=0.0,
+            committed_is_stale=False,
+            noise_buffer_mb=admission_noise_buffer_mb(total),
+            device_free_mb=device_free_mb,
+        )
+
+    async def test_resident_dispatch_beside_a_job_in_progress_is_held_when_its_encode_does_not_fit(self) -> None:
+        """The lane re-uploads its released text encoder for the encode, so the encode charge must fit.
+
+        The diffusion weights are resident, but hordelib releases the text encoder before each sampling wait and
+        the next job's encode uploads it again outside any grant. Beside another lane's job that upload can fill
+        the card, so the dispatch is priced at the staging charge.
+        """
+        scheduler, job, target = await self._resident_scheduler_beside_a_job_in_progress()
+        _install_cycle(scheduler, self._card_with_free_mb(900.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+
+        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is True
+
+    async def test_resident_dispatch_beside_a_job_in_progress_is_released_when_its_encode_fits(self) -> None:
+        """With room for the encode charge the resident repeat overlaps the other lane's job as before."""
+        scheduler, job, target = await self._resident_scheduler_beside_a_job_in_progress()
+        _install_cycle(scheduler, self._card_with_free_mb(9000.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+
+        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+        scheduler.unload_models_from_vram.assert_not_called()
+
+    async def test_resident_dispatch_beside_a_lane_waiting_for_its_grant_is_not_priced(self) -> None:
+        """A sibling still waiting for its grant may be waiting for room this lane holds, so the no-op admit stays."""
+        scheduler, job, target = await self._resident_scheduler_beside_a_job_in_progress()
+        scheduler._running_sampler_jobs = Mock(return_value=())  # type: ignore[method-assign]
+        _install_cycle(scheduler, self._card_with_free_mb(900.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+
+        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+
+    async def test_resident_dispatch_with_nothing_in_progress_is_not_priced_under_the_lease(self) -> None:
+        """A lone resident repeat keeps the no-op admit under the lease, however full the card reads."""
+        scheduler, job, target = await self._resident_scheduler()
+        scheduler._runtime_config.bridge_data.gpu_sampling_lease_enabled = True
+        _install_cycle(scheduler, self._card_with_free_mb(0.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+
+        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+
     async def test_the_scheduler_marks_the_candidate_resident_on_the_target(self) -> None:
         """The residency helper the request builder reads reports the resident model on its target process."""
         scheduler, _job, _target = await self._resident_scheduler()

@@ -525,6 +525,11 @@ committed floor, and its next activation is the monolithic status quo the card h
 identity cannot express that no-op (the resident model's own reservation can legitimately sit above the
 noise-adjusted ceiling, which would otherwise withhold a dispatch that needs no memory), so this is the
 whole-card analogue of the disaggregated stage dispatch a resident lane never withholds.
+One resident dispatch is priced. Under the clearance lease the child releases its text encoder before
+every sampling wait and uploads it again for the next job's encode, outside any grant. Beside a running
+sampler on the card that upload lands in the sampler's window, so the dispatch gate prices the encode
+charge (`build_materialization_request`, `resident_dispatch_prices_encode`). A lone resident repeat, and
+one beside a lane still waiting for its grant, keep the no-op admit.
 
 Two request classes are priced against a narrower overlay, because ordering guarantees they commit VRAM
 before any staged load can. A preload-flow anchor is a load still staged in system RAM whose VRAM claim only

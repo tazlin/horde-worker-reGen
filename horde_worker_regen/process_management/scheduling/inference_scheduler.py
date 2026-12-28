@@ -15068,6 +15068,15 @@ class InferenceScheduler:
             is_head_of_queue=is_head_of_queue,
             head_outstanding_mb=head_outstanding_mb,
             candidate_delta_override_mb=staging_charge_override,
+            # The encode charge is what a staged dispatch uploads, resident diffusion weights or not: the child
+            # released its text encoder before the last sampling wait and uploads it again for this encode. It is
+            # priced beside a running sampler, whose window the upload would land in. A sibling still waiting for
+            # its grant is not one (:meth:`_running_sampler_jobs`): it may be waiting for room this lane holds,
+            # and holding this job behind it would leave both waiting until the lease-acquire timeout.
+            resident_dispatch_prices_encode=(
+                staging_charge_override is not None
+                and bool(self._running_sampler_jobs(process_with_model.device_index))
+            ),
             starvation_clock_job=starvation_clock_job,
         )
         verdict = outcome.verdict
@@ -15400,6 +15409,7 @@ class InferenceScheduler:
         head_outstanding_mb: float | None,
         candidate_delta_override_mb: float | None = None,
         nets_own_dispatch_reservation: bool = False,
+        resident_dispatch_prices_encode: bool = False,
         starvation_clock_job: ImageGenerateJobPopResponse | None = None,
     ) -> _MaterializationOutcome:
         """Price a job's VRAM materialisation through the single MONOLITHIC_DISPATCH arbiter identity.
@@ -15428,6 +15438,7 @@ class InferenceScheduler:
             head_outstanding_mb=head_outstanding_mb,
             candidate_delta_override_mb=candidate_delta_override_mb,
             nets_own_dispatch_reservation=nets_own_dispatch_reservation,
+            resident_dispatch_prices_encode=resident_dispatch_prices_encode,
             starvation_clock_job_id=(
                 str(starvation_clock_job.id_)
                 if starvation_clock_job is not None and starvation_clock_job.id_ is not None

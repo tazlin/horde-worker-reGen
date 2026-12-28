@@ -116,6 +116,7 @@ def build_materialization_request(
     context_reduction: ContextReduction | None = None,
     forecast: StreamForecast | None = None,
     prepared_head_reprices_activation: bool = True,
+    resident_dispatch_prices_encode: bool = False,
     starvation_clock_job_id: str | None = None,
 ) -> MaterializationRequest:
     """Price the job's landing on the slot as the arbiter will see it.
@@ -129,7 +130,13 @@ def build_materialization_request(
     by the caller (the preload's, from the predictive peak); without it the depth is sized from the candidate
     delta and the live-context reduction is never offered. ``prepared_head_reprices_activation`` is the dispatch
     rule that an aux-prepared job beside live work on the card re-prices its activation even where its weights
-    are resident. A preload does not re-price it. ``starvation_clock_job_id`` is the id of the displaced queue head
+    are resident. A preload does not re-price it. ``resident_dispatch_prices_encode`` is set by the dispatch
+    gate when it prices the encode charge alone and another lane on the card is a running sampler. A lane with
+    resident diffusion weights still uploads its text encoder for each job's encode, outside any grant, because
+    the child releases the encoder before every sampling wait. That upload lands in the running sampler's window,
+    so the request is then priced and is not presented as already resident. Otherwise the resident dispatch stays
+    a no-op.
+    ``starvation_clock_job_id`` is the id of the displaced queue head
     when the dispatch gate gives this job the head's standing, and the request is then timed by that head's
     starvation clock. Without it the job's clock is read, and that clock runs only for the timed head. The
     idle-context teardown is widened in the measured frame through the arbiter's deficit, the one thing here that
@@ -194,11 +201,9 @@ def build_materialization_request(
         and max_resident < live
         and pricing.has_teardownable_idle_context(snapshot, process_id, device_index=device_index)
     )
-    reprices_activation = (
-        prepared_head_reprices_activation
-        and job.aux_models_prepared
-        and bool(pricing.active_jobs_on_card(snapshot, device_index))
-    )
+    jobs_active_on_card = bool(pricing.active_jobs_on_card(snapshot, device_index))
+    reprices_activation = prepared_head_reprices_activation and job.aux_models_prepared and jobs_active_on_card
+    prices_encode = resident_dispatch_prices_encode and jobs_active_on_card
     config = snapshot.config_for(device_index)
     partial_seat_mb = (
         pricing.partial_seat_mb(
@@ -227,7 +232,9 @@ def build_materialization_request(
         candidate_weights_mb=predict_job_weight_mb(payload, baseline),
         accepted_work=job.tracked,
         candidate_already_resident=(
-            pricing.candidate_weights_resident(snapshot, job.model, process_id) and not reprices_activation
+            pricing.candidate_weights_resident(snapshot, job.model, process_id)
+            and not reprices_activation
+            and not prices_encode
         ),
         own_planned_unmaterialized_mb=ledger.planned_charge_for_unit(
             PRELOAD_ADMISSION_FLOW,
