@@ -500,8 +500,9 @@ class TestDominantRunCopy:
     async def test_the_sweep_spares_a_teardown_residencys_copy_while_it_has_a_next_job(self) -> None:
         """The head escalation leaves a rung-2 residency's copy on the card while a job for its model can be seated.
 
-        The head's model cannot load while the residency stands, so the unload would only make the residency's
-        next job reload the weights. With no job left for the model the copy is an idle resident and is taken.
+        The head's model cannot load during the residency, so unloading the weights would only force the next
+        job for the resident model to reload them. When that model does not have a next job, the head
+        escalation evicts the idle copy.
         """
         scheduler, _jobs = await _worker(
             slots={0: _slot(0, model=None), 1: _slot(1, model="heavy")}, pending=["other", "heavy"]

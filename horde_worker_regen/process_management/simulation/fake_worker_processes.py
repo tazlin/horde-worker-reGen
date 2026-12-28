@@ -843,7 +843,7 @@ class FakeInferenceProcess(HordeProcess):
                     horde_model_state=ModelLoadState.LOADED_IN_RAM,
                 )
             else:
-                # The real child reports memory after every unload, model or not, ahead of the served report.
+                # The real child reports memory before acknowledging each unload, even without a loaded model.
                 self.send_memory_report_message(include_vram=True)
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,

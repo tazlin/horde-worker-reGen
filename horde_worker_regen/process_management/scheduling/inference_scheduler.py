@@ -6199,7 +6199,7 @@ class InferenceScheduler:
             device_index=target.device_index if target is not None else None,
         )
         resident_credit_mb = 0.0
-        # An unserved unload is taking the target's copy off the card, so the dispatch uploads the weights again.
+        # Price dispatch as a fresh upload while the target's unload is pending.
         copy_departing = target is not None and target.device_copy_departing
         if not copy_departing and self._candidate_weights_resident_on_process(job.model, process_id):
             resident_credit_mb = predict_job_weight_mb(job, baseline) or 0.0
@@ -8340,12 +8340,12 @@ class InferenceScheduler:
         )
 
     def _clearance_observation_inputs(self, plan: ClearancePlan) -> FlatScalarMap:
-        """Return the two observations combined by a clearance price, each with its age in seconds.
+        """Return the slot reservation and the ages of both clearance readings in seconds when available.
 
-        The price nets the slot's reported reservation out of the job's need and compares the rest with the
-        card's measured free memory. The two figures come from different sources at different times. Memory
-        that the slot's process loads or releases between the two is counted on both sides of the comparison
-        or on neither. The verdict is reliable only when the two were taken close together.
+        The scheduler subtracts the reported reservation from the job's memory requirement and compares the
+        remainder with free memory on the card. The readings come from different sources at different times.
+        If the slot loads or releases memory between readings, that change can affect both sides of the
+        comparison or neither. A reliable verdict requires readings taken close together.
         """
         observation: FlatScalarMap = {}
         process_info = self._process_map.get(plan.process_id)
@@ -9928,9 +9928,9 @@ class InferenceScheduler:
         before the boundary (a sample grant after a stage grant) replaces the first grant's charge and keeps the
         same pre-encode report. A job without a dispatch booking is booked the grant's whole need.
 
-        While an unload sent to the lane is unserved, the lowest report since dispatch still shows the memory
-        the unload frees. The window's charge is then the grant's whole need and stays so until the boundary
-        report, which the child samples after the unload.
+        While an unload is pending, the lowest reservation reported since dispatch still includes memory due
+        to be freed. Charge the full grant until the child reports the encode boundary using a sample taken
+        after the unload.
         """
         assert job.id_ is not None
         job_id = str(job.id_)
@@ -16367,7 +16367,7 @@ class InferenceScheduler:
             process_info.loaded_horde_model_name,
         ):
             logger.debug(f"Unloading model {process_info.loaded_horde_model_name} from RAM on process {process_id}")
-            # A RAM unload takes the device copy with it, so the lane's last report stops crediting a candidate.
+            # A RAM unload also removes the device copy, so do not credit the last reported reservation.
             if process_info.safe_send_message(
                 HordeControlModelMessage(
                     control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_RAM,

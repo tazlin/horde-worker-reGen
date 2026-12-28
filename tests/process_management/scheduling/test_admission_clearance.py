@@ -2082,12 +2082,12 @@ def test_the_manager_passes_the_stage_admission_only_under_two_phase(two_phase: 
 
 
 async def test_unload_send_revokes_resident_credit_before_ack() -> None:
-    """A staged job is not credited with its slot's report while an unload sent to the slot is unserved.
+    """The scheduler does not credit a staged job for the slot's reported reservation during a pending unload.
 
-    The slot retained another model, and its last report still shows that model's reservation. The eviction
-    sent ahead of the job frees that memory, so crediting the report to the job would price an upload of its
-    whole need as almost nothing. The report still counts as occupancy. The credit returns when the child
-    reports the unload served, by which point its post-unload report has replaced the old one.
+    The last report includes another model's reservation. The eviction before dispatch frees that memory, so
+    crediting it would reduce the charge for a full upload to nearly zero. The reservation still counts toward
+    occupancy. The scheduler resumes crediting the slot when the child acknowledges the unload after sending
+    the updated report.
     """
     scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
     job_id = str(job.id_)
@@ -2110,10 +2110,10 @@ async def test_unload_send_revokes_resident_credit_before_ack() -> None:
 
 
 async def test_unload_send_revokes_the_resident_bypass_before_ack() -> None:
-    """A model the map still shows in VRAM is not treated as resident while an unload sent to its slot is unserved.
+    """A pending unload prevents resident admission even while the map still lists the model in VRAM.
 
-    The map changes only on the child's report, so between the send and that report it would credit the weights
-    and let the arbiter admit the dispatch as one that uploads nothing.
+    The map updates only when the child reports. Until then, crediting the weights would let the arbiter admit
+    the dispatch without charging for an upload.
     """
     scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
     waiter.retained_resident_model = _JOB_MODEL
@@ -2138,7 +2138,7 @@ async def test_unload_send_revokes_the_resident_bypass_before_ack() -> None:
 
 
 async def test_a_failed_unload_send_leaves_the_credit_standing() -> None:
-    """An unload that did not reach the pipe frees nothing, so the slot's report keeps its credit."""
+    """If the command does not reach the pipe, the unload cannot free memory and the slot keeps the credit."""
     scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
     waiter.retained_resident_model = _OTHER_MODEL
     waiter.process_reserved_mb = 20000
@@ -2165,11 +2165,10 @@ async def test_each_unload_sent_needs_its_served_report() -> None:
 
 
 async def test_an_early_grant_books_the_whole_need_while_an_unload_is_unserved() -> None:
-    """A grant issued before the encode boundary does not net its booking against a report an unload is freeing.
+    """A grant before the encode boundary reserves the full amount while an unload is pending.
 
-    The lane retained another model, so its lowest report since dispatch is that model's reservation. Netted
-    against it the sampling charge would be zero, and a competing admission would be offered the room the
-    sample is about to take.
+    The lowest reservation reported since dispatch belongs to the previous model. Subtracting it would reduce
+    the sampling charge to zero and make the same memory available to another job.
     """
     scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
     job_id = str(job.id_)
@@ -2192,10 +2191,10 @@ async def test_an_early_grant_books_the_whole_need_while_an_unload_is_unserved()
 
 
 async def test_a_ram_unload_send_revokes_the_holdings_credit_before_ack() -> None:
-    """A RAM unload takes the lane's device copy too, so the report from before it credits nothing.
+    """A RAM unload also removes the device copy, so the scheduler does not credit the earlier reservation.
 
-    A lane told to drop its model from RAM and then given a job for another model still shows the old model's
-    reservation until the child reports. Credited, that reservation prices the new job's upload at zero.
+    If the lane receives a job for another model before the child reports, the old reservation still appears
+    on the lane. Subtracting it would reduce the upload charge for the new job to zero.
     """
     scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
     job_id = str(job.id_)

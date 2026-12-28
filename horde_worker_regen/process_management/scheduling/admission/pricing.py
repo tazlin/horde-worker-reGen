@@ -384,7 +384,7 @@ def candidate_weights_resident(snapshot: SchedulingSnapshot, model: str | None, 
         return False
     slot = snapshot.slots.get(process_id)
     if slot is None or slot.device_copy_departing:
-        # An unserved unload is taking the copy off the card, so a dispatch onto the slot uploads the weights again.
+        # Price dispatch as a fresh upload while the slot's unload is pending.
         return False
     return model in slot.resident_weight_models
 
@@ -1375,11 +1375,10 @@ def sweep_spares_idle_copy(
     included. Another head that needs its room waits for the run to end, since the run's next job would
     otherwise reload the weights the sweep took.
 
-    The copy of any model that holds a whole-card residency is spared on the same terms while the model has a
-    next job that can be seated (:func:`model_has_next_job`), the head escalation included. Another model cannot
-    load while the residency stands, so the unload would free room that only the residency's next job can
-    take, and that job would reload the weights. Once the residency has no next job the copy is an idle
-    resident again and the escalation takes it.
+    Even during head escalation, the sweep keeps the copy of a model that holds a whole-card residency while
+    the next job for that model can be seated (:func:`model_has_next_job`). Another model cannot load during
+    the residency. Only the next job for the same model could use the freed space, and it would have to reload
+    the weights. When the model does not have a next job, the head escalation evicts the idle copy.
 
     A ready seat (:func:`ready_seat_process_ids`) is spared first. Dispatch runs later in the same cycle and
     starts its job there with no load. Unloading the copy frees room the reload takes back a tick later, and

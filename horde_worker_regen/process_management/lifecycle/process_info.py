@@ -397,11 +397,10 @@ class HordeProcessInfo:
     release_cache_refusal_logged: bool
     """Whether the refusal of the outstanding release has been logged, so the line fires once per request."""
     vram_unloads_outstanding: int
-    """VRAM and RAM unloads sent to this launch that its child has not yet reported served.
+    """Number of VRAM and RAM unloads still awaiting acknowledgment for this launch.
 
-    While the count is above zero the lane's device copy is leaving and the last allocator report predates
-    the unload, so neither is credited to a candidate. The memory stays charged as occupancy until a report
-    shows it gone."""
+    While the count is positive, the scheduler does not credit a candidate for the departing copy or the
+    pre-unload allocator reading. The memory still counts as occupied until a report confirms the release."""
 
     batch_amount: int
     """The total amount of batching being run by this process."""
@@ -831,20 +830,21 @@ class HordeProcessInfo:
         self.retention_granted_component_only = False
 
     def note_vram_unload_sent(self) -> None:
-        """Count one VRAM or RAM unload delivered to this inference lane's pipe. Both take its device copy.
+        """Count one VRAM or RAM unload delivered to this inference lane's pipe.
 
-        Only an inference child reports an unload served, so the other process types are not counted.
+        Both commands remove the device copy. Count only inference lanes because only inference children
+        acknowledge unloads.
         """
         if self.process_type is HordeProcessType.INFERENCE:
             self.vram_unloads_outstanding += 1
 
     def note_vram_unload_served(self) -> None:
-        """Retire one outstanding VRAM unload on the child's report that it served the command."""
+        """Decrement the count when the child acknowledges a VRAM or RAM unload."""
         self.vram_unloads_outstanding = max(0, self.vram_unloads_outstanding - 1)
 
     @property
     def device_copy_departing(self) -> bool:
-        """Whether a VRAM unload sent to this launch is still unserved, so its device copy earns no credit."""
+        """Whether a pending VRAM or RAM unload prevents the scheduler from crediting the device copy."""
         return self.vram_unloads_outstanding > 0
 
     def note_release_cache_requested(self, *, now: float) -> None:

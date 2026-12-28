@@ -10804,8 +10804,8 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
     the whole row. The large card has one inference lane, holding Krea2 in VRAM, and safety. ``foreign_mb`` of
     another program's memory on the large card puts Flux's candidate above the measured room, so the budget defers
     the head's preload and reclaims Krea2's idle copy. Until the head dispatches, ``_CROSS_CARD_QUEUED_RUN_JOBS``
-    Krea2 jobs are kept queued. With ``child_unload_leaks_mb`` the child refuses that reclaim and keeps as much
-    of the copy on the card.
+    Krea2 jobs are kept queued. If ``child_unload_leaks_mb`` is positive, the child refuses the reclaim and
+    retains up to that many MB of the copy on the card.
     """
     world = _DispatchWorld(
         card=_CARD_24GB,
@@ -10891,8 +10891,8 @@ async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_i
 ) -> None:
     """A cold head that only one card can seat gets that card while jobs of the model resident there keep arriving.
 
-    The row holds whether the child serves the reclaim of Krea2's idle copy or refuses it. A refused reclaim
-    leaves Krea2 resident on the head's card, so its queued jobs stay cheap to seat there.
+    The head gets the card whether the child releases Krea2's idle copy or refuses the reclaim. After a
+    refusal, Krea2 stays resident on the card, so queued Krea2 jobs need little additional memory.
 
     The budget defers the Flux head's preload while Krea2 holds the large card, the only card that can seat the
     head. A deferred preload leaves no load in flight, so no card counts as the head's own. After the first deferral,
@@ -10978,11 +10978,11 @@ async def test_defect_reinjection_a_cross_card_seat_on_the_cold_heads_card_starv
 ) -> None:
     """With only the cards where a load is in flight excluded, jobs passing the cold head keep taking its only card.
 
-    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The child refuses the reclaim of Krea2's
-    idle copy, so Krea2 stays resident on the head's card and each of its queued jobs is admitted as a dispatch
-    that uploads nothing. The row asserts that the budget deferred the head's preload, that the refusal
-    happened, and that the head never dispatched. With a served reclaim the copy leaves the card, the queued
-    Krea2 jobs are priced as fresh uploads, and head protection holds them without this exclusion.
+    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The child refuses to release Krea2's
+    idle copy, so Krea2 stays resident on the head's card. The scheduler admits queued Krea2 jobs without
+    charging for an upload. The test checks that the budget deferred the head's preload and the child refused
+    the reclaim. The head never dispatches. If the child releases the copy, the scheduler prices Krea2 jobs as
+    fresh uploads. Head protection then blocks those jobs even without the exclusion.
     """
     monkeypatch.setattr(
         InferenceScheduler,
@@ -11004,12 +11004,12 @@ async def test_defect_reinjection_a_cross_card_seat_on_the_cold_heads_card_starv
 async def test_defect_reinjection_a_departing_copy_credited_as_resident_starves_the_cold_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A job credited with a copy its lane was just told to unload is admitted as a dispatch that uploads nothing.
+    """Crediting a copy pending unload lets a job pass admission without a charge for the upload.
 
-    Two defects are reinjected: the cross-card exclusion in ``_cards_a_cold_head_waits_for``, which lets a
-    Krea2 job be offered the head's card, and the resident credit on a departing copy
-    (``HordeProcessInfo.device_copy_departing`` always false). The reclaim is served. Each Krea2 job is then
-    dispatched in the pass that unloaded its lane, pays a whole upload, and the head never dispatches.
+    The test reintroduces two defects. The exclusion in ``_cards_a_cold_head_waits_for`` allows Krea2 jobs on
+    the head's card. ``HordeProcessInfo.device_copy_departing`` always returns false, so the scheduler credits
+    the departing copy as resident. The child releases the copy. Each Krea2 job dispatches in the same pass as
+    the unload and requires a full upload. The head never dispatches.
     """
     monkeypatch.setattr(
         InferenceScheduler,

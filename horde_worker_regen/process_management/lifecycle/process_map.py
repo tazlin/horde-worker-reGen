@@ -131,11 +131,10 @@ is a live state reported after one of ``TERMINAL_PROCESS_STATES``, which
 """
 
 _REPORT_REORDER_WINDOW_SECONDS = 30.0
-"""How much older than the held sample a memory report may be and still be read as a reordered report.
+"""Maximum time by which a reordered memory sample can predate the current sample.
 
-A child's interval reporter and its main thread both send reports, so a sample taken earlier can be queued
-later. A report older than the held one by more than this is read as a wall clock that stepped back, and is
-accepted so the lane's figures do not freeze."""
+The child's interval reporter and main thread both send reports, so an earlier sample can arrive later. For
+larger gaps, accept the report as a backward clock adjustment so the lane's figures keep updating."""
 
 _RETIRED_LAUNCH_TTL_SECONDS = 300.0
 """How long intentionally retired process launches are kept for late IPC-message matching."""
@@ -379,7 +378,7 @@ class ProcessMap(dict[int, HordeProcessInfo]):
         # A dead process's device weights go with it, so it can no longer be a retained resident the
         # retention static fit charges or the dispatch path evicts.
         self[process_id].clear_retained_resident()
-        # An ending lane does not serve the unloads still queued on its pipe, and its device memory goes with it.
+        # Clear the count on exit. The lane releases device memory without serving queued unloads.
         self[process_id].vram_unloads_outstanding = 0
         # An ending lane does not read the pipe again, and a dead one is not selected, so the mark for the unit of
         # work it held is no longer needed.
@@ -488,8 +487,8 @@ class ProcessMap(dict[int, HordeProcessInfo]):
             and 0.0 < held_sampled_at - report_sampled_at <= _REPORT_REORDER_WINDOW_SECONDS
         )
         if not reordered:
-            # A sample taken before the held one describes the device as it was, for example before an unload
-            # the held sample already reflects. Its device figures are dropped and the rest of the report stands.
+            # Apply all fields except device figures from a reordered report. Otherwise a pre-unload sample
+            # that arrives late could restore a stale reservation.
             process_info.vram_usage_mb = vram_usage_mb or 0
             process_info.total_vram_mb = total_vram_mb or 0
             process_info.process_reserved_mb = process_reserved_mb

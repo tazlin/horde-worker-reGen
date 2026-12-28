@@ -464,7 +464,7 @@ class HordeProcess(abc.ABC):
             info (str): Information about the process.
             time_elapsed (float | None, optional): The time elapsed during the last operation, if applicable. \
                 Defaults to None.
-            vram_unload_served (bool, optional): Whether this report ends one served VRAM unload command.
+            vram_unload_served (bool, optional): Whether the child served one VRAM or RAM unload command.
 
         """
         message = HordeProcessStateChangeMessage(

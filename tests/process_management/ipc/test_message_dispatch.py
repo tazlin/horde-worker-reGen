@@ -1997,7 +1997,7 @@ class TestSafetyCpuCheckTimedAtStart:
 
 
 def _unload_served_message(*, launch: int) -> HordeProcessStateChangeMessage:
-    """The idle report an inference child sends after serving one VRAM unload."""
+    """The idle report sent by an inference child after serving one VRAM unload."""
     return HordeProcessStateChangeMessage(
         process_id=0,
         process_launch_identifier=launch,
@@ -2008,7 +2008,7 @@ def _unload_served_message(*, launch: int) -> HordeProcessStateChangeMessage:
 
 
 async def test_a_served_unload_report_retires_one_outstanding_unload() -> None:
-    """The served report is counted even when the lane was already idle, so the state itself does not change."""
+    """The parent counts the acknowledgment even if the lane stays idle."""
     process_info = make_mock_process_info(0, state=HordeProcessState.WAITING_FOR_JOB)
     process_info.note_vram_unload_sent()
     message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
@@ -2020,7 +2020,7 @@ async def test_a_served_unload_report_retires_one_outstanding_unload() -> None:
 
 
 async def test_an_idle_report_without_the_served_flag_keeps_the_unload_outstanding() -> None:
-    """An ordinary idle report sent before the child reached the unload does not restore the credit."""
+    """An ordinary idle report before the child processes the unload does not restore the credit."""
     process_info = make_mock_process_info(0, state=HordeProcessState.INFERENCE_STARTING)
     process_info.note_vram_unload_sent()
     message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
@@ -2040,7 +2040,7 @@ async def test_an_idle_report_without_the_served_flag_keeps_the_unload_outstandi
 
 
 def test_an_ending_lane_drops_its_outstanding_unloads() -> None:
-    """A lane that ends does not serve its queued unloads, so the count ends with the launch."""
+    """The count resets when a lane exits because the child does not serve queued unloads."""
     process_info = make_mock_process_info(0)
     process_info.note_vram_unload_sent()
     process_map = ProcessMap({0: process_info})
@@ -2051,7 +2051,7 @@ def test_an_ending_lane_drops_its_outstanding_unloads() -> None:
 
 
 def test_only_an_inference_lane_counts_a_sent_unload() -> None:
-    """The other process types do not report an unload served, so a count on them would never clear."""
+    """Other process types do not acknowledge unloads, so their counts would never clear."""
     process_info = make_mock_process_info(0, process_type=HordeProcessType.POST_PROCESS)
 
     process_info.note_vram_unload_sent()
@@ -2076,7 +2076,7 @@ def _vram_report(process_info: HordeProcessInfo, *, sampled_at: float, reserved_
 async def test_a_report_sampled_before_the_held_one_does_not_replace_its_device_figures() -> None:
     """The interval reporter can queue a sample taken before an unload behind the report taken after it.
 
-    Accepted, the older sample would put the freed reservation back on the lane and restore its credit.
+    Accepting the older sample would restore the freed reservation and incorrectly credit it to the lane.
     """
     process_info = make_mock_process_info(0)
     message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
@@ -2095,7 +2095,7 @@ async def test_a_report_sampled_before_the_held_one_does_not_replace_its_device_
 
 
 async def test_a_report_far_older_than_the_held_one_is_accepted() -> None:
-    """A wall clock that stepped back must not freeze the lane's device figures at the last sample before it."""
+    """Device figures must keep updating when the wall clock moves backward."""
     process_info = make_mock_process_info(0)
     message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
 

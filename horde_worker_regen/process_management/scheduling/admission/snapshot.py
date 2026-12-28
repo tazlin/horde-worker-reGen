@@ -122,8 +122,8 @@ class SlotSnapshot:
     """Seconds left in the slot's denoise loop, extrapolated from its step heartbeat, or None while the slot
     is not sampling or its rate cannot yet be trusted (before its second step and a minimum share of its steps)."""
     device_copy_departing: bool = False
-    """Whether a VRAM unload sent to the slot is still unserved. ``resident_weight_models`` and ``reserved_mb``
-    then describe memory that is leaving: they still count as occupancy, and they do not credit a candidate."""
+    """Whether a VRAM or RAM unload is pending for the slot. ``resident_weight_models`` and ``reserved_mb``
+    still count toward occupancy, but the scheduler does not credit that memory to a candidate."""
 
 
 @dataclass(frozen=True)

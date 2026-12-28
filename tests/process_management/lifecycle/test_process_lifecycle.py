@@ -1369,10 +1369,10 @@ def _replaced_process_ids(plm: ProcessLifecycleManager) -> list[int]:
 
 
 def test_a_pass_replaces_one_silent_slot_and_leaves_the_other_for_a_fresh_pass() -> None:
-    """Ending a slot blocks the parent, so every other slot's clock in the same pass is older than its messages.
+    """The inference watchdogs replace at most one silent slot per pass.
 
-    A second slot that resumed during the block would still read as silent. One replacement ends the pass, and
-    the next pass judges the rest after the control loop has applied what arrived.
+    Ending a child blocks the parent. A sibling that resumes during the block still appears silent until the
+    control loop applies the queued messages. The next pass checks the remaining slots after that update.
     """
     first = _silent_sampling_slot(1, launch_identifier=11)
     second = _silent_sampling_slot(2, launch_identifier=12)
@@ -1385,7 +1385,7 @@ def test_a_pass_replaces_one_silent_slot_and_leaves_the_other_for_a_fresh_pass()
 
 
 def test_recovery_rechecks_sibling_progress_after_blocking_retirement() -> None:
-    """A sibling whose progress arrived while the first slot was being ended is not replaced on the next pass."""
+    """The next pass skips replacement if a sibling reported progress while the first slot was shutting down."""
     first = _silent_sampling_slot(1, launch_identifier=11)
     second = _silent_sampling_slot(2, launch_identifier=12)
     plm = _make_plm(process_map=ProcessMap({1: first, 2: second}))
@@ -1401,8 +1401,8 @@ def test_recovery_rechecks_sibling_progress_after_blocking_retirement() -> None:
 def test_recovery_cooldown_preserves_other_launch_silence_deadline() -> None:
     """A second slot that stays silent is replaced on the next pass, inside the cooldown of the first recovery.
 
-    The cooldown covers a replacement while it boots. A launch that was already running when the recovery
-    happened keeps the deadline it had.
+    The cooldown protects the replacement while it boots. Launches already running at recovery keep their
+    original deadlines.
     """
     first = _silent_sampling_slot(1, launch_identifier=11)
     second = _silent_sampling_slot(2, launch_identifier=12)
@@ -1418,7 +1418,7 @@ def test_recovery_cooldown_preserves_other_launch_silence_deadline() -> None:
 
 
 def test_recovery_cooldown_still_protects_a_launch_started_after_the_recovery() -> None:
-    """A launch that did not exist at the recovery is not judged inside the cooldown, however stale it reads."""
+    """During cooldown, the watchdogs skip new launches regardless of the age of the last heartbeat."""
     first = _silent_sampling_slot(1, launch_identifier=11)
     plm = _make_plm(process_map=ProcessMap({1: first}))
     plm._replace_inference_process = Mock()  # type: ignore[method-assign]
@@ -2790,10 +2790,10 @@ class TestPagedSlowdownWatchdog:
         return bool(plm._replace_inference_process.called)
 
     def test_paging_kill_spares_final_step_despite_latched_crawl(self) -> None:
-        """A slot that reported its last step is decoding, and the crawl signals it latched while sampling stay set.
+        """Crawl signals remain set during decode after the slot reports the final sampling step.
 
-        Replacing it reclaims nothing the finished sample still holds, and discards an image that is about to
-        return.
+        Replacing the slot cannot reclaim memory from the finished sample and would discard the image just
+        before the child returns it.
         """
         proc = self._crawling_slot()
         proc.last_heartbeat_type = HordeHeartbeatType.PIPELINE_STATE_CHANGE
@@ -2823,7 +2823,7 @@ class TestPagedSlowdownWatchdog:
         current_step: int | None,
         total_steps: int | None,
     ) -> None:
-        """Without a known position inside the schedule, the silence and stuck-step watchdogs own the slot."""
+        """Without a valid step position, the silence and stuck-step checks apply and the crawl check does not."""
         proc = self._crawling_slot()
         proc.last_current_step = current_step
         proc.last_total_steps = total_steps
@@ -2833,15 +2833,15 @@ class TestPagedSlowdownWatchdog:
     def test_paging_kill_vetoed_by_raw_recovery_before_governor_debounce(self) -> None:
         """A reading above the hard floor spares the slot while the debounced saturation episode is still open.
 
-        The governor leaves SATURATED only after consecutive samples, so the episode outlives the memory that a
-        sibling's unload or a paused lane has just returned.
+        The governor requires consecutive readings to leave SATURATED. A sibling's unload or a lane pause can
+        free memory before the state changes.
         """
         proc = self._crawling_slot()
 
         assert self._replaced(proc, free_mb=2499.0) is False
 
     def test_paging_kill_proceeds_on_a_reading_under_the_hard_floor(self) -> None:
-        """A reading that still shows the card under the hard floor leaves the kill as it was."""
+        """The watchdog still replaces the crawling slot if free memory remains below the hard floor."""
         proc = self._crawling_slot()
 
         assert self._replaced(proc, free_mb=120.0) is True

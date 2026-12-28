@@ -563,11 +563,11 @@ def is_sampling_at_final_step(process_info: HordeProcessInfo) -> bool:
 
 
 def is_reported_mid_sample(process_info: HordeProcessInfo) -> bool:
-    """Whether the slot's last beat was a sampling step short of the last step of a known schedule.
+    """Whether the last heartbeat reported a sampling step before the final step of a known schedule.
 
-    The lane keeps ``INFERENCE_STARTING`` from its first step until its job ends, through the decode. A step
-    beat with a position inside the schedule is the evidence that the denoise loop is still running. Once the
-    first sampling pass ends the child sends pipeline beats, including for the steps of a later pass.
+    The lane stays in ``INFERENCE_STARTING`` from the first step through decode until the job ends. A step
+    heartbeat within the schedule indicates that the denoise loop is still running. After the first sampling
+    pass, the child sends pipeline heartbeats even for steps in later passes.
     """
     current_step = process_info.last_current_step
     total_steps = process_info.last_total_steps
@@ -6053,8 +6053,8 @@ class ProcessLifecycleManager:
         # saturation lingering into that gap would reap a healthy idle slot.
         if process_info.last_process_state != HordeProcessState.INFERENCE_STARTING:
             return False
-        # The crawl signals are latched while sampling and outlive it. A slot past its last step is decoding,
-        # and replacing it discards an image that is about to return.
+        # Crawl signals remain set during decode. Replacing the slot after the last step discards the image
+        # just before the child returns it.
         if not is_reported_mid_sample(process_info):
             return False
 
@@ -6064,9 +6064,8 @@ class ProcessLifecycleManager:
             return False
         if not self._saturation_unresolved_provider(device_index):
             return False
-        # The saturation episode is debounced and stays open for a sample or two after the card recovers. A
-        # softer rung or a sibling's unload may have just returned the memory, so the latest reading has to be
-        # under the hard floor as well.
+        # If the latest reading covers the whole device, require free memory below the hard floor. The
+        # saturation debounce lasts a sample or two after a softer rung or a sibling's unload frees memory.
         reading = self._device_reading_provider(device_index)
         if reading is not None and reading.is_device_wide and reading.free_mb >= hard_floor_mb(reading.total_mb):
             return False
@@ -6200,9 +6199,9 @@ class ProcessLifecycleManager:
     def _begin_recovery_cooldown(self, replaced: HordeProcessInfo, launches_before: set[int]) -> None:
         """Open the recovery cooldown and note which other launches were already running.
 
-        The cooldown keeps the startup and pool watchdogs off a replacement while it boots. A launch that was
-        running before the recovery is not booting, and its inference watchdogs keep the deadlines it had.
-        ``launches_before`` is read before the replacement, which puts the new launch in the map.
+        The cooldown suspends startup and pool checks while the replacement boots. Other launches already
+        running at recovery keep their original inference deadlines. The caller captures ``launches_before``
+        before the replacement adds the new launch to the map.
         """
         self._recently_recovered = True
         self._launches_running_at_recovery = launches_before - {replaced.process_launch_identifier}
@@ -6213,10 +6212,10 @@ class ProcessLifecycleManager:
         first_step_timeout: int,
         stuck_step_limit: int | None,
     ) -> bool:
-        """Replace a slot that is silent past its step timeout or repeats one sampling step, and say whether it was.
+        """Replace a slot that stays silent past the step timeout or repeatedly reports the same sampling step.
 
-        Both watchdogs read the slot's own clocks, so they are also sound for a launch that was running when
-        another slot was recovered.
+        Return whether the slot was replaced. Both watchdogs use per-slot clocks, so the checks remain valid
+        for launches already running when another slot was replaced.
         """
         bridge_data = self._runtime_config.bridge_data
         if self._process_map.is_stuck_on_inference(
@@ -6354,8 +6353,8 @@ class ProcessLifecycleManager:
 
         # The hang/timeout heuristics below are debounced: a just-replaced process is still spinning
         # up and would otherwise trip the startup / all-processes-timed-out checks before it reports in.
-        # A launch that was already running at the recovery is not spinning up, so its inference watchdogs
-        # still run, one replacement a pass.
+        # Keep checking launches that were already running at recovery. Limit inference watchdogs to one
+        # replacement per pass.
         if self._recently_recovered:
             for process_info in list(self._process_map.values()):
                 if process_info.process_launch_identifier not in self._launches_running_at_recovery:
@@ -6392,10 +6391,9 @@ class ProcessLifecycleManager:
                         process_info, first_step_timeout, stuck_step_limit
                     )
             if replaced:
-                # Ending a child blocks this loop for seconds while the others keep running. Their inference
-                # clocks here are then older than messages already queued. The inference watchdogs close for
-                # the rest of the pass, and the next pass judges the other slots after the control loop has
-                # applied those messages.
+                # Ending a child blocks this loop for seconds while other children keep running. Defer further
+                # inference checks until the next pass so the control loop can update the other slots' clocks
+                # from queued messages.
                 any_replaced = True
                 inference_watchdogs_open = False
                 self._begin_recovery_cooldown(process_info, launches_before)

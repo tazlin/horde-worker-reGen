@@ -1496,7 +1496,7 @@ class _DispatchWorld:
         the weights are committed, so it comes off the card in the same step that charges them."""
         self._pipe_messages_read: dict[int, int] = {}
         self._unloads_awaiting_release: dict[int, int] = {}
-        """VRAM unloads each lane's child has read and will report served when the flagged release lands."""
+        """Count of VRAM unloads read by each child and awaiting acknowledgment at the flagged release."""
         """Per process, how many of the messages sent down its pipe the world's child has already received."""
         self.pipe_unload_releases: list[tuple[int, int, str | None, float]] = []
         """Every device release an unload carried only on the pipe caused, as (tick, lane, model, MB freed).
@@ -3285,8 +3285,8 @@ class _DispatchWorld:
             elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
                 self._serve_or_queue_unload(lane, unload_flagged=unload_flagged)
             elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM:
-                # The child reports a RAM unload served too. The world models its release only with a host-RAM
-                # ledger, on the pass that reads the flag, so without one the report is immediate.
+                # With a host-RAM ledger, the simulator acknowledges a flagged RAM unload when it processes
+                # the flag and releases memory. Otherwise it acknowledges the command immediately.
                 if self.host_ram is not None and lane.last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM:
                     self._unloads_awaiting_release[lane.process_id] = (
                         self._unloads_awaiting_release.get(lane.process_id, 0) + 1
@@ -3295,12 +3295,11 @@ class _DispatchWorld:
                     lane.note_vram_unload_served()
 
     def _serve_or_queue_unload(self, lane: HordeProcessInfo, *, unload_flagged: bool) -> None:
-        """Report one read VRAM unload served, now or when the flagged release lands.
+        """Acknowledge a VRAM unload immediately or when the flagged release occurs.
 
-        The child reports every unload command served, whatever the unload freed. A pipe-only unload frees and
-        reports at once. A flagged unload reports with the release the flag's path books. A flagged lane with no
-        release to come (its unload already served, or its release leaked) reports at once, as a child with
-        nothing more to free does.
+        The child acknowledges every unload even if it does not free memory. For a pipe-only command, free the
+        weights and acknowledge the command immediately. For a flagged command, acknowledge it at release. If
+        the lane already served the unload or leaked the memory, acknowledge it immediately.
         """
         lane_id = lane.process_id
         if not unload_flagged:
@@ -3374,7 +3373,7 @@ class _DispatchWorld:
         """
         self._unload_due_at.pop(lane.process_id, None)
         self.unload_releases.append((self.tick, lane.process_id))
-        # One release lands every unload the child has read, and the child reports each of them served.
+        # One release covers all pending unloads on this lane. Acknowledge each command separately.
         for _ in range(self._unloads_awaiting_release.pop(lane.process_id, 0)):
             lane.note_vram_unload_served()
         name = lane.loaded_horde_model_name

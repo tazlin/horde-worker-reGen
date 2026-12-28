@@ -1635,8 +1635,8 @@ class MessageDispatcher:
         """Handle a process state change message."""
         reporting = self._process_map[message.process_id]
         if message.vram_unload_served and message.process_launch_identifier == reporting.process_launch_identifier:
-            # Retired before the same-state return below: an idle lane serves an unload without changing state.
-            # A report from an earlier launch is ignored, because the count belongs to the launch it was sent to.
+            # Decrement the count before the same-state return because an idle lane can serve an unload
+            # without changing state. Ignore earlier launches because each launch has a separate count.
             reporting.note_vram_unload_served()
 
         if self._process_map[message.process_id].last_process_state == message.process_state:

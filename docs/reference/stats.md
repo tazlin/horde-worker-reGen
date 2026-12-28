@@ -241,11 +241,12 @@ having something to reclaim (`reclaimable_idle_model`, `reclaimable_idle_tenancy
 resolving `admit` names how the job was granted: by price, at its partial-load seat, as a measured load
 attempt, unpriced, or with the budget inactive.
 
-Every `clearance` record also includes the two observations combined by its price, when each is known:
-`slot_reserved_mb` (the slot's last reported device reservation, which the price nets out of the job's need),
-`slot_report_age_seconds` (the age of that report) and `device_reading_age_seconds` (the age of the card's
-free-memory reading). Memory that the slot's process loaded or released between the two observations is counted
-on both sides of the comparison or on neither. A verdict is unreliable when the two ages are far apart.
+Each `clearance` record includes the available observations used to price the job. The scheduler subtracts
+the slot's last reported device reservation (`slot_reserved_mb`) from the job's memory requirement and compares
+the remainder with free memory on the card. `slot_report_age_seconds` and `device_reading_age_seconds` give the
+ages of the report and the free-memory reading, respectively.
+If the slot loads or releases memory between readings, that change can affect both sides of the comparison
+or neither. A large age difference makes the verdict unreliable.
 
 An `inference_dispatch` deferral (and every `dispatch_hold` record) includes the measured room the hold was
 judged against: `room_candidate_mb`, `room_available_mb`, `room_deficit_mb`, `room_reclaimable_mb`,
