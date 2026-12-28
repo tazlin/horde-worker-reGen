@@ -6237,8 +6237,8 @@ class ProcessLifecycleManager:
             process_info.process_id,
             effective_stuck_step_repeat_limit(stuck_step_limit, process_info),
         ):
-            # Captured before the replacement clears the slot's sampling position, since it decides
-            # whether the in-flight job is retried or handed straight back to the horde.
+            # Check the sampling position before replacement clears it. If the slot exceeded the final-step
+            # overtime limit, the worker returns the job to the horde without retrying it.
             overtime_reap = is_sampling_at_final_step(process_info)
             if overtime_reap:
                 overtime_reason = (
@@ -6254,9 +6254,8 @@ class ProcessLifecycleManager:
                 f"generation as wedged and replacing it (stuck-step watchdog).",
             )
             hung_model = process_info.loaded_horde_model_name
-            # Captured before the replacement, which clears the slot's execution ownership: the quarantine
-            # counter needs to know which job hung so repeated kills of one job cannot look like a
-            # pattern across jobs.
+            # Save the job ID before replacement clears the slot's job ownership. The quarantine counter
+            # uses the ID to count repeated hangs of the same job only once.
             owned_job = process_info.current_inference_job()
             hung_job_id = str(owned_job.id_) if owned_job is not None else None
             self._action_ledger.record(
@@ -6268,11 +6267,10 @@ class ProcessLifecycleManager:
                 detail={"model": hung_model},
             )
             self._replace_inference_process(process_info, sampler_overtime_reap=overtime_reap)
-            # Attribute the hang to the model that was sampling. A checkpoint that cannot finish a
-            # generation here kills whichever slot it lands on, and those kills round-robin across slots,
-            # so the per-slot breaker never sees them; only the per-model counter can stop the storm.
-            # Recorded after the replacement so the quarantine sweep also catches the job this slot was
-            # holding, whatever the replacement did with it.
+            # Attribute the hang to the model that was sampling. If a checkpoint hangs on every slot,
+            # round-robin dispatch spreads the failures across slots without tripping the per-slot breaker.
+            # Only the per-model counter can trigger quarantine in that case. Record the hang after
+            # replacement so the quarantine sweep includes the slot's job even if the worker requeued it.
             if hung_model is not None:
                 self.record_model_incident(
                     hung_model,
@@ -6351,8 +6349,8 @@ class ProcessLifecycleManager:
         if not isinstance(stuck_step_limit, int) or isinstance(stuck_step_limit, bool):
             stuck_step_limit = None
 
-        # The hang/timeout heuristics below are debounced: a just-replaced process is still spinning
-        # up and would otherwise trip the startup / all-processes-timed-out checks before it reports in.
+        # During the cooldown, skip the startup and all-processes-timed-out checks. Otherwise a replacement
+        # could time out before sending the first report.
         # Keep checking launches that were already running at recovery. Limit inference watchdogs to one
         # replacement per pass.
         if self._recently_recovered:
@@ -6398,10 +6396,10 @@ class ProcessLifecycleManager:
                 inference_watchdogs_open = False
                 self._begin_recovery_cooldown(process_info, launches_before)
                 continue
-            # (timeout, state, message, use_state_duration, suppressed_by_fresh_no_jobs_evidence). Only
-            # the idle condition is about work arriving, so only it is excused while the horde is known
-            # to have nothing: a slot that cannot finish starting, preloading, or post-processing is
-            # broken whatever the horde is sending.
+            # (timeout, state, message, use_state_duration, suppressed_by_fresh_no_jobs_evidence).
+            # Only the idle timeout depends on new work. Skip it while recent pop results show that
+            # the horde does not have jobs for this worker. A timeout during startup, preload or
+            # post-processing still indicates a broken slot.
             conditions: list[tuple[float, HordeProcessState, str, bool, bool]] = [
                 (
                     bridge_data.preload_timeout,

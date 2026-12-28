@@ -9919,14 +9919,15 @@ class InferenceScheduler:
         process_info: HordeProcessInfo,
         booking: ClearanceBooking,
     ) -> None:
-        """Book a grant issued while the child still encodes, holding the window's charge whole.
+        """Keep the window's charge as the booking floor for a grant issued during encoding.
 
-        The window's charge is netted against the lane's lowest report since dispatch, which does not include
-        encoder bytes, so weights the lane already holds are not charged twice. The encode charge still outstanding
-        is added on top and decays with growth. The window's charge is the entry's floor, so encoder growth past the
-        encode charge does not consume it, and neither does the encoder's release. A second grant for the job
-        before the boundary (a sample grant after a stage grant) replaces the first grant's charge and keeps the
-        same pre-encode report. A job without a dispatch booking is booked the grant's whole need.
+        Use the lane's lowest reported reservation since dispatch to credit the job's resident weights.
+        This reading excludes encoder memory and prevents a second charge for the same weights.
+        Add the outstanding encode charge, which decreases as the reservation grows. The floor does not
+        decrease when encoder memory exceeds that charge or when the child releases the encoder.
+        A second grant for the job before the boundary (a sample grant after a stage grant) replaces the
+        first grant's charge and keeps the same pre-encode report. If the job lacks a dispatch booking,
+        reserve the full grant.
 
         While an unload is pending, the lowest reservation reported since dispatch still includes memory due
         to be freed. Charge the full grant until the child reports the encode boundary using a sample taken

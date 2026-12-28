@@ -1368,30 +1368,30 @@ def sweep_spares_idle_copy(
 ) -> bool:
     """Whether a VRAM sweep leaves an idle lane's resident copy where it is.
 
-    The eviction (`unload_models_from_vram`) and its read-only mirror (:func:`has_reclaimable_idle_model`) both
-    ask it, so the sweep's protection of queued models has one owner.
+    Both `unload_models_from_vram` and the read-only check :func:`has_reclaimable_idle_model` use this function
+    to apply the same protection to queued models.
 
-    A copy that belongs to a rung-1 run (:func:`copy_belongs_to_dominant_run`) is spared outright, the head escalation
-    included. Another head that needs its room waits for the run to end, since the run's next job would
-    otherwise reload the weights the sweep took.
+    The sweep keeps a copy that belongs to a rung-1 run (:func:`copy_belongs_to_dominant_run`) even during
+    head escalation. A different head that needs the space waits for the run to end. Otherwise the next
+    job in the run would have to reload the weights.
 
     Even during head escalation, the sweep keeps the copy of a model that holds a whole-card residency while
     the next job for that model can be seated (:func:`model_has_next_job`). Another model cannot load during
     the residency. Only the next job for the same model could use the freed space, and it would have to reload
     the weights. When the model does not have a next job, the head escalation evicts the idle copy.
 
-    A ready seat (:func:`ready_seat_process_ids`) is spared first. Dispatch runs later in the same cycle and
-    starts its job there with no load. Unloading the copy frees room the reload takes back a tick later, and
-    the job's start pays a load it did not need.
-    The head escalation keeps only the seat the head itself (the first queued job not yet dispatched) claims, so
-    the head's model is never unloaded from the lane about to receive it, while a follower's warm start yields to
-    a starved head. A seat whose job a dispatch gate holds is claimed by no one, because that job will not start
-    and a copy spared for it would hold back a staged job's room until the lease times it out. The lane the sweep
-    is clearing for its beneficiary is not spared as a seat, since :func:`target_slot_is_spared` alone decides
-    it.
+    The sweep protects ready seats (:func:`ready_seat_process_ids`) before checking the queue's lookahead.
+    Dispatch runs later in the same cycle and can start the job without a load. Evicting the copy would
+    delay the start and free space for only one tick before the reload.
+    During head escalation, only the head (the first queued job awaiting dispatch) can claim a ready seat.
+    This keeps the head's model on the receiving lane even if a later job loses a warm start.
+    A job cannot claim a seat if a dispatch gate blocks it and reclaim cannot release the hold. The job
+    cannot start, and keeping the copy could block a staged job from using that memory until the lease
+    times out. The ready-seat rule excludes the sweep's target lane. Only :func:`target_slot_is_spared`
+    checks whether to spare that lane.
 
-    Any other copy of a model in the queue's lookahead is spared while it can share the card with the head's
-    sampling (:func:`coresident_lookahead_affordable`). On a card that cannot hold both, keeping it forces
+    The sweep keeps any other copy of a model in the queue's lookahead if it fits on the card while the head
+    samples (:func:`coresident_lookahead_affordable`). On a card that cannot hold both, keeping it forces
     demand-paging during the head's sampling, which costs more than the reload. The head escalation overrides
     this protection outright.
     """

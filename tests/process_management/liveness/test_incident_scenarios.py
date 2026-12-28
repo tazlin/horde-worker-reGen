@@ -10800,12 +10800,13 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
 ) -> CrossCardRunSupplyRow:
     """Queue a cold Flux head while a Krea2 run holds the large card, and keep Krea2 jobs arriving behind it.
 
-    The small card has two inference lanes holding SD 1.5 and the post-processing lane, and serves SD 1.5 jobs for
-    the whole row. The large card has one inference lane, holding Krea2 in VRAM, and safety. ``foreign_mb`` of
-    another program's memory on the large card puts Flux's candidate above the measured room, so the budget defers
-    the head's preload and reclaims Krea2's idle copy. Until the head dispatches, ``_CROSS_CARD_QUEUED_RUN_JOBS``
-    Krea2 jobs are kept queued. If ``child_unload_leaks_mb`` is positive, the child refuses the reclaim and
-    retains up to that many MB of the copy on the card.
+    The small card hosts the post-processing lane and two inference lanes holding SD 1.5. It serves SD 1.5
+    jobs throughout the row. The large card runs safety and has one inference lane holding Krea2 in VRAM.
+    Another program uses ``foreign_mb`` MB on the large card, so Flux exceeds the measured VRAM budget.
+    The scheduler defers the head's preload and requests the release of Krea2's idle copy.
+    Until the head dispatches, keep ``_CROSS_CARD_QUEUED_RUN_JOBS`` Krea2 jobs queued.
+    If ``child_unload_leaks_mb`` is positive, the child refuses the reclaim and retains up to that many MB
+    of the copy on the card.
     """
     world = _DispatchWorld(
         card=_CARD_24GB,
@@ -10889,16 +10890,16 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
 async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_it(
     child_unload_leaks_mb: float,
 ) -> None:
-    """A cold head that only one card can seat gets that card while jobs of the model resident there keep arriving.
+    """A cold head gets the only eligible card even as jobs for the resident model keep arriving.
 
     The head gets the card whether the child releases Krea2's idle copy or refuses the reclaim. After a
     refusal, Krea2 stays resident on the card, so queued Krea2 jobs need little additional memory.
 
     The budget defers the Flux head's preload while Krea2 holds the large card, the only card that can seat the
-    head. A deferred preload leaves no load in flight, so no card counts as the head's own. After the first deferral,
-    at most the skip budget of Krea2 jobs may be seated on the large card ahead of the head. The head reaches its
-    first step within its anti-starvation age plus one handover. The small card cannot seat the head, so SD 1.5 jobs
-    keep passing the head onto it for the whole row.
+    head. Since the preload has not started, the scheduler cannot identify the head's card from a load in flight.
+    After the first deferral, the skip budget limits how many Krea2 jobs can run ahead of Flux on the large
+    card. Flux reaches the first step within the anti-starvation age plus one handover. The small card cannot
+    seat Flux, so SD 1.5 jobs keep passing the head to run on the small card throughout the row.
     """
     row = await drive_run_supply_behind_a_cold_head_on_mixed_cards(child_unload_leaks_mb=child_unload_leaks_mb)
     world = row.world
@@ -10976,9 +10977,9 @@ async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_i
 async def test_defect_reinjection_a_cross_card_seat_on_the_cold_heads_card_starves_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With only the cards where a load is in flight excluded, jobs passing the cold head keep taking its only card.
+    """Excluding only cards loading the cold head's model lets other jobs repeatedly take the head's only card.
 
-    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The child refuses to release Krea2's
+    The test reintroduces the defect only in ``_cards_a_cold_head_waits_for``. The child refuses to release Krea2's
     idle copy, so Krea2 stays resident on the head's card. The scheduler admits queued Krea2 jobs without
     charging for an upload. The test checks that the budget deferred the head's preload and the child refused
     the reclaim. The head never dispatches. If the child releases the copy, the scheduler prices Krea2 jobs as
