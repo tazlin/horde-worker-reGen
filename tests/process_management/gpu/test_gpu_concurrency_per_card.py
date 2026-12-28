@@ -134,10 +134,11 @@ class TestPerCardConcurrencyCap:
         assert cards[0].max_concurrent_inference == 2
 
     def test_global_path_matches_worker_wide_ceiling(self) -> None:
-        """Passing no card keeps the worker-wide ceiling: the byte-identical single-GPU path."""
+        """Passing no card returns the worker-wide ceiling, which on several cards is the sum of their limits."""
         cards = _two_cards(card0_max_concurrent=2, card1_max_concurrent=1)
         scheduler = _make_scheduler(card_runtimes=cards)
-        assert scheduler._max_jobs_in_progress_allowed() == scheduler._max_concurrent_inference_processes
+        assert scheduler.worker_wide_concurrency_ceiling() == 3
+        assert scheduler._max_jobs_in_progress_allowed() == scheduler.worker_wide_concurrency_ceiling()
 
 
 class TestJobsInProgressByCard:

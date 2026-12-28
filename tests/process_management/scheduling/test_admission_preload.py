@@ -332,7 +332,12 @@ class TestTargetSelectionAgreesWithTheScheduler:
         spare_0 = make_mock_process_info(1, model_name=None, device_index=0)
         spare_1 = make_mock_process_info(2, model_name=None, device_index=1)
         scheduler, jobs = await _worker(slots={0: busy, 1: spare_0, 2: spare_1}, pending=[model])
-        scheduler._card_runtimes = make_test_card_runtimes(device_indices=(0, 1), max_concurrent_inference=2)
+        # A card's live limit is its configured ``max_threads`` bounded by its provisioned capacity. Both are two.
+        scheduler._card_runtimes = make_test_card_runtimes(
+            device_indices=(0, 1),
+            config=make_mock_bridge_data(max_threads=2),
+            max_concurrent_inference=2,
+        )
 
         chosen = select_preload_target(scheduler.snapshot(), str(jobs[0].id_), ())
 
