@@ -429,6 +429,19 @@ using the same permissions. Complete it with the keyboard, including the path ba
 action. The inventory test in `tests/tui/test_dashboard_pages.py` checks registrations. Exercise
 new options on existing pages in both the Textual and browser tests.
 
+Exercise the same simulated worker in Chromium and Textual with
+`uv run pytest -vv -m slow tests/tui/test_home_workflows.py tests/tui/test_native_browser.py`.
+Check a late command, a break started in one client and ended in the other, a change to a live
+value while typing, and recovery after Escape. For a keyboard pass, use Tab through the controls
+while readings update and verify the focused control stays visible. Repeat on a narrow window.
+
+Use [Nielsen’s usability heuristics](https://www.nngroup.com/articles/ten-usability-heuristics/)
+to review each task. Can the operator identify the worker, tell whether it needs attention,
+predict what a button will do and recover from a mistake? Check this with color cues removed.
+For the browser, check that a screen reader announces meaningful
+[status changes](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html)
+without moving focus or repeating unchanged readings on every poll.
+
 On a fresh Windows installer build, launch the desktop shortcut, check that setup opens without
 a console, close the tab and reopen it from the tray. On a disposable test host, verify that
 **Stop worker** keeps the dashboard available and **Stop worker & exit** closes the host.

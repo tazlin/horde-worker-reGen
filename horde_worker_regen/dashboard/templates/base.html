@@ -19,6 +19,14 @@
    {%- if not can_open(spec.page) %} hidden{% endif %}
    {%- if spec.page.value == name %} aria-current="page"{% endif %}>{{ spec.nav_label }}</a>
 {%- endmacro %}
+{% macro worker_context() -%}
+<div class="worker-context">
+  <span id="worker-access">Worker</span>
+  <bdi id="worker-identity">Connecting…</bdi>
+  <bdi id="worker-computer" hidden></bdi>
+</div>
+{%- endmacro %}
+{% set sticky_nav = name in ('home', 'activity') %}
 <body data-view="{{ name }}">
   <a href="#main" class="skip">Skip to content</a>
   <header class="bar">
@@ -36,7 +44,9 @@
       <button id="menu-toggle" aria-expanded="false" aria-controls="rail">More</button>
       <button class="theme" title="Switch light or dark theme" aria-label="Switch light or dark theme">◐</button>
     </nav>
+    {% if sticky_nav %}{{ worker_context() }}{% endif %}
   </header>
+  {% if not sticky_nav %}{{ worker_context() }}{% endif %}
   <aside id="rail" aria-label="More pages">
     {% for section, heading, specs in navigation if section.value in ("worker", "advanced") %}
     {% if section.value == "advanced" %}
@@ -80,7 +90,7 @@
     {% block content %}{% endblock %}
   </main>
   <footer>
-    <span>AI Horde Worker · {{ "Signed-in administration" if remote else "Open to your network" if network else "Runs on this computer" }}</span>
+    <span>AI Horde Worker · {{ "Signed-in administration" if remote else "Open to your network" if network else "Local dashboard address" }}</span>
     <a href="{{ pages['help'].path }}">Help</a>
     {% if not remote %}<details id="preference" {% if demo %}hidden{% endif %}><summary>Which dashboard opens at launch</summary>
       <label><input type="checkbox" id="start-activity"> Open Activity first in this browser</label>

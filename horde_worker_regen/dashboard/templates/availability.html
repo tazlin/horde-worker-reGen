@@ -31,10 +31,10 @@
   </div>
   <p class="muted">Both pauses survive closing this tab. A break ends when the host exits. <span id="persistence"></span> Pause or Resume cancels the timer. Resume skips the current quiet period. The schedule never starts a stopped worker or changes Horde maintenance.</p>
   <details class="card" id="device-options" hidden>
-    <summary>Automatic pauses for this computer</summary>
+    <summary>Automatic pauses on the worker computer</summary>
     <form class="stack" id="device">
       <p>Choose when to pause new requests. Current requests finish first. The worker resumes when all pause conditions clear.</p>
-      <label id="idle-rule">Wait until this Windows session has been idle for this many minutes (0 turns this off)
+      <label id="idle-rule">Wait until the worker’s Windows session has been idle for this many minutes (0 turns this off)
         <input type="number" name="idle" min="0" max="1440" required value="0"></label>
       <label><input type="checkbox" name="battery"> Pause on battery power</label>
       <label>Pause while any of these applications are running

@@ -1,5 +1,50 @@
 /* The frame shared by every page: the side panel of further pages, connection status and the quick search.
    The panel stays beside the page on a wide screen and opens from the More button on a narrow one. */
+.worker-context {
+    display: flex;
+    align-items: baseline;
+    gap: 0.7em;
+    width: min(1120px, 92%);
+    margin: 0 auto;
+    padding-bottom: 6px;
+    font-size: 0.85rem;
+}
+#worker-computer {
+    color: var(--muted);
+    max-width: 32%;
+    margin-left: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#worker-access {
+    max-width: 50%;
+    flex-shrink: 0;
+    color: var(--muted);
+}
+/* Long forms keep only the worker identification in view. Leave space for anchor links and field errors. */
+body > .worker-context {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    width: 100%;
+    padding: 5px max(4%, (100% - 1120px) / 2);
+    background: var(--paper);
+    border-bottom: 1px solid var(--line);
+}
+html:has(body > .worker-context) {
+    scroll-padding-top: 2.5rem;
+}
+body:has(> .worker-context) #feedback:not([hidden]),
+body[data-view="settings"] .directory {
+    top: 2.5rem;
+}
+#worker-identity {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-weight: 650;
+}
 #rail {
     display: none;
     background: var(--paper);
@@ -11,10 +56,10 @@ body.rail-open #rail {
     display: block;
     position: fixed;
     z-index: 9;
-    top: 74px;
+    top: 102px;
     right: 4%;
     width: min(260px, 92vw);
-    max-height: calc(100dvh - 96px);
+    max-height: calc(100dvh - 124px);
     border: 1px solid var(--line);
     border-radius: var(--radius);
     box-shadow: 0 12px 40px #001c2026;
@@ -207,15 +252,15 @@ footer details {
         padding: 4px 8px;
     }
     body.rail-open #rail {
-        top: 112px;
-        max-height: calc(100dvh - 124px);
+        top: 140px;
+        max-height: calc(100dvh - 152px);
     }
     body.glance #connection,
     body.glance #find-command {
         display: none;
     }
     body.glance.rail-open #rail {
-        top: 52px;
+        top: 80px;
     }
     body.glance #system-status {
         font-size: 0.76rem;

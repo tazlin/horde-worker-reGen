@@ -30,7 +30,7 @@ across categories within your current detail level.
 | --- | --- |
 | Favorites | Your starred settings |
 | Non-default | Values in the form that differ from the field defaults |
-| Needs restart | Fields whose changes need a worker restart |
+| Restart on change | Fields whose changes need a worker restart |
 | Differs from live | Saved values that differ from the running worker's reported values |
 
 ## Compare and change values
@@ -39,10 +39,20 @@ Turn on **Show defaults** beside the category heading to see the default beneath
 control whose value differs from it. The **Non-default** filter also shows these comparisons.
 Choose **Use default** to put that value in the draft. **Undo** puts the saved value back.
 
-**Show changes** shows the value on disk beneath each edited setting. If the running
-worker reported a different value from the saved one, **Worker is using** shows its
-reading when Settings opened. Some settings are absent from the report. Use **Reload
-from disk** with no edits pending to get a fresh report.
+**Show changes** shows the value loaded from disk beneath each edit. The dashboard refreshes
+worker readings while you type and leaves your draft in place.
+
+| Label | Meaning |
+| --- | --- |
+| Active | The running worker reports the same value as the saved setting. |
+| Unsaved | You changed the form. Review and save to write the change. |
+| Restart on change | Changing this setting requires a restart. This label alone does not mean a restart is pending. |
+| Saved · restart pending | The dashboard recorded a change that needs a restart for this session. |
+| Temporary limit | The live image limit differs from the limit the loaded configuration would apply. Check **Schedule** or terminal **Control**. |
+| Saved · differs from worker | **Worker is using** shows the reported value. Check for pending changes before restarting. |
+| No live reading | The worker is unavailable or does not report this setting. This also applies to private credentials. |
+
+**Reload from disk** reads the file again when there are no pending edits.
 
 Credentials show only whether a value is configured. Leave a credential blank to keep
 its existing value, or enter a replacement. Simulation mode disables credential fields.
@@ -68,5 +78,7 @@ Choose what to keep, re-enter credentials if needed, then review and save.
 With browser storage enabled the same tab can offer to recover edits after a refresh.
 This draft holds public worker names, numbers, switches and fixed choices. Credentials,
 file paths, arbitrary text, model lists and YAML are excluded. Re-enter excluded fields
-after recovery. Saving or discarding clears the draft. Closing the tab can remove it.
+after recovery. Escape and **Review later** keep the earlier draft. Use **Review draft**
+to return to it. While it is pending, the tab preserves that draft and cannot also recover
+new edits. Choose **Discard draft** to remove it. Closing the tab can remove it too.
 For earlier saved configurations, choose **Earlier settings** on a real worker.

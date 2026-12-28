@@ -12,6 +12,7 @@ import contextlib
 import enum
 import re
 import secrets
+import socket
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -405,8 +406,10 @@ class DashboardServer:
             else [],
             "config_revision": snap.config_revision if snap else None,
             "reading_age": int(age) if age is not None else None,
-            "stale": bool(snap and age and age > health._stale_threshold(snap)),
+            "stale": bool(snap and age and health.snapshot_is_stale(snap, age)),
             "threads": snap.config.max_threads if snap and snap.config.dreamer else None,
+            "configured_threads": snap.config.configured_max_threads if snap and snap.config.dreamer else None,
+            "temporary_image_limit": bool(snap and snap.config.temporary_image_limit),
             "ceiling": snap.config.max_threads_ceiling if snap and snap.config.dreamer else None,
         }
 
@@ -440,6 +443,20 @@ class DashboardServer:
         state = self._controls.state().model_dump(mode="json")
         state["editable"] = self.editable()
         state["demo"] = self.demo
+        names = getattr(sup, "public_worker_names", ())
+        state["last_worker_name"] = " · ".join(names) if isinstance(names, tuple) and not snap else None
+        # A browser can reach loopback over a tunnel. Describe the listener, never the viewer's computer.
+        if self.origin:
+            state["access"] = "Remote admin"
+        elif self.network_host:
+            state["access"] = "Network access"
+        elif getattr(sup, "remote_peer", False) is True:
+            state["access"] = "Remote worker"
+        elif getattr(sup, "confirmed_local", False) is True:
+            state["access"] = "Local address"
+            state["worker_computer"] = socket.gethostname()
+        else:
+            state["access"] = "Host unverified"
         state["openable"] = [page.value for page in PAGES if self.can_open(page)]
         state.update(self.status(sup))
         needs_setup = await self._setup_needed(sup)
@@ -448,7 +465,9 @@ class DashboardServer:
         report = health.derive(
             snap, sup.status, time.time() - snap.timestamp if snap else None, fatal_error=sup.last_fatal_error
         )
-        state.update(contribution_summary(snap, report, self.can_open))
+        availability = state["availability"] or {}
+        pause_reason = str(availability.get("reason") or "") if availability.get("owned") else ""
+        state.update(contribution_summary(snap, report, self.can_open, pause_reason=pause_reason))
         if report.phase is health.WorkerPhase.CRASHED and sup.last_fatal_error and self.can_open(Page.SETTINGS):
             state["next_step"] = ("Check your worker names and API key", PAGES[Page.SETTINGS].path + "?key=api_key")
         return web.json_response(state, headers={"Cache-Control": "no-store"})
@@ -511,11 +530,24 @@ class DashboardServer:
         name = request.match_info["form"]
         supervisor = self._require(_FORM_APIS[name])
         path, demo = self._files(), self.demo
+        if name == "config" and request.query.get("live") == "1":
+            status = self.status(supervisor)
+            return web.json_response(
+                {
+                    "effective": {} if status["stale"] else self.effective(supervisor),
+                    "temporary_image_limit": status["temporary_image_limit"],
+                    "pending_restart": status["pending_restart"],
+                },
+                headers=HEADERS,
+            )
 
         def describe() -> dict[str, Any]:
             data = configuration.describe(path, setup=name == "setup", demo=demo)
             data["running"] = supervisor.is_alive()
-            data["effective"] = self.effective(supervisor)
+            status = self.status(supervisor)
+            data["effective"] = {} if status["stale"] else self.effective(supervisor)
+            data["temporary_image_limit"] = status["temporary_image_limit"]
+            data["pending_restart"] = status["pending_restart"]
             return data
 
         return await self._describe(describe)

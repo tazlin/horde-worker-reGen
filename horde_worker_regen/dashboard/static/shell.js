@@ -150,8 +150,10 @@
         restart: "Restarting the worker",
         reload: "Waiting for the worker to re-read its settings",
     };
-    const storageKey = "worker-operation";
+    const storageKey = "worker-operation-" + $('meta[name="worker-instance"]').content;
     let pending;
+    // Home and Activity show their own confirmation until the user navigates away.
+    let hasLocalNotice = false;
     try {
         pending = JSON.parse(sessionStorage.getItem(storageKey));
     } catch {
@@ -167,7 +169,8 @@
     window.addEventListener("worker-request", ({ detail }) => {
         const { path, action } = detail;
         if (["/native/api/control", "/native/api/action"].includes(path) && Object.hasOwn(labels, action)) {
-            track({ action, at: Date.now(), session: state?.session_start_time, revision: state?.config_revision });
+            hasLocalNotice = !!window.workerStatePolled;
+            track({ action, at: detail.issuedAt, session: state?.session_start_time, revision: state?.config_revision });
         }
         if (!window.workerStatePolled) poll();
     });
@@ -192,6 +195,16 @@
               : "Latest reading is " + age + " seconds old";
         document.body.classList.toggle("unavailable", unavailable);
         if (!offline) {
+            message($("#worker-access"), (state.demo ? "Simulation · " : "") + (state.access || "Worker"));
+            const identity = $("#worker-identity");
+            const lastName = state.last_worker_name;
+            const name = state.worker_name || (lastName ? "Last worker · " + lastName : "");
+            message(identity, name || (state.worker_running ? "Waiting for worker name" : "No active worker"));
+            identity.title = identity.textContent;
+            const computer = $("#worker-computer");
+            const address = ["Network access", "Remote admin"].includes(state.access) ? location.host : "";
+            message(computer, state.worker_computer || address);
+            computer.title = computer.textContent;
             const open = openable();
             for (const element of $$("[data-page]")) element.hidden = !open.has(element.dataset.page);
             for (const element of $$("[data-real]")) element.hidden = state.demo || !state.editable;
@@ -225,14 +238,16 @@
                     state.session_start_time !== pending.session,
                 reload: state.config_revision != null && state.config_revision !== pending.revision,
             };
-            if (done[pending.action] || state.lifecycle === "crashed" || Date.now() - pending.at > 3600000)
+            if (done[pending.action] || state.lifecycle === "crashed" ||
+                (pending.action !== "reload" && confirmationExpired(state, pending.at)) ||
+                Date.now() - pending.at > 3600000)
                 track(null);
         }
         const text =
             pending?.action === "reload" && Date.now() - pending.at > 60000
                 ? "The worker has not reported new settings. Compare the live values in Settings."
-                : pending
-                  ? labels[pending.action] + " · " + Math.max(0, Math.floor((Date.now() - pending.at) / 1000)) + "s"
+                : pending && !hasLocalNotice
+                  ? labels[pending.action] + "…"
                   : "";
         message(
             operation,

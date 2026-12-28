@@ -351,7 +351,8 @@ async def test_native_page_is_dependency_free_and_links_to_the_full_dashboard(
     assert 'src="/native/assets/activity.js"' in html
     assert 'href="/native/assets/activity.css"' in html
     assert 'fetch("/native/api/state"' in script
-    assert 'fetch("/native/api/action"' in script
+    assert 'api("/native/api/action"' in script
+    assert 'src="/native/assets/dashboard.js"' in html
     assert 'href="/"' in html
     assert 'id="view-toggle"' in html
     assert 'id="active-jobs"' in html

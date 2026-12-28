@@ -232,6 +232,16 @@ main:has(#show-keys:checked) .config-key {
 .setting-value > input[type="checkbox"]:checked::before {
     left: 22px;
 }
+.setting-state {
+    display: inline-block;
+    margin-right: 8px;
+    font-size: 0.82rem;
+    color: var(--muted);
+}
+.setting-state.attention {
+    color: var(--accent);
+    font-weight: 600;
+}
 .restart-tag,
 .undo {
     display: inline-block;

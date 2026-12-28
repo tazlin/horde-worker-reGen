@@ -14,7 +14,7 @@
   <p>Use a sample account and models to review the setup options. The simulation runs the same sample jobs regardless of your choices.</p>
   {% else %}
   <span class="eyebrow">Welcome to the AI Horde</span>
-  <h1>Share your computer’s spare time</h1>
+  <h1>Share the worker computer’s spare time</h1>
   <p>The AI Horde is a volunteer network. People ask it for images and text, and computers like yours do the work. In return you earn kudos, which move your requests up the queue.</p>
   <ul class="needs">
     <li><strong>A free AI Horde account.</strong> You need its API key, and setup shows you where to get one.</li>
@@ -88,7 +88,7 @@
         <option value="all">All settings</option>
         <option value="favorites">Favorites</option>
         <option value="modified">Non-default</option>
-        <option value="restart">Needs restart</option>
+        <option value="restart">Restart on change</option>
         <option value="different">Differs from live</option>
       </select></label>
       <div id="categories" role="group" aria-label="Categories"></div>
@@ -103,7 +103,12 @@
           <button type="button" id="custom">Add custom model</button>
         </div>
       </div>
+      <p class="muted" id="live-note" role="status" hidden></p>
       <p class="muted" id="matches" role="status"></p>
+      <div id="earlier-draft" class="notice" hidden>
+        An earlier draft is still available. Save or discard current edits before recovering it.
+        <button type="button" id="review-draft">Review draft</button>
+      </div>
       <div id="conflict" class="notice" role="alert" hidden>
         Another editor saved changes. Compare with the latest settings before saving.
         <button type="button" id="rebase">Compare edits</button>

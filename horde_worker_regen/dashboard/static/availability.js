@@ -83,7 +83,8 @@
         $("#quiet button").disabled = $("#clear-break").disabled = $("#clear-quiet").disabled = disabled;
         const live = ready && state.ceiling;
         $("#capacity-status").textContent = live
-            ? "Running up to " + state.threads + " of " + state.ceiling + " image jobs at the same time."
+            ? "Running up to " + state.threads + " of " + state.ceiling + " image jobs at the same time." +
+              (state.temporary_image_limit ? " Temporary limit. Configured limit: " + state.configured_threads + "." : "")
             : "Start a worker that generates images to see its limit.";
         custom.max = state.ceiling || 1;
         $("#custom-limit").hidden = profile.value !== "custom";

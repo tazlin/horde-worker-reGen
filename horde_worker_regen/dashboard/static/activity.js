@@ -10,9 +10,10 @@
     let pendingAction = null;
     let pendingWorkload = null;
     let pendingSince = 0;
+    let uncertain = false;
 
     const setText = (id, value) => {
-        byId(id).textContent = value;
+        if (byId(id).textContent !== value) byId(id).textContent = value;
     };
     const formatNumber = (value) =>
         value === null || value === undefined ? "—" : number.format(Math.round(value));
@@ -267,11 +268,14 @@
         if (pendingAction && actionSatisfied(state)) {
             setText("action-notice", state.lifecycle === "crashed" ? state.headline : "Worker status updated.");
             pendingAction = null;
-        } else if (pendingAction && Date.now() - pendingSince > 20000) {
-            setText(
-                "action-notice",
-                "Waiting for the worker to confirm. Refresh to check the latest state without repeating the request."
-            );
+            uncertain = false;
+        } else if (uncertain && confirmationExpired(state, pendingSince, 90000)) {
+            pendingAction = null;
+            uncertain = false;
+            setText("action-notice", "");
+        } else if (pendingAction) {
+            uncertain ||= confirmationExpired(state, pendingSince);
+            setText("action-notice", commandNotice(pendingAction, state, uncertain));
         }
         const connected = state.connected && state.lifecycle_resolved;
         const lifecycle = connected ? state.lifecycle : "disconnected";
@@ -342,9 +346,9 @@
         renderMaintenanceControls(state, connected && !state.stale && lifecycle === "running");
         lifecycleButton.disabled =
             !connected ||
-            Boolean(pendingAction) ||
+            (pendingAction && !uncertain) ||
             ["starting", "restarting", "stopping"].includes(state.lifecycle);
-        pauseButton.disabled = !connected || state.stale || lifecycle !== "running" || Boolean(pendingAction);
+        pauseButton.disabled = !connected || state.stale || lifecycle !== "running" || (pendingAction && !uncertain);
 
         state.active_jobs = state.active_jobs || [];
         state.recent_events = state.recent_events || [];
@@ -443,7 +447,16 @@
     function renderMaintenanceControls(state, connected) {
         const container = byId("maintenance-controls");
         const workers = state.horde_workers || [];
-        const disabled = !connected || !state.worker_running || Boolean(pendingAction);
+        const disabled = !connected || !state.worker_running || (pendingAction && !uncertain);
+        // Keep keyboard focus when the next poll reports the same maintenance controls.
+        const layout = JSON.stringify([state.horde_maintenance, workers.map(
+            (worker) => [worker.worker_name, worker.workload, worker.maintenance]
+        )]);
+        if (container.dataset.layout === layout) {
+            for (const button of container.querySelectorAll("button")) button.disabled = disabled;
+            return;
+        }
+        container.dataset.layout = layout;
         const button = (label, action, workload) => {
             const element = document.createElement("button");
             element.className = "warn";
@@ -481,7 +494,8 @@
     }
 
     async function perform(action, workload) {
-        if (!action || pendingAction) return;
+        if (!action || (pendingAction && !uncertain)) return;
+        uncertain = false;
         pendingAction = action;
         pendingWorkload = workload || null;
         pendingSince = Date.now();
@@ -492,26 +506,18 @@
         notice.className = "notice";
         notice.textContent = "Sending request…";
         try {
-            const response = await fetch("/native/api/action", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-Horde-CSRF": document.querySelector('meta[name="csrf"]').content,
-                },
-                body: JSON.stringify(pendingWorkload ? { action, workload: pendingWorkload } : { action }),
-            });
-            if (!response.ok)
-                throw new Error(response.status >= 500 ? "Worker action unavailable." : await response.text());
-            const result = await response.json();
+            const payload = pendingWorkload ? { action, workload: pendingWorkload } : { action };
+            const result = await api("/native/api/action", payload);
+            if (pendingAction !== action) return;
+            if (!result.accepted) throw Error(result.message || "Request declined.");
             notice.textContent = result.message || "Request sent.";
-            if (!result.accepted) throw new Error(result.message || "Request declined.");
-            window.dispatchEvent(
-                new CustomEvent("worker-request", { detail: { path: "/native/api/action", action } })
-            );
         } catch (error) {
-            pendingAction = null;
-            notice.textContent = error.message;
-            notice.className = "notice error";
+            if (pendingAction !== action) return;
+            if (!error.unconfirmed) {
+                pendingAction = null;
+                notice.textContent = error.message;
+                notice.className = "notice error";
+            }
         }
         await poll();
     }

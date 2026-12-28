@@ -246,11 +246,24 @@ When a local launcher opens a browser, the new host handles a saved auto-start r
 after it owns the socket and setup is complete. Reopening a tab or switching interfaces leaves a
 deliberately stopped worker stopped. The host status frame includes the latest fatal configuration
 error, the supervisor protocol version and, for a real file-backed worker, the absolute path of
-the configuration file. The browser dashboard opens its file-backed pages only for a connected host that reports the
-same version and the same file. Those pages stay closed for an older host, another working
+the configuration file. Both dashboards check that the socket peer is on loopback, the host PID and
+process creation time match a local process, and the protocol version and absolute file path agree
+before allowing edits to an attached worker's configuration. The process check guards against
+accidental edits through a forwarded port. It does not authenticate an untrusted host.
+Those pages stay closed for an older host, another working
 directory or a worker configured from the environment. A simulated worker opens guided setup, Settings and
-Insights and leaves the other file-backed pages closed. The file path stays on the host
-connection and is not sent to a browser.
+Insights and leaves the other file-backed pages closed. The file path and process identity stay on the
+host connection and are not sent to a browser.
+
+The terminal status bar and browser header display the public worker name alongside the connection
+type. A narrow terminal abbreviates the first name and counts additional roles. The host retains
+the last enabled names in memory for stopped workers and sends them in status frames. The dashboards
+mark these names as previous until a new snapshot arrives. Browser access labels describe the
+listener, since even a local address can be forwarded. For a verified local connection the dashboard also shows the computer name when space
+allows. Network and remote administration pages use the address already in the browser.
+They do not send the private computer name. A direct remote terminal uses its connection target.
+Automatic pauses check the worker computer's battery and applications. Windows idle time refers
+to the session running the worker host, independently of the device used to open the dashboard.
 
 When the attached host reports fake mode, `dashboard/server.py` creates a temporary
 configuration on first use and removes it when the server closes. Every tab of that web server
@@ -259,6 +272,13 @@ revision and validation rules. Simulation mode does not check the account or sav
 and its tool pages accept only the pause, resume and restart commands. The shared start and stop
 controls and the Schedule page also work. The simulator runs a fixed workload
 regardless of the saved settings.
+
+The terminal dashboard keeps a separate simulation file per TUI session. In `tui/app.py`,
+`_editor_source` selects that temporary file for Config and Getting started. For a real worker it
+selects the local settings file only when file configuration is in use and the TUI owns the worker
+or the attached local host confirms the file. Config rechecks this choice before saving.
+Getting started and benchmark apply and restore also check for unsaved edits and recovery drafts.
+Benchmark changes require a confirmed real file and the revision last loaded in Config.
 
 Lifecycle changes are cooperative state-machine intents owned by the same thread
 that calls `WorkerSupervisor.tick()`. Stop sends `SHUTDOWN` and returns; later
@@ -348,10 +368,9 @@ or command-line port rather than assuming 8000.
 Binding anything but loopback exposes an unauthenticated dashboard, which the launcher
 both prints a warning about and reflects into each session: `_build_served_command`
 appends `--remote-exposed`, and the app stamps that as a Screen class so the stylesheet
-withholds the fields tagged `secret` in the config catalog. Withholding happens in CSS,
-matching how the experience levels gate their fields, so the widget stays mounted with
-its loaded value and a save from such a session writes the real key back instead of
-blanking it. This only hides fields in the Textual editor. Native Settings lets any visitor
+withholds the fields tagged `secret` in the config catalog. The Textual editor disables these
+inputs and refuses credential edits at save time. The widget keeps its loaded value so editing
+another field preserves the key. Getting started is also unavailable in an exposed terminal session. Native Settings lets any visitor
 replace credentials and never fills in saved values.
 
 That middleware also repairs the page's own addressing. textual-serve builds every URL it
@@ -420,6 +439,13 @@ cannot open for the attached host. Start, graceful stop, pause and per-role main
 `POST /native/api/action`. A command only requests a change, and a later state confirms it. Closing a
 page does not release anything on the worker. Closing the server detaches its observer and ends any benchmark
 started from it. The launcher still shuts down a host it owns on a clean exit.
+
+Home and Activity wait for the requested state and never replay a timed-out write. After 20 seconds
+a fresh, stable reading releases the controls with an unconfirmed notice. The browser keeps
+checking for late state changes and retires the notice after 90 seconds on a stable connection.
+`GET /native/api/config?live=1` requires Settings access and returns reported non-secret values,
+session restart reminders and the temporary limit indicator. The editor keeps a single read in
+flight and discards stale readings without replacing the operator's inputs.
 
 **Forms.** `GET /native/api/setup` and `GET /native/api/config` return field descriptions, saved
 non-secret values and whether each credential is present. Their POST handlers preview or commit a
@@ -641,9 +667,12 @@ selection, and the terminal also accepts an existing local file.
 
 An attached terminal checks the host's authority over the same file before opening, before reviewing
 and before committing. Environment-based configuration has no setup file. A synthetic terminal
-session uses a temporary setup file, the sample model catalogue and no credential input or
-settings history. Simulated setup leaves the real configuration untouched. The separate Config
-tab still edits the local file.
+session shares a temporary file between Getting started and Config. It uses sample credentials
+and has no credential input or settings history. The real settings file stays untouched.
+
+An attached TUI waits for the first host status before warming the model catalogue. When the host
+confirms the settings file, the TUI reads the model cache location and beta opt-in defaults from it
+before checking the model volume. Explicit environment values still take precedence.
 
 The three presets pair a model selection with a feature stance. Each is priced
 against the disk its models will really need: the entries are expanded exactly as

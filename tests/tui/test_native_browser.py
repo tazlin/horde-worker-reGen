@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from horde_worker_regen.dashboard import configuration, server
 from horde_worker_regen.dashboard.pages import PAGES, TOOL_PAGES, Page
+from horde_worker_regen.process_management.ipc.supervisor_channel import WorkerConfigSummary, WorkerStateSnapshot
 from horde_worker_regen.tui.attach import AttachedWorkerSupervisor
 from horde_worker_regen.tui.config_form import load_config
 from horde_worker_regen.tui.horde_validation import AdvisoryResult, AdvisoryStatus
@@ -63,12 +65,13 @@ async def test_access(local: tuple[web.Application, Mock, Path]) -> None:
         )
         assert (await (await client.get("/native/api/config")).json())["text_models"] == []
         assert await (await client.get("/native/api/text-models")).json() == ["small-test"]
-        for name in ("setup", "config", "presets", "state"):
+        for name in ("setup", "config", "config?live=1", "presets", "state"):
             result = await client.get("/native/api/" + name)
             assert result.status == 200
             assert "hidden123" not in await result.text()
         host.can_edit_config.return_value = False
         assert (await client.get("/native/api/config")).status == 403
+        assert (await client.get("/native/api/config?live=1")).status == 403
         for page, spec in PAGES.items():
             if page in (Page.HOME, Page.ACTIVITY):
                 continue
@@ -83,7 +86,9 @@ async def test_access(local: tuple[web.Application, Mock, Path]) -> None:
 @pytest.mark.parametrize("local", ["192.0.2.1", "0.0.0.0", "worker.example"], indirect=True)
 async def test_network_dashboard(local: tuple[web.Application, Mock, Path], request: pytest.FixtureRequest) -> None:
     """Explicit network binds expose the native editor with origin, host and token checks intact."""
-    app, _, path = local
+    app, supervisor, path = local
+    supervisor.public_worker_names = ("Garden", "Orchard")
+    supervisor.confirmed_local = True
     async with TestClient(TestServer(app)) as client:
         host = request.node.callspec.params["local"]
         address = "127.0.0.1" if host == "0.0.0.0" else host
@@ -91,6 +96,11 @@ async def test_network_dashboard(local: tuple[web.Application, Mock, Path], requ
         headers = {"Host": authority}
         html = await (await client.get("/native", headers=headers)).text()
         assert "This dashboard is open to your network" in html
+        assert 'id="worker-identity"' in html
+        state = await (await client.get("/native/api/state", headers=headers)).json()
+        assert state["access"] == "Network access"
+        assert state["last_worker_name"] == "Garden · Orchard"
+        assert {"host_pid", "host_started", "editable_config_path", "worker_computer"}.isdisjoint(state)
         token = html.split('name="csrf" content="')[1].split('"')[0]
         assert (await client.get("/native/settings", headers=headers)).status == 200
         assert (await client.get("/native/setup", headers={"Host": "other.example"})).status == 403
@@ -118,7 +128,7 @@ async def test_fake_editor_is_disposable(local: tuple[web.Application, Mock, Pat
         welcome = await (await client.get("/native/setup")).text()
         assert "Set up a simulated worker" in welcome
         assert "Save and start simulation" in welcome
-        assert "Share your computer" not in welcome
+        assert "Share the worker computer" not in welcome
         setup = await (await client.get("/native/api/setup")).json()
         assert setup["demo"] and setup["text_models"]
         for view in (page for page in TOOL_PAGES if PAGES[page].supports_simulation):
@@ -386,3 +396,159 @@ async def test_volunteer_workflow(
     assert data["gpu_overrides"] == {0: {"max_threads": 2}}
     assert data["text_model"] == "small-test" and data["max_context_length"] == 4096
     assert data["alchemist_name"] == "Volunteer-tools"
+
+
+@pytest.mark.slow
+async def test_confirmation_recovery_and_live_edits(local: tuple[web.Application, Mock, Path]) -> None:
+    """A late pause must never replay a command or leave controls locked. Updated readings preserve drafts."""
+    playwright = pytest.importorskip("playwright.async_api")
+    app, host, path = local
+    path.write_text("dreamer_name: Willow\nmax_threads: 3\n", encoding="utf-8")
+    host.mode = WorkerProcessMode.REAL
+    host.status = SupervisorStatus.RUNNING
+    host.is_alive.return_value = True
+    host.request_pause.return_value = True
+    config = WorkerConfigSummary(
+        worker_version="test",
+        dreamer_name="Willow",
+        dreamer=True,
+        configured_max_threads=3,
+        max_threads=2,
+        max_threads_ceiling=3,
+    )
+    host.latest_snapshot = snap = WorkerStateSnapshot(config=config, session_start_time=time.time())
+    async with TestServer(app) as site, playwright.async_playwright() as driver:
+        try:
+            browser = await driver.chromium.launch()
+        except playwright.Error as exc:
+            if "Executable doesn't exist" in str(exc):
+                pytest.skip("Install Chromium with playwright install chromium --only-shell")
+            raise
+        page = await browser.new_page(viewport={"width": 390, "height": 844})
+        host.confirmed_local = True
+        page.set_default_timeout(7000)
+        url = str(site.make_url("/native"))
+        for view, button, message in (("home", "#pause", "#waiting"), ("overview", "#pause-button", "#action-notice")):
+            snap.supervisor_paused = False
+            snap.timestamp = time.time()
+            host.request_pause.reset_mock()
+            await page.goto(url + "?view=" + view)
+            await playwright.expect(page.locator("#worker-identity")).to_contain_text("Willow")
+            await playwright.expect(page.locator("#worker-access")).to_have_text("Local address")
+            await playwright.expect(page.locator("#worker-computer")).to_be_visible()
+            await playwright.expect(page.locator("#worker-identity")).to_be_in_viewport()
+            await page.locator(button).click()
+            await playwright.expect(page.locator(button)).to_be_disabled()
+            await playwright.expect(page.locator("#operation")).to_be_hidden()
+            await page.evaluate("() => { const now = Date.now; Date.now = () => now() + 21000; }")
+            await playwright.expect(page.locator(message)).to_contain_text("Pause unconfirmed")
+            await playwright.expect(page.locator(button)).to_be_enabled()
+            snap.supervisor_paused = True
+            await playwright.expect(page.locator(button)).to_have_text("Resume")
+            assert "unconfirmed" not in await page.locator(message).text_content()
+            host.request_pause.assert_called_once()
+        snap.timestamp = time.time()
+        await page.goto(url + "?view=home")
+        await page.route("**/api/action", lambda route: route.abort())
+        await page.locator("#stop").click()
+        await playwright.expect(page.locator("#stop")).to_be_disabled()
+        await page.evaluate("() => { const now = Date.now; Date.now = () => now() + 21000; }")
+        await playwright.expect(page.locator("#waiting")).to_contain_text("Stop unconfirmed. Worker status: running")
+        await playwright.expect(page.locator("#operation")).to_be_hidden()
+        await playwright.expect(page.locator("#stop")).to_be_enabled()
+        await page.goto(url + "/settings?key=max_threads")
+        await playwright.expect(page.locator("#worker-identity")).to_contain_text("Willow")
+        limit = page.locator("#field-max_threads")
+        await limit.wait_for()
+        await playwright.expect(page.locator(".field:has(#field-max_threads) .setting-state")).to_have_text(
+            "Temporary limit"
+        )
+        await limit.fill("4")
+        await playwright.expect(page.locator("#worker-identity")).to_be_in_viewport()
+        config.max_threads = 1
+        await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        await playwright.expect(page.locator(".field:has(#field-max_threads) .facts")).to_contain_text(
+            "Worker is using: 1"
+        )
+        assert await limit.input_value() == "4"
+        await playwright.expect(limit).to_be_focused()
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        await page.reload()
+        await page.locator("#picker").wait_for()
+        await page.keyboard.press("Escape")
+        await page.locator("#review-draft").click()
+        await page.get_by_role("button", name="Keep selected edits").click()
+        assert await limit.input_value() == "4"
+        await browser.close()
+
+
+@pytest.mark.slow
+async def test_break_in_one_dashboard_can_end_in_the_other(local: tuple[web.Application, Mock, Path]) -> None:
+    """Both clients can start and end a break without removing the daily schedule or changing server maintenance."""
+    from textual.widgets import TabbedContent
+
+    from horde_worker_regen.tui.availability import AvailabilityRequest
+    from tests.tui.test_experience_levels import _make_app, _screen_text
+
+    playwright = pytest.importorskip("playwright.async_api")
+    app, host, path = local
+    fake, terminal = _make_app(path.parent)
+    fake.start()
+    host.mode = WorkerProcessMode.REAL
+    host.status = SupervisorStatus.RUNNING
+    host.is_alive.return_value = True
+    host.latest_snapshot = fake.latest_snapshot = snapshot = WorkerStateSnapshot(
+        config=WorkerConfigSummary(worker_version="test", dreamer_name="TestWorker"),
+        session_start_time=time.time(),
+        worker_details_maintenance=True,
+    )
+    timer = terminal._availability
+    assert timer is not None
+    # Use a future window on the host clock so this test works at any time of day.
+    start = (time.localtime().tm_hour + 3) % 24
+    timer.start, timer.end = f"{start:02}:00", f"{(start + 1) % 24:02}:00"
+    host.availability = timer.status(time.time())
+
+    def submit(payload: dict[str, object]) -> bool:
+        assert timer is not None
+        timer.configure(AvailabilityRequest.model_validate(payload), time.time(), fake)
+        timer.tick(fake, time.time())
+        host.availability = timer.status(time.time())
+        return True
+
+    host.request_availability.side_effect = submit
+    async with TestServer(app) as site, playwright.async_playwright() as driver:
+        try:
+            browser = await driver.chromium.launch()
+        except playwright.Error as exc:
+            if "Executable doesn't exist" in str(exc):
+                pytest.skip("Install Chromium with playwright install chromium --only-shell")
+            raise
+        page = await browser.new_page()
+        page.set_default_timeout(6000)
+        async with terminal.run_test(size=(110, 52)) as pilot:
+            terminal.query_one("#main-tabs", TabbedContent).active = "tab-control"
+            await pilot.pause()
+            await page.goto(str(site.make_url("/native/availability")))
+            await page.locator("#timer button").click()
+            await playwright.expect(page.locator("#window")).to_contain_text("Break ends")
+            snapshot.supervisor_paused = True
+            terminal._tick()
+            await pilot.pause()
+            assert "Break ends" in _screen_text(terminal)
+            await pilot.click("#break-clear")
+            assert timer.until == 0
+            snapshot.supervisor_paused = False
+            terminal._tick()
+            await pilot.pause()
+            await pilot.click("#break-set")
+            assert timer.until > time.time()
+            snapshot.supervisor_paused = True
+            host.availability = timer.status(time.time())
+            await page.reload()
+            await page.locator("#clear-break").click()
+            await playwright.expect(page.locator("#clear-break")).to_be_hidden()
+            assert timer.until == 0 and timer.start == f"{start:02}:00"
+            assert snapshot.worker_details_maintenance
+            assert fake.pause_calls == fake.resume_calls == 2
+        await browser.close()

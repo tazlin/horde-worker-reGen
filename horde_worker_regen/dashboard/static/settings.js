@@ -84,7 +84,10 @@ function settingsForm() {
         }
         input.append(item.el);
         info.append(node("code", f.yaml_path, "config-key"), help);
-        if (f.requires_restart) info.append(node("span", "Restart required", "restart-tag"));
+        const status = node("span", "", "setting-state");
+        info.append(status);
+        item.status = status;
+        if (f.requires_restart && !model.demo) info.append(node("span", "Restart on change", "restart-tag"));
         if (f.key === "gpu_overrides") input.prepend(button("Edit per-card settings", () => gpuPicker(item)));
         const undo = button("Undo", () => {
             item.set(JSON.parse(item.initial));
@@ -154,7 +157,7 @@ function settingsForm() {
               ? JSON.stringify(v)
               : String(v);
     }
-    function compareValues(item) {
+    function compareValues(item, readingsOnly) {
         const { f, facts, favorite, reset, hint } = item;
         const live = model.effective || {};
         const selected = favorites.has(f.key);
@@ -165,12 +168,27 @@ function settingsForm() {
         item.different = known && canonical(live[f.key]) !== canonical(f.value);
         const showDefault = item.modified && (showDefaults.checked || filters.value === "modified");
         const lines = [];
-        if (changedOnly && !item.undo.hidden && !f.secret) lines.push("Saved on disk: " + format(f.value));
-        if (item.different) lines.push("Worker is using: " + format(live[f.key]));
+        const edited = !item.undo.hidden;
+        const temporary = known && f.key === "max_threads" && model.temporary_image_limit;
+        const waiting = model.pending_restart?.includes(f.key) && (!known || item.different);
+        const label = edited ? "Unsaved"
+            : model.demo ? "Temporary settings"
+            : temporary ? "Temporary limit"
+            : waiting ? "Saved · restart pending"
+            : item.different ? "Saved · differs from worker"
+            : known ? "Active"
+            : "No live reading";
+        if (item.status.textContent !== label) item.status.textContent = label;
+        item.status.hidden = !label;
+        item.status.classList.toggle("attention", Boolean(edited || waiting || item.different || temporary));
+        if (edited && !f.secret) lines.push("Saved on disk: " + format(f.value));
+        if (edited && temporary) lines.push("Temporary limit in effect.");
+        if (item.different || (known && edited && !changedOnly)) lines.push("Worker is using: " + format(live[f.key]));
         if (showDefault) lines.push("Default: " + format(f.default));
         facts.hidden = !lines.length;
         item.comparison.textContent = lines.join("\n");
         reset.hidden = !showDefault;
+        if (readingsOnly === true) return;
         const dependency = fields.get(f.dependency);
         const needs = dependency && !dependency.read() && !(dependency.f.secret && dependency.f.configured);
         hint.replaceChildren();
@@ -290,26 +308,26 @@ function settingsForm() {
                 item.initial = JSON.stringify(item.read());
             }
             for (const { key, v, el } of checks) if (el.checked) fields.get(key).set(v);
-            recovery = null;
+            if (recovery === draft) recovery = null;
             changedOnly = true;
             $("#conflict").hidden = true;
             showMessage("");
             dialog.close();
             refreshSettings();
         });
-        const cancel = button(latest === model ? "Discard draft" : "Cancel", () => dialog.close());
+        const recovering = latest === model;
+        const cancel = button(recovering ? "Discard draft" : "Cancel", () => {
+            if (recovering) recovery = null;
+            dialog.close();
+        });
         use.className = "primary";
         box.append(rows, use, cancel);
-        dialog.addEventListener(
-            "close",
-            () => {
-                recovery = null;
-                remember();
-            },
-            { once: true }
-        );
+        if (recovering) box.append(button("Review later", () => dialog.close()));
         dialog.showModal();
     }
+    $("#review-draft").onclick = () => {
+        if (recovery && !dirty) compare(recovery, model);
+    };
     $("#rebase").onclick = async () => {
         const compareButton = $("#rebase");
         compareButton.disabled = true;
@@ -365,7 +383,47 @@ function settingsForm() {
         }, 400);
     }
 
-    refreshSettings = () => {
+    // Refresh only the worker readings. Incoming snapshots must never replace a draft or take focus.
+    let reading = 0, inFlight = false;
+    function updateReadings(data) {
+        const previous = [model.effective, model.pending_restart, model.temporary_image_limit];
+        const next = [data.effective || {}, data.pending_restart || [], !!data.temporary_image_limit];
+        const message = model.demo ? "" : Object.keys(next[0]).length
+            ? "Active means the worker reports the saved value. Some settings have no live reading."
+            : "Live values unavailable. The form shows saved settings and your edits.";
+        const note = $("#live-note");
+        if (note.textContent !== message) note.textContent = message;
+        note.hidden = !message;
+        if (JSON.stringify(previous) === JSON.stringify(next)) return;
+        [model.effective, model.pending_restart, model.temporary_image_limit] = next;
+        refreshSettings(true);
+    }
+    function offline() {
+        reading++;
+        updateReadings({ pending_restart: model.pending_restart });
+    }
+    window.addEventListener("worker-disconnected", offline);
+    window.addEventListener("worker-version", offline);
+    window.addEventListener("worker-state", async ({ detail: state }) => {
+        if (state.connected && state.lifecycle_resolved && !state.worker_running) {
+            reading++;
+            return updateReadings({});
+        }
+        if (model.demo || state.demo || !state.connected || !state.lifecycle_resolved || !state.editable ||
+            state.lifecycle !== "running" || state.stale) return offline();
+        if (inFlight) return;
+        inFlight = true;
+        const ticket = ++reading;
+        try {
+            const data = await api(endpoint + "?live=1");
+            if (ticket === reading) updateReadings(data);
+        } catch {
+            if (ticket === reading) offline();
+        } finally {
+            inFlight = false;
+        }
+    });
+    refreshSettings = (readingsOnly = false) => {
         const query = search.value.trim().toLowerCase(),
             level = depth.selectedIndex;
         let total = 0,
@@ -376,13 +434,15 @@ function settingsForm() {
             const changed = JSON.stringify(item.read()) !== item.initial;
             item.wrapper.classList.toggle("modified", changed);
             item.undo.hidden = !changed;
-            compareValues(item);
+            compareValues(item, readingsOnly);
             if (changed) {
                 total++;
                 if (item.f.requires_restart) restart++;
             }
         }
         dirty = total > 0;
+        $("#earlier-draft").hidden = !recovery;
+        $("#review-draft").disabled = dirty;
         if (!dirty) changedOnly = false;
         const global = !!query || changedOnly || filters.value !== "all";
         let first;
@@ -454,8 +514,10 @@ function settingsForm() {
               (total === 1 ? " unsaved change" : " unsaved changes") +
               (restart ? " · Restart required" : "")
             : "No unsaved changes";
-        remember();
-        validate();
+        if (readingsOnly !== true) {
+            remember();
+            validate();
+        }
     };
     $("#changed").onclick = () => {
         changedOnly = !changedOnly;
@@ -502,6 +564,7 @@ function settingsForm() {
     $("#hardware").onclick = () => picker("presets");
     $("#models").onclick = () => picker("models");
     refreshSettings();
+    updateReadings(model);
     form.hidden = false;
     const params = new URLSearchParams(location.search);
     const category = params.get("category")?.toLowerCase();

@@ -15,6 +15,28 @@ they open only when the dashboard runs from the worker's folder on the worker's 
 helps when something needs attention. The status card lists downloads and requests in progress.
 **Your contributions** breaks this session's work down by kind.
 
+Home and the terminal's **Simple** view explain why a worker might be quiet.
+
+- **Waiting for requests** is normal. If AI Horde found no matching image requests on its last
+  check, leave the worker running. **No recent check for work** means the worker has not asked
+  recently. Open **Insights** to look for a cause.
+- **Waiting for memory** means the worker is holding off on asking for images. It checks again
+  automatically. Closing unused applications can help.
+- Large downloads can take time. Open **Downloads** to resume a paused transfer or inspect an error.
+- For a manual pause, choose **Resume** or press **F2** in the terminal. If a rule paused the
+  worker, check all the reasons shown. A break can end while quiet hours are still in effect.
+  Resuming locally does not clear an automatic cooldown or an AI Horde maintenance hold.
+- While reconnecting or cooling down, the worker retries on its own. If failures repeat, check
+  **Diagnostics**.
+
+When you send a command from Home or Activity, the dashboard waits for confirmation.
+If the worker reports a stable state for which the command is still unconfirmed after
+20 seconds, the controls become available again. Read the latest status before trying
+again. A delayed command can still take effect. The dashboard never retries it for you.
+During a disconnect or an ongoing start, restart or shutdown, wait for the next update.
+
+For a closer look, open one of these tools.
+
 - **Statistics** shows completed requests and kudos by kind of work, model, model family and
   processing task. Choose a time window to chart requests, kudos and graphics card use. Each chart
   splits the window into 48 equal slices, and **The numbers** lists their values. The kudos rate
@@ -55,7 +77,7 @@ the current quiet period and ends the timer. The terminal dashboard offers these
 
 **Controls** has the same **Start contributing**, **Pause** and **Stop worker** as Home, and adds:
 
-- **Restart**, which also applies settings marked "restart required".
+- **Restart**, which also applies settings marked **Restart on change**.
 - **Start by itself**, which starts the worker automatically each time you launch it.
 - **Re-read settings now**, which applies saved settings that do not need a restart.
 - **Only download models** and **Take requests again**, which hold and release requests while models

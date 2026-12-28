@@ -30,6 +30,14 @@ For setup and key bindings, see [Use the dashboard](../how-to/use-the-dashboard.
 Browser launch choices live under **Config → Dashboard** in the terminal. Browser-specific actions
 such as downloading a file can use an equivalent terminal workflow such as saving the file locally.
 
+## Check the same task in both dashboards
+
+The paired status tests in `tests/tui/test_home_workflows.py` show the same worker in
+Chromium and Textual. Check both the explanation and the next action for each state.
+The break workflow in `tests/tui/test_native_browser.py` starts a break in one dashboard
+and ends it in the other, then reverses the roles. Quiet hours and server maintenance stay in place.
+Use these tests as patterns for controls that can be operated from either client.
+
 ## Adding a feature
 
 1. Identify the worker decision or projection that both clients can share. Keep authority checks

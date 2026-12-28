@@ -6,6 +6,7 @@ if (starting) history.replaceState(null, "", "/native?view=home");
 // The control whose result is still awaited. The buttons stay disabled until the worker confirms it.
 let pending = starting ? "start" : "",
     pendingAt = Date.now(),
+    uncertain = false,
     first = true;
 const EVENT_COUNT = 5;
 const number = (n) => (n == null ? "—" : Math.round(n).toLocaleString());
@@ -82,7 +83,7 @@ function render(s) {
         }
     }
     if (
-        pending &&
+        (pending || uncertain) &&
         online &&
         (s.lifecycle === "crashed" ||
             {
@@ -91,16 +92,20 @@ function render(s) {
                 pause: s.local_paused || !running,
                 timed: s.local_paused || !running || !!s.availability?.error,
                 resume: (!s.local_paused && s.snapshot_timestamp) || !running,
-            }[pending])
+            }[pending || uncertain])
     ) {
+        pending = "";
+        uncertain = false;
+        showMessage("");
+    } else if (uncertain && confirmationExpired(s, pendingAt, 90000)) {
+        uncertain = false;
+    } else if (pending && confirmationExpired(s, pendingAt)) {
+        uncertain = pending;
         pending = "";
         showMessage("");
     }
     const waiting = $("#waiting");
-    const notice =
-        pending && Date.now() - pendingAt > 20000
-            ? "Still waiting for the worker to confirm. Reloading this page checks again without sending the request twice."
-            : "";
+    const notice = pending || uncertain ? commandNotice(pending || uncertain, s, uncertain) : "";
     waiting.hidden = !notice;
     if (waiting.textContent !== notice) waiting.textContent = notice;
     const disabled = !online || !!pending || ["starting", "stopping", "restarting"].includes(s.lifecycle);
@@ -114,8 +119,8 @@ function render(s) {
     const schedule = s.availability;
     const scheduled = s.local_paused && schedule?.owned && schedule.active;
     let effect = "Pause blocks new requests. Stop also frees resources once accepted requests finish.";
-    if (scheduled && schedule.reason)
-        effect = schedule.reason + " Resume skips current pauses. Future rules stay in place.";
+    if (scheduled)
+        effect = "Resume skips your current pause rules. Other limits still apply.";
     else if (s.local_paused)
         effect = "Resume lifts your local pause. Other limits still apply.";
     $("#effects").textContent = effect;
@@ -140,7 +145,7 @@ function render(s) {
         detail = s.demo ? "Preparing sample requests." : "The first start downloads models, which can take a while.";
     } else if (needsSetup) {
         headline = "Ready to set up";
-        detail = "Choose how this computer will help. It takes a few minutes.";
+        detail = "Choose how your worker will help. It takes a few minutes.";
     } else if (s.demo && s.lifecycle === "stopped") {
         headline = "Ready to simulate";
         detail = "Start the simulation to see sample requests. No account or model downloads are required.";
@@ -190,18 +195,25 @@ function render(s) {
     $("#events").replaceChildren(...(events.length ? events : ["What your worker does will be listed here."]));
 }
 async function requestAction(action, minutes) {
+    uncertain = false;
     pending = action;
     pendingAt = Date.now();
+    showMessage("Sending request…");
     for (const b of $$("button", $(".hero"))) b.disabled = true;
     try {
         const result = minutes
             ? await api("/native/api/availability", { action: "pause_for", minutes })
             : await api("/native/api/action", { action });
-        if (result.accepted === false) pending = "";
-        showMessage(result.message, result.accepted === false);
+        if (pending !== action) return;
+        showMessage("");
+        if (result.accepted === false) {
+            pending = "";
+            showMessage(result.message, true);
+        }
     } catch (e) {
-        pending = "";
-        showMessage(e.message, true);
+        if (pending !== action) return;
+        if (!e.unconfirmed) pending = "";
+        showMessage(e.unconfirmed ? "" : e.message, !e.unconfirmed);
     }
 }
 for (const button of $$("#start, #stop, #pause"))
