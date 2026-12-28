@@ -264,15 +264,16 @@ class ClearanceLeaseProxy:
         self._wait_entry_callback = callback
 
     def set_stage_release_callback(self, callback: Callable[[], None] | None) -> None:
-        """Register (or clear) the child-local callback run when hordelib releases the stage lease.
+        """Register (or clear) the child-local callback that runs when hordelib releases the stage lease.
 
-        hordelib releases the stage lease once the weights are on the card. The parent nets a staged job's sample
-        charge by the slot's last memory report, and the device-free reading includes the weights from that moment.
-        A report sent here keeps the two in step. Otherwise the job is charged for weights that are already on the
-        card until the periodic report arrives. The callback runs once per job, on the release that follows the
-        granted stage acquire. A later sample call of the same job passes through the stage lease with nothing
-        uploaded, and its release sends no report. Set in the child after the proxy crossed the spawn boundary. It
-        is not pickled.
+        hordelib releases the stage lease when the staged upload ends, which normally leaves the weights on the
+        card. The parent nets a staged job's sample charge by the slot's last memory report, and the device-free
+        reading includes the weights from that moment. A report sent here keeps the two in step. Otherwise the job
+        is charged for weights that are already on the card until the periodic report arrives. An upload that was
+        skipped or failed also releases the lease, and the report then states the slot's memory as it is. The
+        callback runs once per job, on the release that follows the granted stage acquire. A later sample call of
+        the same job passes through the stage lease without an upload, and its release does not send a report.
+        Set in the child after the proxy crossed the spawn boundary. It is not pickled.
         """
         self._stage_release_callback = callback
 
@@ -619,7 +620,7 @@ class ClearanceStageLease:
     A view over one :class:`ClearanceLeaseProxy`, which owns the permit and its per-job state, registered with
     hordelib as its stage lease. It satisfies hordelib's ``SamplingLease``, ``ClearanceTruthLease``,
     ``ClearanceFigureTimeLease`` and ``ClearanceReserveLease`` protocols. The parent reconciles a stage grant by
-    job correlation, so :meth:`release` signals nothing to it. The release runs the proxy's stage-release
+    job correlation, so :meth:`release` does not signal the parent. The release runs the proxy's stage-release
     callback, which the child uses to report the uploaded weights.
     """
 
