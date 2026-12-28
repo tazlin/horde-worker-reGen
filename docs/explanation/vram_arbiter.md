@@ -887,7 +887,9 @@ idle resident. Neither the preload nor the second-sampler seam prices that momen
 uncrossed admission point. This gate prices only a genuine materialisation: a dispatch whose model is already
 resident in VRAM on its target moves nothing, so it is released as a no-op (the identity's
 `candidate_already_resident` admit) rather than priced against a card its resident weights already legitimately
-overshoot. The scheduler's dispatch adapter closes the remaining seam with the same `MONOLITHIC_DISPATCH`
+overshoot. The exception is a resident dispatch under the clearance lease while another lane samples on the
+card. That dispatch uploads its released text encoder again, so it is priced at its staging charge (see the
+resident dispatch paragraph above). The scheduler's dispatch adapter closes the remaining seam with the same `MONOLITHIC_DISPATCH`
 identity: before a staged (not yet VRAM-resident) job is dispatched, it prices the job's expected
 materialisation against the card
 (the learned per-signature peak the admission overlay already uses, against the truthful device-free reading
