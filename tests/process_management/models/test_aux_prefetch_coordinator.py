@@ -1242,3 +1242,104 @@ class TestBackoffStrikeAccounting:
             _failed_lora_message(third, "styleC", failure_kind=AuxPrefetchFailureKind.DOWNLOAD_FAILED)
         )
         assert state.lora_download_backoff.strikes == 2
+
+
+async def test_a_cooled_reference_is_requested_again_while_a_sibling_reference_is_still_in_flight() -> None:
+    """A job with one reference downloading and one cooling gets the cooled one requested after its cooldown.
+
+    The request for the downloading reference arms an in-flight deadline, and a job with such a deadline is
+    otherwise left alone by the reconcile pass. Without the revisit the cooled reference would not be requested
+    again, and the job would wait out its whole deadline with no download running for it.
+    """
+    tracker = JobTracker()
+    job = _job(loras=[_lora("failing"), _lora("slow")])
+    await track_popped_job_async(tracker, job)
+    coordinator, sender, _state, clock = _make(tracker)
+    coordinator.on_job_popped(job)
+    assert job.id_ is not None
+
+    coordinator.on_prefetch_result(
+        HordeAuxPrefetchResultMessage(
+            process_id=9000,
+            process_launch_identifier=1,
+            info="r",
+            outcomes=[
+                AuxPrefetchOutcome(
+                    kind=AuxModelKind.LORA,
+                    name="failing",
+                    ok=False,
+                    retryable=True,
+                    detail="download failed",
+                    requesting_job_ids=[job.id_],
+                ),
+            ],
+        ),
+    )
+    coordinator.reconcile_and_refresh_pins()
+    assert [entry.name for entry in sender.calls[-1][0]] == ["slow"]
+    deadline_after_first_request = coordinator._deadlines[job.id_]
+    calls_while_cooling = len(sender.calls)
+
+    clock.now += 5.0
+    coordinator.reconcile_and_refresh_pins()
+    assert len(sender.calls) == calls_while_cooling, "nothing is sent again while the reference still cools"
+
+    clock.now += 15.0
+    coordinator.reconcile_and_refresh_pins()
+    assert len(sender.calls) == calls_while_cooling + 1
+    assert "failing" in [entry.name for entry in sender.calls[-1][0]]
+    assert coordinator._deadlines[job.id_] <= deadline_after_first_request, "the retry does not extend the hold"
+
+    coordinator.reconcile_and_refresh_pins()
+    assert len(sender.calls) == calls_while_cooling + 1, "the retry is requested once"
+
+
+async def test_the_retry_of_a_cooled_reference_keeps_the_deferrals_already_spent() -> None:
+    """The request after a cooldown continues the running hold, so it does not restore spent deferrals."""
+    tracker = JobTracker()
+    job = _job(loras=[_lora("failing"), _lora("slow")])
+    await track_popped_job_async(tracker, job)
+    in_flight = _InFlightSpy()
+    coordinator, sender, _state, clock = _make(tracker, timeout=10.0, in_flight=in_flight)
+    coordinator.on_job_popped(job)
+    assert job.id_ is not None
+    coordinator.on_prefetch_result(
+        _failed_lora_message(job, "failing", failure_kind=AuxPrefetchFailureKind.DOWNLOAD_FAILED)
+    )
+    coordinator.reconcile_and_refresh_pins()
+
+    in_flight.map = {"slow": (10, 100)}
+    clock.now += 10.0
+    coordinator.scan_deadlines()
+    assert coordinator._deferrals.get(job.id_) == 1
+
+    in_flight.map = {"slow": (20, 100)}
+    clock.now += 6.0
+    calls_before_retry = len(sender.calls)
+    coordinator.reconcile_and_refresh_pins()
+
+    assert len(sender.calls) == calls_before_retry + 1
+    assert coordinator._deferrals.get(job.id_) == 1
+
+
+async def test_a_marked_job_whose_cooled_reference_was_skipped_is_prepared_and_its_hold_is_dropped() -> None:
+    """A skip recorded for the cooled reference by another job leaves nothing outstanding once the other lands."""
+    tracker = JobTracker()
+    job = _job(loras=[_lora("failing"), _lora("slow")])
+    await track_popped_job_async(tracker, job)
+    coordinator, _sender, _state, clock = _make(tracker)
+    coordinator.on_job_popped(job)
+    assert job.id_ is not None
+    coordinator.on_prefetch_result(
+        _failed_lora_message(job, "failing", failure_kind=AuxPrefetchFailureKind.DOWNLOAD_FAILED)
+    )
+    coordinator.reconcile_and_refresh_pins()
+    tracker.record_aux_present(job.id_, "slow", is_version=False, is_ti=False)
+    tracker.mark_aux_skipped("failing", is_version=False, is_ti=False)
+
+    clock.now += 16.0
+    coordinator.reconcile_and_refresh_pins()
+
+    assert tracker.are_job_aux_models_prepared(job) is True
+    assert job.id_ not in coordinator._deadlines
+    assert job.id_ not in coordinator._partly_cooling_jobs

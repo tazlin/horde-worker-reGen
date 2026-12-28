@@ -166,6 +166,10 @@ class AuxPrefetchCoordinator:
         # flight for them). Reconcile must revisit these once their cooldowns lapse, unlike a job holding a
         # genuine in-flight deadline, which it leaves alone.
         self._cooling_deadline_jobs: set[GenerationID] = set()
+        # Jobs whose in-flight request left out a reference that was cooling. The reconcile pass leaves a job with
+        # an in-flight deadline alone, so without this marker the cooled reference would not be requested again
+        # and the job would wait out its deadline with no download running for that reference.
+        self._partly_cooling_jobs: set[GenerationID] = set()
         # Last observed downloaded-byte count per in-flight file name, so a repeat expiry can tell a download
         # that is advancing (or cannot report bytes at all) from one whose reported bytes have not moved.
         self._last_inflight_bytes: dict[str, int] = {}
@@ -223,9 +227,18 @@ class AuxPrefetchCoordinator:
             if deadline <= now and self._job_tracker.was_aux_resolve_requeued(job_id):
                 self._salvage_after_aux_resolve(job, now=now)
                 return
+            if job_id in self._partly_cooling_jobs and job_id in self._deadlines:
+                # The request that follows a lapsed cooldown belongs to the hold already running for the job's
+                # other references. It keeps that hold's deadline, its spent deferrals and its announcements,
+                # so the retry cannot buy the job a longer wait than one hold allows.
+                deadline = min(deadline, self._deadlines[job_id])
+                self._partly_cooling_jobs.discard(job_id)
+            else:
+                # A fresh request is a fresh attempt: forget any deferral/cooling bookkeeping a prior attempt left.
+                self._forget_deferral_state(job_id)
             self._deadlines[job_id] = deadline
-            # A fresh request is a fresh attempt: forget any deferral/cooling bookkeeping a prior attempt left.
-            self._forget_deferral_state(job_id)
+            if cooling:
+                self._partly_cooling_jobs.add(job_id)
             pins = self._current_pins()
             self._prefetch_sender(entries, pins)
             self._remember_sent_pins(pins)
@@ -248,7 +261,7 @@ class AuxPrefetchCoordinator:
         # The download process already reported every remaining reference present for this job (or it is
         # skipped), so its dispatch gate clears without another request.
         self._cooling_deadline_jobs.discard(job_id)
-        self._job_tracker.mark_job_aux_prepared_if_ready(job_id)
+        self._salvage_via_skip(job_id)
 
     def _deadline_anchor(self, job_id: GenerationID, *, now: float) -> float:
         """Return when a job's prefetch budget starts: its pop after an aux-resolve requeue, else ``now``.
@@ -515,6 +528,7 @@ class AuxPrefetchCoordinator:
         # out a cooldown against the corpse.
         self._reference_cooldowns.clear()
         self._cooling_deadline_jobs.clear()
+        self._partly_cooling_jobs.clear()
 
     def _file_still_progressing(self, name: str, in_flight: dict[str, tuple[int, int]]) -> bool:
         """Whether an in-flight file counts as progressing (so its job's deadline may defer again).
@@ -546,6 +560,7 @@ class AuxPrefetchCoordinator:
         self._deferrals.pop(job_id, None)
         self._deferral_logged.discard(job_id)
         self._cooling_deadline_jobs.discard(job_id)
+        self._partly_cooling_jobs.discard(job_id)
         self._hold_announced.discard(job_id)
 
     @staticmethod
@@ -604,18 +619,24 @@ class AuxPrefetchCoordinator:
         A job holding a genuine in-flight deadline is left alone (its single deadline is the authoritative
         backstop). A job whose deadline is only a bounding hold because its references are cooling is revisited
         so that, once a cooldown lapses, the reference is re-requested; while the cooldown still holds the
-        revisit is a no-op that preserves the existing bounding deadline.
+        revisit is a no-op that preserves the existing bounding deadline. A job whose in-flight request left a
+        cooling reference out is revisited once none of its outstanding references is cooling, and that request
+        keeps the deadline of the hold already running.
         """
+        now = self._clock()
         for tracked in self._job_tracker.tracked_jobs():
             if tracked.stage != JobStage.PENDING_INFERENCE or tracked.aux_models_prepared:
                 continue
             job = tracked.sdk_api_job_info
             if job.id_ is None:
                 continue
-            if job.id_ in self._deadlines and job.id_ not in self._cooling_deadline_jobs:
-                continue
             if not (job.payload.loras or job.payload.tis):
                 continue
+            if job.id_ in self._deadlines and job.id_ not in self._cooling_deadline_jobs:
+                if job.id_ not in self._partly_cooling_jobs:
+                    continue
+                if any(self._reference_is_cooling(key, now) for key in self._outstanding_entries(job)):
+                    continue
             self._request_prefetch_for_job(job)
 
     def _refresh_pins(self) -> None:

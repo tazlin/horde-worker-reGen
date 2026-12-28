@@ -279,7 +279,10 @@ from cache. In the same
 periodic step a reconcile sweep re-requests any pending auxiliary-bearing job that has no
 request in flight (a retryable-failure requeue, a lost result message, or a download-process
 restart that dropped its in-flight map) and marks a job prepared outright when every file
-was already reported present for it. This is the liveness that heals. The tracker's retry
+was already reported present for it. A job with one file still downloading and another
+cooling after a failure has a request in flight, so the sweep marks it and requests the
+cooled file once its cooldown lapses. That request continues the hold already running and
+keeps its deadline and spent deferrals. This is the liveness that heals. The tracker's retry
 policy bounds the total attempts, so a permanently failing job still faults rather than
 looping. Should an inference child later fail to resolve a prefetched file (an eviction
 between the download process's report and the child's read, or a reference record the
