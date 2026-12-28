@@ -153,10 +153,12 @@ The arbiter keeps four concerns deliberately separate:
   committed ledger and headroom terms, the reconciler baseline, the orchestrator's in-flight sampling
   peaks). The arbiter performs no NVML read and imports no torch: it is pure decision state in the
   torch-free parent.
-  The clearance controllers run after the snapshot is frozen and book each grant they make. The control
-  loop then replaces the snapshot's reservation terms (`InferenceScheduler.refresh_vram_arbiter_reservations`,
-  `VramArbiter.refresh_cycle_reservations`), so a dispatch priced later in the same iteration counts those
-  grants. The device readings stay as frozen.
+  The clearance controllers run after the snapshot is frozen and book each grant they make, so a dispatch
+  priced later in the same iteration does not count those grants. A grant and the other lane's next dispatch
+  in one iteration is the ordinary hand-off, and that dispatch is priced on the frozen terms. The exception
+  is the priced resident dispatch of a family with a large text encoder. The dispatch gate first replaces
+  the snapshot's reservation terms (`InferenceScheduler.refresh_vram_arbiter_reservations`,
+  `VramArbiter.refresh_cycle_reservations`) and keeps the frozen device readings.
 - **Estimation** prices a request's marginal device cost. The caller supplies the priced delta (or a
   stage's static spike figure); an unpriceable candidate is charged nothing, matching the predictive
   gate's admit-on-unknown-cost contract. Where a request prices *sampling* work (the disaggregated

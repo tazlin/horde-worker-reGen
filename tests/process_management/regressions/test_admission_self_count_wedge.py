@@ -215,8 +215,22 @@ class TestResidentIdleDispatchReleasesImmediately:
         _install_cycle(scheduler, self._card_with_free_mb(900.0))
         scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
 
+        scheduler.refresh_vram_arbiter_reservations = Mock()  # type: ignore[method-assign]
+
         with patch.object(pricing, "dispatch_staging_charge_mb", return_value=pricing.staging_charge_mb(None)):
             assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+        scheduler.refresh_vram_arbiter_reservations.assert_not_called()
+
+    async def test_a_priced_resident_dispatch_reads_the_reservations_booked_since_the_freeze(self) -> None:
+        """Before a large encode is priced beside a running sampler, the cycle's reservations are refreshed."""
+        scheduler, job, target = await self._resident_scheduler_beside_a_job_in_progress()
+        _install_cycle(scheduler, self._card_with_free_mb(9000.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+        scheduler.refresh_vram_arbiter_reservations = Mock()  # type: ignore[method-assign]
+
+        with patch.object(pricing, "dispatch_staging_charge_mb", return_value=_LARGE_ENCODE_CHARGE_MB):
+            scheduler._dispatch_residency_reconciliation_holds(job, target)
+        scheduler.refresh_vram_arbiter_reservations.assert_called_once()
 
     async def test_resident_dispatch_beside_a_job_in_progress_is_released_when_its_encode_fits(self) -> None:
         """With room for the encode charge the resident repeat overlaps the other lane's job as before."""

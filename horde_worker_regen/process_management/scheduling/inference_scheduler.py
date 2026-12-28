@@ -7395,10 +7395,11 @@ class InferenceScheduler:
     def refresh_vram_arbiter_reservations(self) -> None:
         """Bring the frozen cycle's outstanding reservations up to date with the bookings made since the freeze.
 
-        The clearance controllers run after the cycle is frozen and book each grant they make. Without this
-        refresh a dispatch priced later in the same control-loop iteration reads the reservation total from
-        before those grants, so a load could be admitted into the room a grant had just taken. Only the
-        reservation terms are replaced, so the cycle keeps its single device measurement.
+        The clearance controllers run after the cycle is frozen and book each grant they make, so a dispatch
+        priced later in the same control-loop iteration reads the reservation total from before those grants.
+        The dispatch gate calls this before it prices a resident dispatch of a family with a large text encoder,
+        whose upload could overfill the card beside the new grant. Only the reservation terms are replaced, so
+        the cycle keeps its single device measurement.
         """
         arbiter = self._vram_arbiter
         if arbiter is None or self._owns_private_vram_arbiter:
@@ -15080,25 +15081,33 @@ class InferenceScheduler:
             baseline=self._model_metadata.get_baseline(next_job.model),
         )
 
+        # The encode charge is what a staged dispatch uploads, resident diffusion weights or not: the child
+        # released its text encoder before the last sampling wait and uploads it again for this encode. It is
+        # priced beside a running sampler, whose window the upload would land in. A sibling still waiting for
+        # its grant is not one (:meth:`_running_sampler_jobs`): it may be waiting for room this lane holds,
+        # and holding this job behind it would leave both waiting until the lease-acquire timeout. Only a
+        # family whose encode is charged above the base staging charge is priced. A hold moves the encode
+        # from the running sampler's window to after it, which costs every held job the encode's duration,
+        # and an encode of the base size beside a sampler has not been seen to overfill a card.
+        prices_resident_encode = (
+            staging_charge_override is not None
+            and staging_charge_override > pricing.staging_charge_mb(None)
+            and bool(self._running_sampler_jobs(process_with_model.device_index))
+        )
+        if prices_resident_encode:
+            # The sampler's grant may have been booked in this control-loop iteration, after the arbiter's cycle
+            # was frozen, and this upload is large enough to overfill the card beside it. The refresh is limited
+            # to this dispatch: a grant and the other lane's next dispatch in one iteration is the ordinary
+            # hand-off, and pricing every such dispatch against the new grant holds it until the sampler's
+            # weights have landed.
+            self.refresh_vram_arbiter_reservations()
         outcome = self._evaluate_materialization_admission(
             next_job,
             process_with_model,
             is_head_of_queue=is_head_of_queue,
             head_outstanding_mb=head_outstanding_mb,
             candidate_delta_override_mb=staging_charge_override,
-            # The encode charge is what a staged dispatch uploads, resident diffusion weights or not: the child
-            # released its text encoder before the last sampling wait and uploads it again for this encode. It is
-            # priced beside a running sampler, whose window the upload would land in. A sibling still waiting for
-            # its grant is not one (:meth:`_running_sampler_jobs`): it may be waiting for room this lane holds,
-            # and holding this job behind it would leave both waiting until the lease-acquire timeout. Only a
-            # family whose encode is charged above the base staging charge is priced. A hold moves the encode
-            # from the running sampler's window to after it, which costs every held job the encode's duration,
-            # and an encode of the base size beside a sampler has not been seen to overfill a card.
-            resident_dispatch_prices_encode=(
-                staging_charge_override is not None
-                and staging_charge_override > pricing.staging_charge_mb(None)
-                and bool(self._running_sampler_jobs(process_with_model.device_index))
-            ),
+            resident_dispatch_prices_encode=prices_resident_encode,
             starvation_clock_job=starvation_clock_job,
         )
         verdict = outcome.verdict

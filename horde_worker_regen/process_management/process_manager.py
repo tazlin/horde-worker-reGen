@@ -5050,9 +5050,6 @@ class HordeWorkerProcessManager:
             # able to clear a staged child into its load-and-sample window as a slot frees and to retire a
             # completed window, regardless of whether new work is pending. No-op unless the lease is enabled.
             self._advance_clearance()
-            # A grant made in the step above is booked after the arbiter's cycle was frozen. The dispatch pass
-            # below prices against that cycle, so its reservation terms are brought up to date first.
-            self._inference_scheduler.refresh_vram_arbiter_reservations()
 
             # Hold a queued extended-controlnet job while the image-utilities lane comes up to serve its control
             # type, and reissue one the worker cannot serve (hostile or stale-race input) before it can reach
