@@ -162,6 +162,12 @@ class ClearanceLeaseProxy:
     None."""
     _boundary_reported: bool = False
     """Whether the wait-entry callback has run for the current job. Child-local and reset by :meth:`begin_job`."""
+    _stage_release_callback: Callable[[], None] | None = None
+    """Child-local hook run when the stage lease is released. A class-level default, for the same reason as
+    ``_wait_entry_callback``."""
+    _stage_release_report_due: bool = False
+    """Whether the current job took a stage grant whose release has not run the callback yet. Child-local, set by
+    a granted stage acquire and reset by :meth:`begin_job`."""
 
     def __init__(
         self,
@@ -256,6 +262,33 @@ class ClearanceLeaseProxy:
         Set in the child after the proxy crossed the spawn boundary. It is not pickled.
         """
         self._wait_entry_callback = callback
+
+    def set_stage_release_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register (or clear) the child-local callback run when hordelib releases the stage lease.
+
+        hordelib releases the stage lease once the weights are on the card. The parent nets a staged job's sample
+        charge by the slot's last memory report, and the device-free reading includes the weights from that moment.
+        A report sent here keeps the two in step. Otherwise the job is charged for weights that are already on the
+        card until the periodic report arrives. The callback runs once per job, on the release that follows the
+        granted stage acquire. A later sample call of the same job passes through the stage lease with nothing
+        uploaded, and its release sends no report. Set in the child after the proxy crossed the spawn boundary. It
+        is not pickled.
+        """
+        self._stage_release_callback = callback
+
+    def _notify_stage_release(self) -> None:
+        """Run the stage-release callback once per granted stage acquire.
+
+        A failure is logged and does not reach the release.
+        """
+        callback = self._stage_release_callback
+        if callback is None or not self._stage_release_report_due:
+            return
+        self._stage_release_report_due = False
+        try:
+            callback()
+        except Exception as e:  # noqa: BLE001 - a reporting hook must never stop the child sampling
+            logger.warning(f"Clearance stage-release callback failed: {type(e).__name__} {e}")
 
     def _acquire_clearance(self, block: bool, timeout: float | None) -> bool:
         """Take the clearance permit, running the wait-entry callback first if the job has not run it yet."""
@@ -372,6 +405,7 @@ class ClearanceLeaseProxy:
         _unset_shared_figure(self._cleared_device_free_at)
         _unset_shared_figure(self._cleared_sampling_reserve)
         self._stage_consumed = False
+        self._stage_release_report_due = False
         self._stage_granted_device_free_mb = None
         self._stage_granted_device_free_measured_at = None
         self._stage_granted_sampling_reserve_mb = None
@@ -399,6 +433,7 @@ class ClearanceLeaseProxy:
         acquired = self._acquire_with_wait_entry(self._stage, block, timeout)
         self._stage_consumed = True
         if acquired:
+            self._stage_release_report_due = True
             self._stage_granted_device_free_mb = _read_shared_figure(self._staged_device_free)
             self._stage_granted_device_free_measured_at = _read_shared_figure(self._staged_device_free_at)
             self._stage_granted_sampling_reserve_mb = _read_shared_figure(self._staged_sampling_reserve)
@@ -584,7 +619,8 @@ class ClearanceStageLease:
     A view over one :class:`ClearanceLeaseProxy`, which owns the permit and its per-job state, registered with
     hordelib as its stage lease. It satisfies hordelib's ``SamplingLease``, ``ClearanceTruthLease``,
     ``ClearanceFigureTimeLease`` and ``ClearanceReserveLease`` protocols. The parent reconciles a stage grant by
-    job correlation, so :meth:`release` signals nothing.
+    job correlation, so :meth:`release` signals nothing to it. The release runs the proxy's stage-release
+    callback, which the child uses to report the uploaded weights.
     """
 
     def __init__(self, proxy: ClearanceLeaseProxy) -> None:
@@ -601,7 +637,11 @@ class ClearanceStageLease:
         return self._proxy._acquire_stage(block, timeout)
 
     def release(self) -> None:
-        """End the stage window; the parent retires the stage grant by job correlation, so nothing is signalled."""
+        """End the stage window and run the proxy's stage-release callback.
+
+        The parent retires the stage grant by job correlation, so no semaphore is signalled.
+        """
+        self._proxy._notify_stage_release()
 
     def take_cleared_device_free_mb(self) -> float | None:
         """Return the device free VRAM (MB) the parent admitted this child's stage grant against, once.

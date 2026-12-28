@@ -317,6 +317,142 @@ class TestProxyWaitEntryCallback:
         assert len(stage.blocking_timeouts) == 1, "the stage acquire must still block after the callback"
 
 
+class TestProxyStageReleaseCallback:
+    """The child's stage-release callback runs when hordelib releases the stage lease after the weight upload.
+
+    The parent nets a staged job's sample charge by the slot's last memory report. A report sent at the release
+    shows the uploaded weights at once. Without it the parent charges the job for weights that the device-free
+    reading already includes, until the periodic report arrives.
+    """
+
+    def test_the_stage_release_runs_the_callback(self) -> None:
+        """A release after a granted stage acquire runs the callback once."""
+        stage = _TimeoutRecordingSemaphore(1, bound=1)
+        proxy = ClearanceLeaseProxy(clearance=_held_empty_clearance(), done=_FakeSemaphore(), stage=stage)
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        calls: list[str] = []
+        proxy.set_stage_release_callback(lambda: calls.append("uploaded"))
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 5.0) is True
+        assert calls == []
+        stage_lease.release()
+
+        assert calls == ["uploaded"]
+
+    def test_a_later_sample_call_of_the_job_sends_no_second_report(self) -> None:
+        """A second stage acquire of the job passes through with nothing uploaded, so its release does not report."""
+        proxy = ClearanceLeaseProxy(
+            clearance=_held_empty_clearance(),
+            done=_FakeSemaphore(),
+            stage=_TimeoutRecordingSemaphore(1, bound=1),
+        )
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        calls: list[str] = []
+        proxy.set_stage_release_callback(lambda: calls.append("uploaded"))
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+
+        assert calls == ["uploaded"]
+
+    def test_the_next_job_reports_its_own_upload(self) -> None:
+        """Each job with a granted stage acquire sends one report at its release."""
+        stage = _TimeoutRecordingSemaphore(1, bound=1)
+        proxy = ClearanceLeaseProxy(clearance=_held_empty_clearance(), done=_FakeSemaphore(), stage=stage)
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        calls: list[str] = []
+        proxy.set_stage_release_callback(lambda: calls.append("uploaded"))
+
+        proxy.begin_job()
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+        stage.release()
+        proxy.begin_job()
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+
+        assert calls == ["uploaded", "uploaded"]
+
+    def test_a_release_after_a_timed_out_stage_acquire_sends_no_report(self) -> None:
+        """A stage acquire that got no permit uploaded nothing, so a release after it does not report."""
+        proxy = ClearanceLeaseProxy(
+            clearance=_held_empty_clearance(),
+            done=_FakeSemaphore(),
+            stage=_TimeoutRecordingSemaphore(0, bound=1),
+        )
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        calls: list[str] = []
+        proxy.set_stage_release_callback(lambda: calls.append("uploaded"))
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 0.0) is False
+        stage_lease.release()
+
+        assert calls == []
+
+    def test_the_stage_release_does_not_signal_the_sampling_window(self) -> None:
+        """The release reports and does not release ``done``, which only a sampling window's end may do."""
+        done = _FakeSemaphore()
+        proxy = ClearanceLeaseProxy(
+            clearance=_held_empty_clearance(),
+            done=done,
+            stage=_TimeoutRecordingSemaphore(1, bound=1),
+        )
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        proxy.set_stage_release_callback(lambda: None)
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+
+        assert done.value == 0
+
+    def test_a_failing_callback_does_not_reach_the_release(self) -> None:
+        """A report that raises is logged, and the release returns so the child goes on to its sample acquire."""
+        proxy = ClearanceLeaseProxy(
+            clearance=_held_empty_clearance(),
+            done=_FakeSemaphore(),
+            stage=_TimeoutRecordingSemaphore(1, bound=1),
+        )
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+
+        def fail() -> None:
+            raise RuntimeError("report failed")
+
+        proxy.set_stage_release_callback(fail)
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+
+    def test_a_release_without_a_callback_does_nothing(self) -> None:
+        """A proxy with no callback registered releases the stage lease as before."""
+        proxy = ClearanceLeaseProxy(
+            clearance=_held_empty_clearance(),
+            done=_FakeSemaphore(),
+            stage=_TimeoutRecordingSemaphore(1, bound=1),
+        )
+        stage_lease = proxy.stage_lease
+        assert stage_lease is not None
+        proxy.begin_job()
+
+        assert stage_lease.acquire(True, 5.0) is True
+        stage_lease.release()
+
+        assert "_stage_release_callback" not in vars(proxy)
+        assert proxy._stage_release_callback is None
+
+
 class TestHordelibReleasesTheEncoderBeforeTheBoundaryReport:
     """hordelib's sampling hook releases the text encoder before the first acquire on the worker's proxy.
 

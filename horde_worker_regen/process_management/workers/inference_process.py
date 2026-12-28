@@ -394,6 +394,9 @@ class HordeInferenceProcess(HordeProcess):
                 # hordelib releases the text encoder just before the first lease acquire of a job. The report sent
                 # there is the encode boundary that the parent books the job's sampling charge against.
                 gpu_sampling_lease.set_wait_entry_callback(self._send_clearance_wait_entry_report)
+                # hordelib releases the stage lease once the weights are on the card. The parent nets the job's
+                # sample charge by the slot's last report, so the report sent there shows the weights at once.
+                gpu_sampling_lease.set_stage_release_callback(self._send_inference_memory_report)
                 logger.info("Registered GPU denoise clearance proxy for cross-process pipelining")
 
             # Subprocesses never download model references: the parent process owns downloading and
