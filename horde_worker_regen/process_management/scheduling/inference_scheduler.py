@@ -16103,7 +16103,7 @@ class InferenceScheduler:
             if process_info.is_process_busy():
                 logger.debug(f"Post-processing process {process_info.process_id} is busy")
                 continue
-            if process_info.last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
+            if process_info.last_command_freed_device_copy():
                 continue
 
             logger.info(f"Unloading post-processing models from VRAM on process {process_info.process_id}")
@@ -16204,7 +16204,7 @@ class InferenceScheduler:
                     logger.debug(f"Post-processing process {process_info.process_id} is busy")
                     continue
 
-                if process_info.last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
+                if process_info.last_command_freed_device_copy():
                     continue
 
                 logger.info(f"Unloading post-processing models from VRAM on process {process_info.process_id}")

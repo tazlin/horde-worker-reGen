@@ -801,3 +801,51 @@ async def test_an_over_budget_admit_keeps_its_claim_when_a_same_model_head_is_re
         assert not tracker.is_admitted_exclusive(head), (
             f"the head took the over-budget follower's claim. {world.state_dump()}"
         )
+
+
+def _post_process_ram_unloads_sent(world: _DispatchWorld) -> int:
+    """Return how many RAM unloads the parent has sent the post-processing lane."""
+    lane = world.scheduler._process_map[_POST_PROCESS_LANE_ID]
+    return sum(
+        1
+        for call in lane.pipe_connection.send.call_args_list
+        if call.args
+        and isinstance(call.args[0], HordeControlMessage)
+        and call.args[0].control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM
+    )
+
+
+async def test_a_ram_unload_and_a_vram_unload_of_the_post_processing_lane_do_not_alternate() -> None:
+    """Host RAM pressure and a card reclaim that both want the idle lane empty send it one unload of each kind.
+
+    A RAM unload also frees the lane's device copy. Each sender skips a lane whose last command was its own
+    unload, so a VRAM sender that did not count the RAM unload would replace the flag and both would send again
+    on every tick. The lane runs its commands in order, so a chain dispatched after such a run would start only
+    once the lane had worked through every repeated unload.
+    """
+    world = _DispatchWorld(
+        card=_CARD_24GB,
+        lane_count=1,
+        max_threads=1,
+        queue_depth=1,
+        closed_loop=True,
+        tick_seconds=_TICK_SECONDS,
+        service_contexts=True,
+    )
+    scheduler = world.scheduler
+    for _ in range(6):
+        scheduler._reclaim_idle_alchemy_lanes_under_pressure()
+        scheduler.unload_post_process_models_from_vram()
+        await world.step()
+
+    assert _post_process_ram_unloads_sent(world) == 1
+    assert _post_process_unloads_sent(world) == 0, "the RAM unload already freed the lane's device copy"
+
+    scheduler._process_map[_POST_PROCESS_LANE_ID].last_control_flag = None
+    for _ in range(6):
+        scheduler.unload_post_process_models_from_vram()
+        scheduler._reclaim_idle_alchemy_lanes_under_pressure()
+        await world.step()
+
+    assert _post_process_unloads_sent(world) == 1
+    assert _post_process_ram_unloads_sent(world) == 2

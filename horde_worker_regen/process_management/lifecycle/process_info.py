@@ -609,6 +609,18 @@ class HordeProcessInfo:
             return
         self.record_preload_intent(job)
 
+    def last_command_freed_device_copy(self) -> bool:
+        """Return whether the last command sent to this process was an unload that frees its device copy.
+
+        A RAM unload frees the device copy as well as the host copy. A sender of VRAM unloads that counted only
+        its own flag would send again after a RAM unload and replace the flag, and the RAM sender would then send
+        again too, once per control cycle for as long as both wanted the process empty.
+        """
+        return self.last_control_flag in (
+            HordeControlFlag.UNLOAD_MODELS_FROM_VRAM,
+            HordeControlFlag.UNLOAD_MODELS_FROM_RAM,
+        )
+
     def record_preload_intent(self, job: ImageGenerateJobPopResponse) -> None:
         """Attribute model preparation to ``job`` without granting it execution ownership."""
         self.preload_job_intent = PreloadJobIntent(job, self.process_launch_identifier)
