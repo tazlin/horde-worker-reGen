@@ -331,3 +331,52 @@ async def test_post_processing_admission_moves_safety_at_once_with_no_sampler_on
     assert clock[0] - 1000.0 < teardown_verification_settle_seconds() + verification_settle_seconds() + 1.0
     assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
     assert process_manager._process_lifecycle.is_safety_gpu_paused is True  # type: ignore[attr-defined]
+
+
+async def test_post_processing_admission_does_not_hold_the_safety_move_into_the_chain_fault(
+    monkeypatch: object,
+) -> None:
+    """A chain first refused late in its admission patience gets the move at once, sampler or not."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch, sampler_in_denoise=True
+    )
+    orchestrator_module = post_process_tests.post_process_orchestrator_module
+    waited = orchestrator_module._ADMISSION_PATIENCE_SECONDS - 2 * teardown_verification_settle_seconds()
+    process_manager._post_process_orchestrator._deferrals[str(job_info.sdk_api_job_info.id_)] = (  # type: ignore[attr-defined]
+        orchestrator_module._DeferralRecord(first_deferred_at=clock[0] - waited, last_logged_at=clock[0])
+    )
+
+    moved_after: float | None = None
+    for _ in range(3):
+        process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+        await process_manager.start_post_processing()  # type: ignore[attr-defined]
+        if process_manager._process_lifecycle.is_safety_gpu_paused:  # type: ignore[attr-defined]
+            moved_after = clock[0] - 1000.0
+            break
+        clock[0] += verification_settle_seconds() + 1.0
+
+    assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
+    assert moved_after is not None
+    assert moved_after < teardown_verification_settle_seconds()
+
+
+async def test_a_held_safety_move_does_not_start_the_idle_reclaim_sweep(
+    monkeypatch: object,
+) -> None:
+    """The held rung stays on the plan, so the sweep kept for a chain without a plan is not requested."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch, sampler_in_denoise=True
+    )
+    sweeps: list[object] = []
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        process_manager._post_process_orchestrator,  # type: ignore[attr-defined]
+        "_request_vram_reclaim",
+        lambda *args, **_kwargs: sweeps.append(args) or False,
+    )
+
+    process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+    await process_manager.start_post_processing()  # type: ignore[attr-defined]
+
+    assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is False  # type: ignore[attr-defined]
+    assert sweeps == []

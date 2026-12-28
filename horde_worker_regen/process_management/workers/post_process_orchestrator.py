@@ -270,7 +270,6 @@ class PostProcessOrchestrator:
         candidate_delta_mb: float,
         is_head_of_queue: bool,
         allow_idle_service_lane_reclaim: bool = False,
-        safety_cycle_withheld: bool = False,
     ) -> VramRequest:
         """Create the PP_JOB request both the pop-time offer probe and dispatch admission price.
 
@@ -289,7 +288,6 @@ class PostProcessOrchestrator:
             is_head_of_queue=is_head_of_queue,
             has_reclaimable_idle_model=probe is not None and probe(device_index),
             allow_idle_service_lane_reclaim=allow_idle_service_lane_reclaim,
-            safety_cycle_withheld=safety_cycle_withheld,
         )
 
     def build_offer_request(self, *, device_index: int, candidate_delta_mb: float) -> VramRequest:
@@ -350,21 +348,24 @@ class PostProcessOrchestrator:
                     and not self._borrowed_service_lane_actuations
                     and not self._service_lane_borrow_suppressed
                 ),
-                safety_cycle_withheld=self._safety_cycle_withheld(record, post_process_process.device_index),
             ),
         )
 
-    def _safety_cycle_withheld(self, record: _DeferralRecord | None, device_index: int | None) -> bool:
-        """Whether a deferred chain's ladder leaves out the move of the safety process off the card.
+    def _safety_cycle_withheld(self, record: _DeferralRecord, device_index: int | None, now: float) -> bool:
+        """Whether a deferred chain waits before it runs the move of the safety process off the card.
 
-        A deficit made of a running sampler's room closes when that job finishes, usually within seconds. Moving
+        A deficit made of a sampling job's room closes when that job finishes, usually within seconds. Moving
         safety for it costs a process rebuild, and on a small card the move can last for the session. The move
-        is withheld while a lane on the card is in its denoise loop and the arbiter first refused the chain less
-        than the teardown settle ago. The bound keeps the move available to a chain that stays unadmitted while
-        samplers follow one another, since such a chain is faulted at the admission patience.
+        waits while a lane on the card owns a job that has started sampling, for at most the teardown settle
+        after the arbiter first refused the chain. The bound keeps the move available to a chain that stays
+        unadmitted while samplers follow one another. The move also does not wait once the chain's remaining
+        admission patience is within two settles, which is the wait plus the time the move needs to be
+        verified, so the wait cannot last into the chain's fault.
         """
-        first_refused_at = None if record is None else record.first_refused_at
-        if first_refused_at is not None and self._clock() - first_refused_at >= teardown_verification_settle_seconds():
+        settle = teardown_verification_settle_seconds()
+        if record.first_refused_at is not None and now - record.first_refused_at >= settle:
+            return False
+        if _ADMISSION_PATIENCE_SECONDS - (now - record.first_deferred_at) <= 2 * settle:
             return False
         lane_card = device_index if device_index is not None else 0
         return any(
@@ -446,6 +447,7 @@ class PostProcessOrchestrator:
         post_process_process: HordeProcessInfo,
         now: float,
         job_id: str | None = None,
+        withheld_kinds: frozenset[ActuatorCommandKind] = frozenset(),
     ) -> ActuatorCommand | None:
         """Mutate ``applied`` by running the plan's next untried rungs until one acts; return that one, or None.
 
@@ -454,13 +456,14 @@ class PostProcessOrchestrator:
         that the cheaper rung already made unnecessary. A rung that reports it did nothing is marked tried and
         the next is taken on the same call. The single-step eviction is the only rung retaken after it acts, at
         most once per settle. A service-lane pause it acquires is recorded as a borrow so the drain can return it.
+        A rung whose kind is in ``withheld_kinds`` is passed over and stays untried, so a later call can run it.
         """
         if self._vram_actuator is None:
             return None
         headroom_mb = verdict.measured.headroom_mb
         shortfall_mb = -headroom_mb if headroom_mb is not None and headroom_mb < 0 else None
         for command in verdict.required_actuations:
-            if command in applied:
+            if command in applied or command.kind in withheld_kinds:
                 continue
             applied.add(command)
             # The chain's job is named as the beneficiary of any lane pause the plan takes, so the ladder holds
@@ -537,6 +540,11 @@ class PostProcessOrchestrator:
                     post_process_process=post_process_process,
                     now=now,
                     job_id=str(job_id),
+                    withheld_kinds=(
+                        frozenset({ActuatorCommandKind.CYCLE_SAFETY_OFF_GPU})
+                        if self._safety_cycle_withheld(record, post_process_process.device_index, now)
+                        else frozenset()
+                    ),
                 )
                 if acted is not None:
                     record.last_step_at = now
