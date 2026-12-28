@@ -173,18 +173,33 @@ async def test_tray_redirect_uses_launch_override_before_preference(dashboard: s
 def test_host_config_identity_and_fatal_error_survive_attach(monkeypatch: pytest.MonkeyPatch) -> None:
     """An old host, file mismatch, fake worker or environment source must never authorize native edits."""
     monkeypatch.setattr(AttachedWorkerSupervisor, "_read_loop", lambda self: None)
-    monkeypatch.setattr(AttachedWorkerSupervisor, "connected", property(lambda self: True))
     client = AttachedWorkerSupervisor(("127.0.0.1", 0))
+    sock = Mock()
+    client._socket = sock
+    sock.getpeername.return_value = ("192.0.2.1", 9000)
     path = Path("bridgeData.yaml")
     supervisor = WorkerSupervisor(WorkerLaunchOptions())
     supervisor.last_fatal_error = WorkerFatalConfigError(title="Worker name problem", detail="Name in use.")
     host = WorkerHost(supervisor)
     frame = host._status_message()
     client._apply(frame)
+    assert client.remote_peer
+    assert not client.can_edit_config(path)
+    sock.getpeername.return_value = ("127.0.0.1", 9000)
+    client._apply({**frame, "host_started": 0.1})
+    assert not client.can_edit_config(path)
+    client._apply({**frame, "host_pid": None})
+    assert not client.can_edit_config(path)
+    frame["public_worker_names"] = ["Garden", "Orchard"]
+    client._apply(frame)
+    assert client.public_worker_names == ("Garden", "Orchard")
+    assert client.confirmed_local
     assert client.can_edit_config(path)
     assert not client.can_edit_config(Path("different.yaml"))
     assert client.last_fatal_error == supervisor.last_fatal_error
     client._mark_disconnected()
+    assert not client.public_worker_names
+    assert not client.confirmed_local
     assert not client.can_edit_config(path)
     assert client.last_fatal_error is None
     frame.pop("protocol_version")

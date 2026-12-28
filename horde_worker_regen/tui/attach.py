@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import ipaddress
 import socket
 import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
+import psutil
 from loguru import logger
 
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
@@ -211,6 +213,9 @@ class AttachedWorkerSupervisor:
         self.last_liveness_wall_time: float | None = None
         self.last_fatal_error: WorkerFatalConfigError | None = None
         self._editable_config_path: Path | None = None
+        self._local_process: tuple[int, float] | None = None
+        self.remote_peer = False
+        self.public_worker_names: tuple[str, ...] = ()
         self.availability: dict[str, object] | None = None
         self._status = SupervisorStatus.STOPPED
         self._restart_attempts = 0
@@ -512,11 +517,38 @@ class AttachedWorkerSupervisor:
             if self._stop.wait(self._reconnect_backoff):
                 return
 
+    @property
+    def worker_computer(self) -> str:
+        """Name the verified local host or show the remote destination supplied by the operator."""
+        if self.confirmed_local:
+            return socket.gethostname()
+        return self._address[0] if self.remote_peer else ""
+
+    @property
+    def confirmed_local(self) -> bool:
+        """Whether the current connection reports a matching local process over loopback."""
+        return self.connected and self.lifecycle_resolved and self._local_process is not None
+
+    def _identify_local_process(self, message: dict[str, object]) -> tuple[int, float] | None:
+        """Avoid mistaking a forwarded port and matching file path for a local installation."""
+        pid, started = message.get("host_pid"), message.get("host_started")
+        sock = self._socket
+        if sock is None:
+            return None
+        try:
+            self.remote_peer = not ipaddress.ip_address(sock.getpeername()[0]).is_loopback
+            if self.remote_peer or type(pid) is not int or pid <= 0 or not isinstance(started, float):
+                return None
+            if self._local_process == (pid, started) or psutil.Process(pid).create_time() == started:
+                return pid, started
+        except (OSError, ValueError, OverflowError, psutil.Error) as error:
+            logger.debug(f"Could not verify a local worker host: {error}")
+        return None
+
     def can_edit_config(self, path: Path) -> bool:
         """Accept edits only for the connected real host's confirmed file, never for an inferred path."""
         return (
-            self.connected
-            and self.lifecycle_resolved
+            self.confirmed_local
             and self.mode is WorkerProcessMode.REAL
             and self._editable_config_path == path.absolute()
         )
@@ -525,6 +557,9 @@ class AttachedWorkerSupervisor:
         """Reflect a lost/absent host connection as a stopped, not-running worker."""
         self._lifecycle_resolved = False
         self._editable_config_path = None
+        self._local_process = None
+        self.remote_peer = False
+        self.public_worker_names = ()
         self.availability = None
         self.last_fatal_error = None
         self._status = SupervisorStatus.STOPPED
@@ -561,6 +596,11 @@ class AttachedWorkerSupervisor:
         availability = message.get("availability")
         self.availability = availability if isinstance(availability, dict) else None
         path = message.get("editable_config_path")
+        self._local_process = self._identify_local_process(message)
+        names = message.get("public_worker_names")
+        self.public_worker_names = (
+            tuple(name for name in names if isinstance(name, str) and name.strip()) if isinstance(names, list) else ()
+        )
         self._editable_config_path = (
             Path(path)
             if isinstance(path, str)

@@ -27,6 +27,7 @@ import threading
 import time
 import webbrowser
 
+import psutil
 from loguru import logger
 from pydantic import ValidationError
 
@@ -75,6 +76,12 @@ class WorkerHost:
     ) -> None:
         """Store the (unstarted) supervisor and the address to bind; does not bind until :meth:`serve_forever`."""
         self._supervisor = supervisor
+        self._public_worker_names: tuple[str, ...] = ()
+        self._host_started: float | None = None
+        try:
+            self._host_started = psutil.Process().create_time()
+        except (OSError, psutil.Error) as error:
+            logger.warning(f"Cannot confirm the local host process for configuration edits: {error}")
         self._host = host
         self._port = port
         self._dashboard_port = dashboard_port
@@ -288,6 +295,9 @@ class WorkerHost:
             try:
                 self._drain_requests()
                 self._supervisor.tick()
+                snapshot = self._supervisor.latest_snapshot
+                if snapshot is not None:
+                    self._public_worker_names = tuple(snapshot.config.enabled_worker_names)
                 self._availability.tick(self._supervisor, time.time())
                 self._broadcast()
                 self._refresh_tray()
@@ -367,6 +377,9 @@ class WorkerHost:
             worker_running=self._supervisor.is_alive(),
             availability=self._availability.status(time.time()),
             editable_config_path=str(path) if path is not None else None,
+            host_pid=os.getpid(),
+            host_started=self._host_started,
+            public_worker_names=self._public_worker_names,
             fatal_error=self._supervisor.last_fatal_error,
             last_liveness_wall_time=self._supervisor.last_liveness_wall_time,
             stall_forgiven_resets=stall.forgiven_resets,
