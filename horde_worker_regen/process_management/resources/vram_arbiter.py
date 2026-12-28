@@ -530,6 +530,13 @@ class VramRequest:
     False on the first admission rejection, while existing cache/model reclaim is still being attempted. The
     PP orchestrator enables it only on a fresh measured re-check that remains non-fitting, so a reversible lane
     pause is an escalation after the softer actions rather than a competing first response."""
+    safety_cycle_withheld: bool = False
+    """Whether a PP_JOB's ladder leaves out the move of the safety process off the card.
+
+    The move is offered when it alone closes the measured deficit, which says nothing about how long the deficit
+    lasts. A sampler in its denoise loop returns its room when it finishes, without a process rebuild, so the PP
+    orchestrator sets this while one is sampling on the card and the chain's deferral is younger than the
+    teardown settle."""
     lane_reclaim_permitted: bool = True
     """Whether policy lets a starved head stop an idle service lane (post-processing, safety off-GPU, the
     utilities lane) once weight reclaim and idle-context teardown have nothing left. The operator's out for
@@ -1656,7 +1663,8 @@ class VramArbiter:
         the deficit: PAUSE_UTILITIES_LANE first, since that lane shares the service pool with post-processing and
         so is idle while it runs, then CYCLE_SAFETY_OFF_GPU, which costs a process rebuild and leaves every safety
         check on the CPU until the restore. Both wait for the cheaper rungs to be priced on an earlier evaluation
-        and neither is spent on a deficit it cannot close. An empty ladder therefore
+        and neither is spent on a deficit it cannot close. The safety move is also left out while the request
+        withholds it (:attr:`VramRequest.safety_cycle_withheld`). An empty ladder therefore
         means the arbiter's own per-cycle reclamation is structurally exhausted: nothing the caller could run
         this cycle would free memory. The commands are described for the caller to execute; the arbiter runs
         none of them.
@@ -1709,6 +1717,7 @@ class VramArbiter:
             elif (
                 state.safety_context_count > 0
                 and state.safety_reclaim_allowed
+                and not request.safety_cycle_withheld
                 and self._lane_move_closes_deficit(state, request, RoomRungKind.SAFETY_OFF_GPU)
             ):
                 commands.append(ActuatorCommand(kind=ActuatorCommandKind.CYCLE_SAFETY_OFF_GPU, device_index=None))

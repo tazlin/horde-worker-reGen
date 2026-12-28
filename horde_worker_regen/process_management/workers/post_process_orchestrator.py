@@ -22,6 +22,7 @@ from horde_worker_regen.process_management.lifecycle.process_map import ProcessM
 from horde_worker_regen.process_management.models.model_metadata import ModelMetadata
 from horde_worker_regen.process_management.resources.reclaim_ladder import (
     VerifiedReclaimLadder,
+    teardown_verification_settle_seconds,
     verification_settle_seconds,
 )
 from horde_worker_regen.process_management.resources.resource_budget import (
@@ -134,6 +135,10 @@ class _DeferralRecord:
     """Whether the arbiter has refused this chain on its own price. Such a chain ages toward its fault
     whatever the lane is doing, while a chain that has only waited for a sampler or for the lane does not
     age while the lane is unavailable to it."""
+    first_refused_at: float | None = None
+    """When the arbiter first refused this chain on its own price, or None before that. The bound on withholding
+    the safety move runs from here, since a chain can wait for a sampler or for the lane long before the arbiter
+    prices it."""
     applied_actuations: set[ActuatorCommand] = field(default_factory=set)
     """Every plan command tried this episode, whether or not it acted, so no rung is taken twice."""
     last_step_at: float | None = None
@@ -265,6 +270,7 @@ class PostProcessOrchestrator:
         candidate_delta_mb: float,
         is_head_of_queue: bool,
         allow_idle_service_lane_reclaim: bool = False,
+        safety_cycle_withheld: bool = False,
     ) -> VramRequest:
         """Create the PP_JOB request both the pop-time offer probe and dispatch admission price.
 
@@ -283,6 +289,7 @@ class PostProcessOrchestrator:
             is_head_of_queue=is_head_of_queue,
             has_reclaimable_idle_model=probe is not None and probe(device_index),
             allow_idle_service_lane_reclaim=allow_idle_service_lane_reclaim,
+            safety_cycle_withheld=safety_cycle_withheld,
         )
 
     def build_offer_request(self, *, device_index: int, candidate_delta_mb: float) -> VramRequest:
@@ -343,7 +350,27 @@ class PostProcessOrchestrator:
                     and not self._borrowed_service_lane_actuations
                     and not self._service_lane_borrow_suppressed
                 ),
+                safety_cycle_withheld=self._safety_cycle_withheld(record, post_process_process.device_index),
             ),
+        )
+
+    def _safety_cycle_withheld(self, record: _DeferralRecord | None, device_index: int | None) -> bool:
+        """Whether a deferred chain's ladder leaves out the move of the safety process off the card.
+
+        A deficit made of a running sampler's room closes when that job finishes, usually within seconds. Moving
+        safety for it costs a process rebuild, and on a small card the move can last for the session. The move
+        is withheld while a lane on the card is in its denoise loop and the arbiter first refused the chain less
+        than the teardown settle ago. The bound keeps the move available to a chain that stays unadmitted while
+        samplers follow one another, since such a chain is faulted at the admission patience.
+        """
+        first_refused_at = None if record is None else record.first_refused_at
+        if first_refused_at is not None and self._clock() - first_refused_at >= teardown_verification_settle_seconds():
+            return False
+        lane_card = device_index if device_index is not None else 0
+        return any(
+            process_info.is_sampling_owned_job()
+            and (process_info.device_index if process_info.device_index is not None else 0) == lane_card
+            for process_info in self._process_map.get_inference_processes()
         )
 
     def _estimate_post_processing_vram_mb(
@@ -495,6 +522,8 @@ class PostProcessOrchestrator:
             record = _DeferralRecord(first_deferred_at=now, last_logged_at=now - _DEFER_LOG_INTERVAL_SECONDS)
             self._deferrals[key] = record
         record.refused_by_arbiter = True
+        if record.first_refused_at is None:
+            record.first_refused_at = now
 
         issued_reclaim = False
         reclaim_action_available = False

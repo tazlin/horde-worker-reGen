@@ -14,7 +14,10 @@ from horde_worker_regen.process_management.jobs.job_tracker import JobTracker
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
 from horde_worker_regen.process_management.lifecycle.process_map import ProcessMap
 from horde_worker_regen.process_management.models.horde_model_map import HordeModelMap
-from horde_worker_regen.process_management.resources.reclaim_ladder import verification_settle_seconds
+from horde_worker_regen.process_management.resources.reclaim_ladder import (
+    teardown_verification_settle_seconds,
+    verification_settle_seconds,
+)
 from horde_worker_regen.process_management.scheduling.governance.whole_card import _MIN_HOLD_SECONDS
 from horde_worker_regen.process_management.scheduling.inference_scheduler import InferenceScheduler
 from tests.process_management.conftest import (
@@ -215,3 +218,116 @@ async def test_post_processing_admission_applies_remaining_safety_reclaim(monkey
 
     assert job_info in process_manager._job_tracker.jobs_pending_post_processing
     assert process_manager._process_lifecycle.is_safety_gpu_paused is True
+
+
+async def _deferred_chain_beside_on_card_safety(
+    monkeypatch: object,
+    *,
+    sampler_in_denoise: bool,
+) -> tuple[object, HordeJobInfo, list[float]]:
+    """Queue a chain that only the safety move can fit, beside an inference lane that may be sampling."""
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        post_process_tests.post_process_orchestrator_module,
+        "predict_job_post_processing_vram_mb",
+        lambda *_args, **_kwargs: 6429.0,
+    )
+    process_manager = make_testable_process_manager(
+        enable_vram_budget=True,
+        safety_on_gpu=True,
+        whole_card_residency_safety_off_gpu=True,
+        post_processing_lane_enabled=True,
+        vram_reserve_mb=1596,
+        ram_reserve_mb=8192,
+        device_free_mb=5000.0,
+    )
+    lane = post_process_tests._make_lane_process()
+    safety = make_mock_process_info(
+        8,
+        model_name=None,
+        state=HordeProcessState.WAITING_FOR_JOB,
+        process_type=HordeProcessType.SAFETY,
+    )
+    inference = make_mock_process_info(
+        9,
+        model_name=None,
+        state=HordeProcessState.WAITING_FOR_JOB,
+    )
+    for process in (lane, safety, inference):
+        process.total_vram_mb = _CARD16_TOTAL_MB
+        process.vram_usage_mb = 0
+        process.process_reserved_mb = 0
+        process.process_allocated_mb = 0
+    safety.process_reserved_mb = 3000
+    safety.process_allocated_mb = 3000
+    monkeypatch.setattr(inference, "is_sampling_owned_job", lambda: sampler_in_denoise)  # type: ignore[attr-defined]
+    process_manager._process_map.clear()
+    process_manager._process_map.update({7: lane, 8: safety, 9: inference})
+
+    job_info = post_process_tests._make_pp_job_info(["RealESRGAN_x4plus"])
+    await process_manager._job_tracker.queue_for_post_processing(job_info)
+    clock = [1000.0]
+    process_manager._post_process_orchestrator._clock = lambda: clock[0]
+    return process_manager, job_info, clock
+
+
+async def test_post_processing_admission_withholds_the_safety_move_while_a_sampler_can_finish(
+    monkeypatch: object,
+) -> None:
+    """A deficit beside a lane in its denoise loop closes when that job ends, so safety stays on the card."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch, sampler_in_denoise=True
+    )
+
+    elapsed = 0.0
+    while elapsed + verification_settle_seconds() + 1.0 < teardown_verification_settle_seconds():
+        process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+        await process_manager.start_post_processing()  # type: ignore[attr-defined]
+        clock[0] += verification_settle_seconds() + 1.0
+        elapsed += verification_settle_seconds() + 1.0
+
+    assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is False  # type: ignore[attr-defined]
+
+
+async def test_post_processing_admission_moves_safety_once_the_deficit_outlasts_the_settle(
+    monkeypatch: object,
+) -> None:
+    """Samplers that follow one another do not hold the move back past the teardown settle."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch, sampler_in_denoise=True
+    )
+    process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+    await process_manager.start_post_processing()  # type: ignore[attr-defined]
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is False  # type: ignore[attr-defined]
+
+    clock[0] += teardown_verification_settle_seconds()
+    for _ in range(3):
+        if process_manager._process_lifecycle.is_safety_gpu_paused:  # type: ignore[attr-defined]
+            break
+        process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+        await process_manager.start_post_processing()  # type: ignore[attr-defined]
+        clock[0] += verification_settle_seconds() + 1.0
+
+    assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is True  # type: ignore[attr-defined]
+
+
+async def test_post_processing_admission_moves_safety_at_once_with_no_sampler_on_the_card(
+    monkeypatch: object,
+) -> None:
+    """With no lane sampling, nothing returns the room by itself, so the move is not held back."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch,
+        sampler_in_denoise=False,
+    )
+
+    for _ in range(3):
+        if process_manager._process_lifecycle.is_safety_gpu_paused:  # type: ignore[attr-defined]
+            break
+        process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+        await process_manager.start_post_processing()  # type: ignore[attr-defined]
+        clock[0] += verification_settle_seconds() + 1.0
+
+    assert clock[0] - 1000.0 < teardown_verification_settle_seconds() + verification_settle_seconds() + 1.0
+    assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is True  # type: ignore[attr-defined]

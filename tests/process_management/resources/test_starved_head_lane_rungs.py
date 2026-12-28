@@ -246,6 +246,20 @@ def test_a_post_processing_deficit_safety_alone_closes_is_offered_the_safety_cyc
     assert _kinds(_verdict(state, request)) == [ActuatorCommandKind.CYCLE_SAFETY_OFF_GPU]
 
 
+def test_a_post_processing_deficit_is_not_offered_the_safety_cycle_while_it_is_withheld() -> None:
+    """A sampler that can still finish returns room without a rebuild, so the caller withholds the move."""
+    state, request = _pp_job_short_by(2000.0, safety_cycle_withheld=True)
+
+    assert _kinds(_verdict(state, request)) == []
+
+
+def test_a_withheld_safety_cycle_leaves_the_utilities_lane_offer() -> None:
+    """The utilities lane costs no rebuild, so withholding the safety move does not withhold that lane."""
+    state, request = _pp_job_short_by(2000.0, utilities_reserved_mb=2700.0, safety_cycle_withheld=True)
+
+    assert _kinds(_verdict(state, request)) == [ActuatorCommandKind.PAUSE_UTILITIES_LANE]
+
+
 def test_a_post_processing_job_with_an_evictable_resident_is_not_offered_the_safety_cycle() -> None:
     """The eviction is cheaper and is priced first; the next evaluation decides whether safety must move."""
     state, request = _pp_job_short_by(2000.0, has_reclaimable_idle_model=True)
