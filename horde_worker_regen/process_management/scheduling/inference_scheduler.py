@@ -6089,23 +6089,18 @@ class InferenceScheduler:
             units.add(str(model_info.process_id))
         return units
 
-    def _in_flight_dispatch_units(self, device_index: int | None) -> set[str]:
+    def _in_flight_dispatch_units(self) -> set[str]:
         """Return the in-progress job ids (as reservation units) whose dispatch reservation is still live.
 
         A dispatch reservation protects an admitted job's activation-inclusive peak until it materialises over
         the sampling window the device-free reading does not yet reflect. The authoritative live set is the
         job tracker's in-progress jobs (``INFERENCE_IN_PROGRESS``): a job that finalises, faults, or whose
         process dies leaves that set, and the next :meth:`CommittedReserveLedger.reconcile_planned` drops its
-        reservation by omission with no death-path delete to keep in sync. On a multi-GPU host only jobs
-        dispatched to ``device_index`` are counted, matching the per-card reservation view; a single-GPU
-        (``device_index`` None) call counts every in-progress job.
+        reservation by omission with no death-path delete to keep in sync. Worker-wide, because the reconcile
+        prunes the whole flow. A set limited to one card's jobs would drop the bookings of every other card.
+        Each card's overlay keeps only the entries that target its own processes.
         """
-        jobs = (
-            self._jobs_in_progress_on_card(device_index)
-            if self._multi_gpu_routing_active and device_index is not None
-            else self._job_tracker.jobs_in_progress
-        )
-        return {str(job.id_) for job in jobs if job.id_ is not None}
+        return {str(job.id_) for job in self._job_tracker.jobs_in_progress if job.id_ is not None}
 
     def _gpu_start_units(self) -> set[str]:
         """Return the process ids (as reservation units) whose admitted GPU start has not yet reported.
@@ -6128,7 +6123,7 @@ class InferenceScheduler:
         None for the worker-wide single-card answer.
         """
         self._reserve_ledger.reconcile_planned(PRELOAD_ADMISSION_FLOW, self._in_flight_admitted_planned_units())
-        self._reserve_ledger.reconcile_planned(DISPATCH_ADMISSION_FLOW, self._in_flight_dispatch_units(device_index))
+        self._reserve_ledger.reconcile_planned(DISPATCH_ADMISSION_FLOW, self._in_flight_dispatch_units())
         self._reserve_ledger.reconcile_planned(GPU_START_FLOW, self._gpu_start_units())
         self._reserve_ledger.reconcile_planned(SAFETY_CHECK_FLOW, self._safety_check_units())
         return self._reserve_ledger.effective_planned_vram_mb(
@@ -7396,6 +7391,29 @@ class InferenceScheduler:
                 ),
             )
         return MeasuredVramSnapshot(devices=devices)
+
+    def refresh_vram_arbiter_reservations(self) -> None:
+        """Bring the frozen cycle's outstanding reservations up to date with the bookings made since the freeze.
+
+        The clearance controllers run after the cycle is frozen and book each grant they make. Without this
+        refresh a dispatch priced later in the same control-loop iteration reads the reservation total from
+        before those grants, so a load could be admitted into the room a grant had just taken. Only the
+        reservation terms are replaced, so the cycle keeps its single device measurement.
+        """
+        arbiter = self._vram_arbiter
+        if arbiter is None or self._owns_private_vram_arbiter:
+            return
+        reservations: dict[int, tuple[float, float]] = {}
+        for card in arbiter.cycle_device_indices:
+            device_index = card if self._multi_gpu_routing_active else None
+            planned_mb = self._outstanding_planned_vram_mb(device_index)
+            preload_planned_mb = self._reserve_ledger.effective_planned_vram_mb_for_flow(
+                PRELOAD_ADMISSION_FLOW,
+                self._process_map.reserved_by_pid(device_index),
+                target_process_ids=self._process_ids_on_card(device_index),
+            )
+            reservations[card] = (planned_mb, preload_planned_mb)
+        arbiter.refresh_cycle_reservations(reservations)
 
     def _device_free_reading_unavailable(self, device_index: int, device_free_mb: float | None) -> bool:
         """Return whether a card has gone the reading bound with no device-free reading.
@@ -15072,9 +15090,13 @@ class InferenceScheduler:
             # released its text encoder before the last sampling wait and uploads it again for this encode. It is
             # priced beside a running sampler, whose window the upload would land in. A sibling still waiting for
             # its grant is not one (:meth:`_running_sampler_jobs`): it may be waiting for room this lane holds,
-            # and holding this job behind it would leave both waiting until the lease-acquire timeout.
+            # and holding this job behind it would leave both waiting until the lease-acquire timeout. Only a
+            # family whose encode is charged above the base staging charge is priced. A hold moves the encode
+            # from the running sampler's window to after it, which costs every held job the encode's duration,
+            # and an encode of the base size beside a sampler has not been seen to overfill a card.
             resident_dispatch_prices_encode=(
                 staging_charge_override is not None
+                and staging_charge_override > pricing.staging_charge_mb(None)
                 and bool(self._running_sampler_jobs(process_with_model.device_index))
             ),
             starvation_clock_job=starvation_clock_job,

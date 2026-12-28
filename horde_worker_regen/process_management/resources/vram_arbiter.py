@@ -854,6 +854,38 @@ class VramArbiter:
         self._cycle = snapshot
         self._cycle_seq += 1
 
+    def refresh_cycle_reservations(self, reservations_by_device: Mapping[int, tuple[float, float]]) -> None:
+        """Replace the outstanding reservations of the frozen cycle and keep every measured term.
+
+        A reservation booked after the freeze is otherwise absent from the requests priced later in the same
+        cycle, so two loads admitted in one cycle could each be priced as if the other had not been admitted.
+        The device readings stay frozen, so the cycle is still priced against one measurement.
+
+        Args:
+            reservations_by_device: Per card, the outstanding reservations (MB) and the preload share of them
+                (MB). A card without an entry keeps its frozen figures.
+        """
+        if self._cycle is None:
+            return
+        devices: dict[int, DeviceVramState] = {}
+        for device_index, state in self._cycle.devices.items():
+            reservations = reservations_by_device.get(device_index)
+            if reservations is None:
+                devices[device_index] = state
+                continue
+            planned_mb, preload_planned_mb = reservations
+            devices[device_index] = replace(
+                state,
+                planned_unmaterialized_mb=planned_mb,
+                preload_planned_unmaterialized_mb=preload_planned_mb,
+            )
+        self._cycle = MeasuredVramSnapshot(devices=devices)
+
+    @property
+    def cycle_device_indices(self) -> tuple[int, ...]:
+        """The cards of the frozen cycle, empty before the first cycle."""
+        return () if self._cycle is None else tuple(self._cycle.devices)
+
     @property
     def has_cycle(self) -> bool:
         """Whether a cycle snapshot has been installed."""

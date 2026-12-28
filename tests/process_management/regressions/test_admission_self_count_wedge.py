@@ -16,7 +16,7 @@ dispatch (so the gate releases it rather than pricing a materialisation that nev
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from horde_worker_regen.process_management.ipc.messages import (
     HordeProcessState,
@@ -32,6 +32,7 @@ from horde_worker_regen.process_management.resources.vram_arbiter import (
     MeasuredVramSnapshot,
     VramArbiter,
 )
+from horde_worker_regen.process_management.scheduling.admission import pricing
 from horde_worker_regen.process_management.scheduling.workload_flow import PRELOAD_ADMISSION_FLOW
 from tests.process_management.conftest import (
     make_job_pop_response,
@@ -111,6 +112,10 @@ class TestDeadTargetReleasesPlannedCharge:
             bridge_data=make_mock_bridge_data(image_models_to_load=["flux_head"]),
         )
         assert scheduler._in_flight_admitted_planned_units() == {"0"}
+
+
+_LARGE_ENCODE_CHARGE_MB = pricing.staging_charge_mb(None) + 5000.0
+"""An encode charge above the base staging charge, as a family with a large text encoder has."""
 
 
 class TestResidentIdleDispatchReleasesImmediately:
@@ -201,7 +206,17 @@ class TestResidentIdleDispatchReleasesImmediately:
         _install_cycle(scheduler, self._card_with_free_mb(900.0))
         scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
 
-        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is True
+        with patch.object(pricing, "dispatch_staging_charge_mb", return_value=_LARGE_ENCODE_CHARGE_MB):
+            assert scheduler._dispatch_residency_reconciliation_holds(job, target) is True
+
+    async def test_resident_dispatch_at_the_base_encode_charge_is_not_priced_beside_a_job_in_progress(self) -> None:
+        """A family charged the base staging charge keeps the no-op admit, so its encode overlaps the sampler."""
+        scheduler, job, target = await self._resident_scheduler_beside_a_job_in_progress()
+        _install_cycle(scheduler, self._card_with_free_mb(900.0))
+        scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
+
+        with patch.object(pricing, "dispatch_staging_charge_mb", return_value=pricing.staging_charge_mb(None)):
+            assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
 
     async def test_resident_dispatch_beside_a_job_in_progress_is_released_when_its_encode_fits(self) -> None:
         """With room for the encode charge the resident repeat overlaps the other lane's job as before."""
@@ -209,7 +224,8 @@ class TestResidentIdleDispatchReleasesImmediately:
         _install_cycle(scheduler, self._card_with_free_mb(9000.0))
         scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
 
-        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+        with patch.object(pricing, "dispatch_staging_charge_mb", return_value=_LARGE_ENCODE_CHARGE_MB):
+            assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
         scheduler.unload_models_from_vram.assert_not_called()
 
     async def test_resident_dispatch_beside_a_lane_waiting_for_its_grant_is_not_priced(self) -> None:
@@ -219,7 +235,8 @@ class TestResidentIdleDispatchReleasesImmediately:
         _install_cycle(scheduler, self._card_with_free_mb(900.0))
         scheduler.unload_models_from_vram = Mock(return_value=True)  # type: ignore[method-assign]
 
-        assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
+        with patch.object(pricing, "dispatch_staging_charge_mb", return_value=_LARGE_ENCODE_CHARGE_MB):
+            assert scheduler._dispatch_residency_reconciliation_holds(job, target) is False
 
     async def test_resident_dispatch_with_nothing_in_progress_is_not_priced_under_the_lease(self) -> None:
         """A lone resident repeat keeps the no-op admit under the lease, however full the card reads."""

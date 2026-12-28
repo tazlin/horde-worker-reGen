@@ -30,6 +30,7 @@ from horde_worker_regen.process_management.resources.vram_arbiter import (
     _FIRST_PARTY_TEARDOWN_GRACE_SECONDS,
     ActuatorCommandKind,
     LaneRungGrade,
+    VramArbiter,
     VramRequest,
 )
 from horde_worker_regen.process_management.resources.vram_footprints import (
@@ -2213,3 +2214,79 @@ async def test_a_ram_unload_send_revokes_the_holdings_credit_before_ack() -> Non
     waiter.process_reserved_mb = 900
     waiter.note_vram_unload_served()
     assert staged_held_mb(scheduler.snapshot(), job_id, 0) == 900.0
+
+
+async def test_a_grant_after_the_cycle_freeze_is_in_the_refreshed_reservations() -> None:
+    """A sample grant booked after the arbiter's cycle was frozen is priced in the same cycle once refreshed.
+
+    The frozen cycle has the job's encode-only staging charge. The grant replaces that charge with the job's
+    outstanding sampling peak, and a dispatch priced later in the same control-loop iteration has to read the
+    larger figure.
+    """
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0)
+    arbiter = VramArbiter()
+    scheduler.set_vram_arbiter(arbiter)
+    frozen = scheduler.build_vram_arbiter_snapshot()
+    arbiter.begin_cycle(frozen)
+    frozen_state = frozen.device(None)
+    assert frozen_state is not None
+    staged_mb = frozen_state.planned_unmaterialized_mb
+    assert staged_mb > 0.0
+    _report_encode_boundary(waiter, job)
+
+    assert scheduler.clearance_admit_process(0) is True
+
+    stale_state = arbiter._cycle.device(None)  # type: ignore[union-attr]
+    assert stale_state is not None and stale_state.planned_unmaterialized_mb == staged_mb
+
+    scheduler.refresh_vram_arbiter_reservations()
+
+    refreshed_state = arbiter._cycle.device(None)  # type: ignore[union-attr]
+    assert refreshed_state is not None
+    assert refreshed_state.planned_unmaterialized_mb == scheduler._outstanding_planned_vram_mb(None)  # type: ignore[attr-defined]
+    assert refreshed_state.planned_unmaterialized_mb > staged_mb
+    assert refreshed_state.device_free_mb == frozen_state.device_free_mb
+    assert refreshed_state.committed_vram_mb == frozen_state.committed_vram_mb
+
+
+async def test_reading_one_card_keeps_the_dispatch_bookings_of_the_other_card() -> None:
+    """On a two-card host each card's outstanding reservations survive a reading of the other card.
+
+    The reconcile prunes the whole dispatch flow, so the live units have to be the jobs of every card. The
+    refresh after the clearance step reads every card a second time in one control-loop iteration.
+    """
+    job_tracker = JobTracker()
+    lanes = {
+        0: make_mock_process_info(0, state=HordeProcessState.INFERENCE_STARTING, device_index=0),
+        1: make_mock_process_info(1, state=HordeProcessState.INFERENCE_STARTING, device_index=1),
+    }
+    scheduler = _make_inference_scheduler(
+        process_map=ProcessMap(lanes),
+        job_tracker=job_tracker,
+        card_runtimes=make_test_card_runtimes(device_indices=(0, 1)),
+    )
+    ledger = scheduler._reserve_ledger  # type: ignore[attr-defined]
+    for process_id, lane in lanes.items():
+        job = make_job_pop_response("stable_diffusion")
+        await track_popped_job_async(job_tracker, job)
+        await mark_job_in_progress_async(job_tracker, job)
+        lane.record_inference_ownership(job, attempt_ordinal=1)
+        ledger.set_planned(
+            DISPATCH_ADMISSION_FLOW,
+            str(job.id_),
+            vram_mb=2000.0,
+            target_process_id=process_id,
+            reserved_at_admit_mb=0.0,
+        )
+
+    for _reading in range(2):
+        assert scheduler._outstanding_planned_vram_mb(0) == 2000.0  # type: ignore[attr-defined]
+        assert scheduler._outstanding_planned_vram_mb(1) == 2000.0  # type: ignore[attr-defined]
+
+    arbiter = VramArbiter()
+    scheduler.set_vram_arbiter(arbiter)
+    arbiter.begin_cycle(scheduler.build_vram_arbiter_snapshot())
+    scheduler.refresh_vram_arbiter_reservations()
+    for card in (0, 1):
+        state = arbiter._cycle.device(card)  # type: ignore[union-attr]
+        assert state is not None and state.planned_unmaterialized_mb == 2000.0

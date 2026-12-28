@@ -1871,3 +1871,44 @@ class TestCeilingMeasuredAttempt:
         verdict = arbiter.evaluate(self._head())
         assert "measured load attempt" in verdict.reason
         assert "achievable ceiling" in verdict.reason
+
+
+def test_a_reservation_refresh_replaces_only_the_reservation_terms() -> None:
+    """The refresh changes a card's outstanding reservations and leaves its measured terms as frozen."""
+    arbiter = VramArbiter()
+    frozen = _roomy_state(planned_unmaterialized_mb=500.0)
+    untouched = _roomy_state(planned_unmaterialized_mb=700.0)
+    arbiter.begin_cycle(MeasuredVramSnapshot(devices={0: frozen, 1: untouched}))
+
+    arbiter.refresh_cycle_reservations({0: (6000.0, 250.0)})
+
+    assert arbiter.cycle_device_indices == (0, 1)
+    refreshed = arbiter._cycle.device(0)  # type: ignore[union-attr]
+    assert refreshed is not None
+    assert refreshed.planned_unmaterialized_mb == 6000.0
+    assert refreshed.preload_planned_unmaterialized_mb == 250.0
+    assert refreshed.device_free_mb == frozen.device_free_mb
+    assert refreshed.committed_vram_mb == frozen.committed_vram_mb
+    assert arbiter._cycle.device(1) is untouched  # type: ignore[union-attr]
+
+
+def test_a_candidate_that_fit_the_frozen_reservations_is_held_after_the_refresh() -> None:
+    """A request that fit before a booking made in the same cycle does not fit once the booking is counted."""
+    arbiter = VramArbiter()
+    arbiter.begin_cycle(MeasuredVramSnapshot(devices={0: _roomy_state(device_free_mb=9000.0)}))
+    request = _preload(candidate_delta_mb=4000.0)
+    assert arbiter.evaluate(request).admits
+
+    arbiter.refresh_cycle_reservations({0: (6000.0, 0.0)})
+
+    assert not arbiter.evaluate(request).admits
+
+
+def test_a_reservation_refresh_before_the_first_cycle_does_nothing() -> None:
+    """Without a frozen cycle the refresh leaves the arbiter without one."""
+    arbiter = VramArbiter()
+
+    arbiter.refresh_cycle_reservations({0: (6000.0, 0.0)})
+
+    assert arbiter.has_cycle is False
+    assert arbiter.cycle_device_indices == ()

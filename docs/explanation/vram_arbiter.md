@@ -153,6 +153,10 @@ The arbiter keeps four concerns deliberately separate:
   committed ledger and headroom terms, the reconciler baseline, the orchestrator's in-flight sampling
   peaks). The arbiter performs no NVML read and imports no torch: it is pure decision state in the
   torch-free parent.
+  The clearance controllers run after the snapshot is frozen and book each grant they make. The control
+  loop then replaces the snapshot's reservation terms (`InferenceScheduler.refresh_vram_arbiter_reservations`,
+  `VramArbiter.refresh_cycle_reservations`), so a dispatch priced later in the same iteration counts those
+  grants. The device readings stay as frozen.
 - **Estimation** prices a request's marginal device cost. The caller supplies the priced delta (or a
   stage's static spike figure); an unpriceable candidate is charged nothing, matching the predictive
   gate's admit-on-unknown-cost contract. Where a request prices *sampling* work (the disaggregated
@@ -528,8 +532,11 @@ whole-card analogue of the disaggregated stage dispatch a resident lane never wi
 One resident dispatch is priced. Under the clearance lease the child releases its text encoder before
 every sampling wait and uploads it again for the next job's encode, outside any grant. Beside a running
 sampler on the card that upload lands in the sampler's window, so the dispatch gate prices the encode
-charge (`build_materialization_request`, `resident_dispatch_prices_encode`). A lone resident repeat, and
-one beside a lane still waiting for its grant, keep the no-op admit.
+charge (`build_materialization_request`, `resident_dispatch_prices_encode`). This applies only to a family
+whose encode is charged above the base staging charge (`pricing.staging_charge_mb(None)`), such as one with
+a 7 GB text encoder. A held dispatch runs its encode after the sampler instead of beside it, and an encode
+of the base size has not been seen to overfill a card, so those dispatches keep the no-op admit. A lone
+resident repeat, and one beside a lane still waiting for its grant, keep it as well.
 
 Two request classes are priced against a narrower overlay, because ordering guarantees they commit VRAM
 before any staged load can. A preload-flow anchor is a load still staged in system RAM whose VRAM claim only
@@ -888,8 +895,8 @@ uncrossed admission point. This gate prices only a genuine materialisation: a di
 resident in VRAM on its target moves nothing, so it is released as a no-op (the identity's
 `candidate_already_resident` admit) rather than priced against a card its resident weights already legitimately
 overshoot. The exception is a resident dispatch under the clearance lease while another lane samples on the
-card. That dispatch uploads its released text encoder again, so it is priced at its staging charge (see the
-resident dispatch paragraph above). The scheduler's dispatch adapter closes the remaining seam with the same `MONOLITHIC_DISPATCH`
+card. That dispatch uploads its released text encoder again, so a family whose encode is charged above the
+base staging charge is priced at its staging charge (see the resident dispatch paragraph above). The scheduler's dispatch adapter closes the remaining seam with the same `MONOLITHIC_DISPATCH`
 identity: before a staged (not yet VRAM-resident) job is dispatched, it prices the job's expected
 materialisation against the card
 (the learned per-signature peak the admission overlay already uses, against the truthful device-free reading
