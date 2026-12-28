@@ -383,7 +383,10 @@ def candidate_weights_resident(snapshot: SchedulingSnapshot, model: str | None, 
     if model is None or process_id is None:
         return False
     slot = snapshot.slots.get(process_id)
-    return slot is not None and model in slot.resident_weight_models
+    if slot is None or slot.device_copy_departing:
+        # An unserved unload is taking the copy off the card, so a dispatch onto the slot uploads the weights again.
+        return False
+    return model in slot.resident_weight_models
 
 
 def active_jobs_on_card(snapshot: SchedulingSnapshot, device_index: int | None) -> tuple[str, ...]:

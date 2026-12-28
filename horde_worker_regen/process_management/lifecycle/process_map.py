@@ -130,6 +130,13 @@ is a live state reported after one of ``TERMINAL_PROCESS_STATES``, which
 :meth:`ProcessMap.on_process_state_change` drops.
 """
 
+_REPORT_REORDER_WINDOW_SECONDS = 30.0
+"""How much older than the held sample a memory report may be and still be read as a reordered report.
+
+A child's interval reporter and its main thread both send reports, so a sample taken earlier can be queued
+later. A report older than the held one by more than this is read as a wall clock that stepped back, and is
+accepted so the lane's figures do not freeze."""
+
 _RETIRED_LAUNCH_TTL_SECONDS = 300.0
 """How long intentionally retired process launches are kept for late IPC-message matching."""
 
@@ -372,6 +379,8 @@ class ProcessMap(dict[int, HordeProcessInfo]):
         # A dead process's device weights go with it, so it can no longer be a retained resident the
         # retention static fit charges or the dispatch path evicts.
         self[process_id].clear_retained_resident()
+        # An ending lane does not serve the unloads still queued on its pipe, and its device memory goes with it.
+        self[process_id].vram_unloads_outstanding = 0
         # An ending lane does not read the pipe again, and a dead one is not selected, so the mark for the unit of
         # work it held is no longer needed.
         self[process_id].clear_utilities_work()
@@ -472,13 +481,22 @@ class ProcessMap(dict[int, HordeProcessInfo]):
             )
         if held_components is not None:
             process_info.held_components = held_components
-        process_info.vram_usage_mb = vram_usage_mb or 0
-        process_info.total_vram_mb = total_vram_mb or 0
-        process_info.process_reserved_mb = process_reserved_mb
-        process_info.process_allocated_mb = process_allocated_mb
-        process_info.process_peak_reserved_mb = process_peak_reserved_mb
-        process_info.process_aimdo_mb = process_aimdo_mb
-        process_info.report_sampled_at = report_sampled_at
+        held_sampled_at = process_info.report_sampled_at
+        reordered = (
+            report_sampled_at is not None
+            and held_sampled_at is not None
+            and 0.0 < held_sampled_at - report_sampled_at <= _REPORT_REORDER_WINDOW_SECONDS
+        )
+        if not reordered:
+            # A sample taken before the held one describes the device as it was, for example before an unload
+            # the held sample already reflects. Its device figures are dropped and the rest of the report stands.
+            process_info.vram_usage_mb = vram_usage_mb or 0
+            process_info.total_vram_mb = total_vram_mb or 0
+            process_info.process_reserved_mb = process_reserved_mb
+            process_info.process_allocated_mb = process_allocated_mb
+            process_info.process_peak_reserved_mb = process_peak_reserved_mb
+            process_info.process_aimdo_mb = process_aimdo_mb
+            process_info.report_sampled_at = report_sampled_at
         process_info.open_fds = open_fds
         process_info.fd_soft_limit = fd_soft_limit
 

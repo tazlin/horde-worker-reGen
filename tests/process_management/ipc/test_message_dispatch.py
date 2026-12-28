@@ -219,6 +219,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=process_map, horde_model_map=hmm)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.INFERENCE_STARTING
@@ -243,6 +244,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher.set_model_load_failure_handler(lambda pid, model: seen.append((pid, model)))
 
         msg = Mock(spec=HordeModelStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.horde_model_name = "Z-Image-Turbo"
@@ -280,6 +282,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher.set_model_load_failure_handler(lambda pid, model: seen.append((pid, model)))
 
         msg = Mock(spec=HordeModelStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.horde_model_name = "Krea2-Turbo_fp8"
@@ -310,6 +313,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}), state=state)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.TORCH_GPU_INCOMPATIBLE
@@ -333,6 +337,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}), state=state)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.ACCELERATOR_UNUSABLE
@@ -356,6 +361,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}), state=state)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.TORCH_BUILD_CPU_ONLY
@@ -388,6 +394,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=process_map, job_tracker=job_tracker)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 3
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.WAITING_FOR_JOB
@@ -422,6 +429,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=process_map, job_tracker=job_tracker)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 3
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.WAITING_FOR_JOB
@@ -442,6 +450,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=process_map)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 3
         msg.process_state = HordeProcessState.WAITING_FOR_JOB
@@ -464,6 +473,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher()
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 99
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.PROCESS_ENDING
@@ -631,6 +641,7 @@ class TestReceiveAndHandleProcessMessages:
         message_dispatcher = _make_dispatcher(process_map=process_map)
 
         msg = Mock(spec=HordeProcessStateChangeMessage)
+        msg.vram_unload_served = False
         msg.process_id = 0
         msg.process_launch_identifier = 0
         msg.process_state = HordeProcessState.PROCESS_ENDING
@@ -1681,6 +1692,7 @@ class TestHostCommitRefusalRequeue:
             (ModelLoadState.FAILED, HordeProcessState.PRELOADING_FAILED, failure_info),
         ):
             msg = Mock(spec=HordeModelStateChangeMessage)
+            msg.vram_unload_served = False
             msg.process_id = 2
             msg.process_launch_identifier = 4
             msg.horde_model_name = self._MODEL
@@ -1982,3 +1994,118 @@ class TestSafetyCpuCheckTimedAtStart:
         """A dry run does not evaluate anything, so it does not have a CPU check to time."""
         kwargs = _safety_spawn_kwargs(avg_safety_cpu_seconds=0.0, dry_run_skip_safety=True)
         assert "measure_cpu_check" not in kwargs
+
+
+def _unload_served_message(*, launch: int) -> HordeProcessStateChangeMessage:
+    """The idle report an inference child sends after serving one VRAM unload."""
+    return HordeProcessStateChangeMessage(
+        process_id=0,
+        process_launch_identifier=launch,
+        process_state=HordeProcessState.WAITING_FOR_JOB,
+        info="Unloaded models from VRAM",
+        vram_unload_served=True,
+    )
+
+
+async def test_a_served_unload_report_retires_one_outstanding_unload() -> None:
+    """The served report is counted even when the lane was already idle, so the state itself does not change."""
+    process_info = make_mock_process_info(0, state=HordeProcessState.WAITING_FOR_JOB)
+    process_info.note_vram_unload_sent()
+    message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
+
+    _enqueue(message_dispatcher, _unload_served_message(launch=process_info.process_launch_identifier))
+    await message_dispatcher.receive_and_handle_process_messages()
+
+    assert process_info.device_copy_departing is False
+
+
+async def test_an_idle_report_without_the_served_flag_keeps_the_unload_outstanding() -> None:
+    """An ordinary idle report sent before the child reached the unload does not restore the credit."""
+    process_info = make_mock_process_info(0, state=HordeProcessState.INFERENCE_STARTING)
+    process_info.note_vram_unload_sent()
+    message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
+
+    _enqueue(
+        message_dispatcher,
+        HordeProcessStateChangeMessage(
+            process_id=0,
+            process_launch_identifier=process_info.process_launch_identifier,
+            process_state=HordeProcessState.WAITING_FOR_JOB,
+            info="idle",
+        ),
+    )
+    await message_dispatcher.receive_and_handle_process_messages()
+
+    assert process_info.device_copy_departing is True
+
+
+def test_an_ending_lane_drops_its_outstanding_unloads() -> None:
+    """A lane that ends does not serve its queued unloads, so the count ends with the launch."""
+    process_info = make_mock_process_info(0)
+    process_info.note_vram_unload_sent()
+    process_map = ProcessMap({0: process_info})
+
+    process_map.on_process_ending(0)
+
+    assert process_info.device_copy_departing is False
+
+
+def test_only_an_inference_lane_counts_a_sent_unload() -> None:
+    """The other process types do not report an unload served, so a count on them would never clear."""
+    process_info = make_mock_process_info(0, process_type=HordeProcessType.POST_PROCESS)
+
+    process_info.note_vram_unload_sent()
+
+    assert process_info.device_copy_departing is False
+
+
+def _vram_report(process_info: HordeProcessInfo, *, sampled_at: float, reserved_mb: int) -> HordeProcessMemoryMessage:
+    """A memory report with an allocator figure sampled at ``sampled_at``."""
+    return HordeProcessMemoryMessage(
+        process_id=process_info.process_id,
+        process_launch_identifier=process_info.process_launch_identifier,
+        info="memory",
+        ram_usage_bytes=1,
+        vram_usage_mb=reserved_mb,
+        vram_total_mb=16000,
+        process_reserved_mb=reserved_mb,
+        sampled_at=sampled_at,
+    )
+
+
+async def test_a_report_sampled_before_the_held_one_does_not_replace_its_device_figures() -> None:
+    """The interval reporter can queue a sample taken before an unload behind the report taken after it.
+
+    Accepted, the older sample would put the freed reservation back on the lane and restore its credit.
+    """
+    process_info = make_mock_process_info(0)
+    message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
+
+    _enqueue_many(
+        message_dispatcher,
+        [
+            _vram_report(process_info, sampled_at=101.0, reserved_mb=900),
+            _vram_report(process_info, sampled_at=100.0, reserved_mb=11000),
+        ],
+    )
+    await message_dispatcher.receive_and_handle_process_messages()
+
+    assert process_info.process_reserved_mb == 900
+    assert process_info.report_sampled_at == 101.0
+
+
+async def test_a_report_far_older_than_the_held_one_is_accepted() -> None:
+    """A wall clock that stepped back must not freeze the lane's device figures at the last sample before it."""
+    process_info = make_mock_process_info(0)
+    message_dispatcher = _make_dispatcher(process_map=ProcessMap({0: process_info}))
+
+    _enqueue_many(
+        message_dispatcher,
+        [
+            _vram_report(process_info, sampled_at=5000.0, reserved_mb=900),
+            _vram_report(process_info, sampled_at=100.0, reserved_mb=11000),
+        ],
+    )
+    await message_dispatcher.receive_and_handle_process_messages()
+
+    assert process_info.process_reserved_mb == 11000

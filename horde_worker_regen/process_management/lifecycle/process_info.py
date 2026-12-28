@@ -396,6 +396,12 @@ class HordeProcessInfo:
     """The scheduler-clock instant the outstanding release was sent, or None; the settle is measured from it."""
     release_cache_refusal_logged: bool
     """Whether the refusal of the outstanding release has been logged, so the line fires once per request."""
+    vram_unloads_outstanding: int
+    """VRAM unloads sent to this launch that its child has not yet reported served.
+
+    While the count is above zero the lane's device copy is leaving and the last allocator report predates
+    the unload, so neither is credited to a candidate. The memory stays charged as occupancy until a report
+    shows it gone."""
 
     batch_amount: int
     """The total amount of batching being run by this process."""
@@ -525,6 +531,7 @@ class HordeProcessInfo:
         self.retention_granted_component_only = False
         self.retained_resident_component_only = False
         self.vram_unload_refused = False
+        self.vram_unloads_outstanding = 0
         self.release_cache_requested_at_reserved_mb = None
         self.release_cache_requested_at = None
         self.release_cache_refusal_logged = False
@@ -822,6 +829,23 @@ class HordeProcessInfo:
         self.retained_resident_since = None
         self.retained_resident_component_only = False
         self.retention_granted_component_only = False
+
+    def note_vram_unload_sent(self) -> None:
+        """Count one VRAM unload delivered to this inference lane's pipe.
+
+        Only an inference child reports an unload served, so the other process types are not counted.
+        """
+        if self.process_type is HordeProcessType.INFERENCE:
+            self.vram_unloads_outstanding += 1
+
+    def note_vram_unload_served(self) -> None:
+        """Retire one outstanding VRAM unload on the child's report that it served the command."""
+        self.vram_unloads_outstanding = max(0, self.vram_unloads_outstanding - 1)
+
+    @property
+    def device_copy_departing(self) -> bool:
+        """Whether a VRAM unload sent to this launch is still unserved, so its device copy earns no credit."""
+        return self.vram_unloads_outstanding > 0
 
     def note_release_cache_requested(self, *, now: float) -> None:
         """Record the reservation and the scheduler-clock instant a just-sent allocator-cache release is graded on."""

@@ -10796,7 +10796,7 @@ async def _top_up_queued(
 
 
 async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
-    *, foreign_mb: float = _CROSS_CARD_FOREIGN_MB
+    *, foreign_mb: float = _CROSS_CARD_FOREIGN_MB, child_unload_leaks_mb: float = 0.0
 ) -> CrossCardRunSupplyRow:
     """Queue a cold Flux head while a Krea2 run holds the large card, and keep Krea2 jobs arriving behind it.
 
@@ -10804,7 +10804,8 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
     the whole row. The large card has one inference lane, holding Krea2 in VRAM, and safety. ``foreign_mb`` of
     another program's memory on the large card puts Flux's candidate above the measured room, so the budget defers
     the head's preload and reclaims Krea2's idle copy. Until the head dispatches, ``_CROSS_CARD_QUEUED_RUN_JOBS``
-    Krea2 jobs are kept queued.
+    Krea2 jobs are kept queued. With ``child_unload_leaks_mb`` the child refuses that reclaim and keeps as much
+    of the copy on the card.
     """
     world = _DispatchWorld(
         card=_CARD_24GB,
@@ -10822,6 +10823,7 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
         extra_model_classes=(_KREA2,),
         footprint_store=_large_card_flux_store(),
         foreign_vram_mb_by_card={1: {1: foreign_mb}},
+        child_unload_leaks_mb=child_unload_leaks_mb,
     )
     lanes = world.inference_lane_ids()
     assert [world.card_of_lane(lane) for lane in lanes] == [0, 1, 0], (
@@ -10880,8 +10882,17 @@ async def drive_run_supply_behind_a_cold_head_on_mixed_cards(
     )
 
 
-async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_it() -> None:
+@pytest.mark.parametrize(
+    "child_unload_leaks_mb",
+    [pytest.param(0.0, id="unload-served"), pytest.param(_KREA2.weights_mb, id="unload-refused")],
+)
+async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_it(
+    child_unload_leaks_mb: float,
+) -> None:
     """A cold head that only one card can seat gets that card while jobs of the model resident there keep arriving.
+
+    The row holds whether the child serves the reclaim of Krea2's idle copy or refuses it. A refused reclaim
+    leaves Krea2 resident on the head's card, so its queued jobs stay cheap to seat there.
 
     The budget defers the Flux head's preload while Krea2 holds the large card, the only card that can seat the
     head. A deferred preload leaves no load in flight, so no card counts as the head's own. After the first deferral,
@@ -10889,9 +10900,12 @@ async def test_mixed_cards_a_cold_heads_only_card_is_not_given_to_jobs_passing_i
     first step within its anti-starvation age plus one handover. The small card cannot seat the head, so SD 1.5 jobs
     keep passing the head onto it for the whole row.
     """
-    row = await drive_run_supply_behind_a_cold_head_on_mixed_cards()
+    row = await drive_run_supply_behind_a_cold_head_on_mixed_cards(child_unload_leaks_mb=child_unload_leaks_mb)
     world = row.world
     context = "Krea2 supply behind a cold Flux head on mixed cards"
+    assert bool(world.unload_leaks) == (child_unload_leaks_mb > 0.0), (
+        f"{context}: precondition: the child must refuse the reclaim only in the refused row. {world.state_dump()}"
+    )
     head_id = str(row.head.id_)
 
     eligible_cards = world.scheduler._card_eligibility(row.head).eligible_card_indices
@@ -10964,20 +10978,52 @@ async def test_defect_reinjection_a_cross_card_seat_on_the_cold_heads_card_starv
 ) -> None:
     """With only the cards where a load is in flight excluded, jobs passing the cold head keep taking its only card.
 
-    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The row asserts that the budget
-    deferred the head's preload and that the head never dispatched.
+    The defect is reinjected only in ``_cards_a_cold_head_waits_for``. The child refuses the reclaim of Krea2's
+    idle copy, so Krea2 stays resident on the head's card and each of its queued jobs is admitted as a dispatch
+    that uploads nothing. The row asserts that the budget deferred the head's preload, that the refusal
+    happened, and that the head never dispatched. With a served reclaim the copy leaves the card, the queued
+    Krea2 jobs are priced as fresh uploads, and head protection holds them without this exclusion.
     """
     monkeypatch.setattr(
         InferenceScheduler,
         "_cards_a_cold_head_waits_for",
         lambda self, head_job: self._cards_loading_model(head_job),
     )
+    row = await drive_run_supply_behind_a_cold_head_on_mixed_cards(child_unload_leaks_mb=_KREA2.weights_mb)
+    world = row.world
+
+    assert row.first_deferral_at is not None, (
+        f"precondition: the budget must defer the Flux head's preload. {world.state_dump()}"
+    )
+    assert world.unload_leaks, f"precondition: the child must refuse the reclaim. {world.state_dump()}"
+    assert world.dispatch_tick(row.head) is None, (
+        f"the Flux head must never dispatch while Krea2 jobs are seated on its only card. {world.state_dump()}"
+    )
+
+
+async def test_defect_reinjection_a_departing_copy_credited_as_resident_starves_the_cold_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job credited with a copy its lane was just told to unload is admitted as a dispatch that uploads nothing.
+
+    Two defects are reinjected: the cross-card exclusion in ``_cards_a_cold_head_waits_for``, which lets a
+    Krea2 job be offered the head's card, and the resident credit on a departing copy
+    (``HordeProcessInfo.device_copy_departing`` always false). The reclaim is served. Each Krea2 job is then
+    dispatched in the pass that unloaded its lane, pays a whole upload, and the head never dispatches.
+    """
+    monkeypatch.setattr(
+        InferenceScheduler,
+        "_cards_a_cold_head_waits_for",
+        lambda self, head_job: self._cards_loading_model(head_job),
+    )
+    monkeypatch.setattr(HordeProcessInfo, "device_copy_departing", property(lambda self: False))
     row = await drive_run_supply_behind_a_cold_head_on_mixed_cards()
     world = row.world
 
     assert row.first_deferral_at is not None, (
         f"precondition: the budget must defer the Flux head's preload. {world.state_dump()}"
     )
+    assert not world.unload_leaks, f"precondition: the child must serve the reclaim. {world.state_dump()}"
     assert world.dispatch_tick(row.head) is None, (
-        f"the Flux head must never dispatch while Krea2 jobs are seated on its only card. {world.state_dump()}"
+        f"the Flux head must never dispatch while Krea2 jobs are credited with a departing copy. {world.state_dump()}"
     )

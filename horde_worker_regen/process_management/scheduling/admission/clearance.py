@@ -285,8 +285,11 @@ def _staged_peak_and_holdings_mb(
     peak_mb = staged_sampling_peak_mb(snapshot, job_id, process_id)
     if peak_mb is None:
         return None
-    reported_mb = snapshot.slots[process_id].reserved_mb
-    if reported_mb is None:
+    slot = snapshot.slots[process_id]
+    reported_mb = slot.reserved_mb
+    if reported_mb is None or slot.device_copy_departing:
+        # A report that predates an unserved unload describes memory the child is about to free, so none of it
+        # is the job's. The next report after the unload is served restores the credit.
         return peak_mb, 0.0
     own_holdings_mb = max(0.0, float(reported_mb) - _other_models_weights_mb(snapshot, process_id, job.model))
     return peak_mb, min(peak_mb, own_holdings_mb)

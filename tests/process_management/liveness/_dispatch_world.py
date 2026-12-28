@@ -1495,6 +1495,8 @@ class _DispatchWorld:
         are still in the child's RAM cache and land at clearance. Subsumed by the job's full peak the moment
         the weights are committed, so it comes off the card in the same step that charges them."""
         self._pipe_messages_read: dict[int, int] = {}
+        self._unloads_awaiting_release: dict[int, int] = {}
+        """VRAM unloads each lane's child has read and will report served when the flagged release lands."""
         """Per process, how many of the messages sent down its pipe the world's child has already received."""
         self.pipe_unload_releases: list[tuple[int, int, str | None, float]] = []
         """Every device release an unload carried only on the pipe caused, as (tick, lane, model, MB freed).
@@ -3280,8 +3282,25 @@ class _DispatchWorld:
                 continue
             if message.control_flag == HordeControlFlag.RELEASE_ALLOCATOR_CACHE:
                 self._release_component_device_weights(lane)
-            elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM and not unload_flagged:
-                self._free_device_weights(lane)
+            elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
+                self._serve_or_queue_unload(lane, unload_flagged=unload_flagged)
+
+    def _serve_or_queue_unload(self, lane: HordeProcessInfo, *, unload_flagged: bool) -> None:
+        """Report one read VRAM unload served, now or when the flagged release lands.
+
+        The child reports every unload command served, whatever the unload freed. A pipe-only unload frees and
+        reports at once. A flagged unload reports with the release the flag's path books. A flagged lane with no
+        release to come (its unload already served, or its release leaked) reports at once, as a child with
+        nothing more to free does.
+        """
+        lane_id = lane.process_id
+        if not unload_flagged:
+            self._free_device_weights(lane)
+            lane.note_vram_unload_served()
+        elif lane_id in self._unload_served or lane_id in self._unload_leaked:
+            lane.note_vram_unload_served()
+        else:
+            self._unloads_awaiting_release[lane_id] = self._unloads_awaiting_release.get(lane_id, 0) + 1
 
     def _release_component_device_weights(self, lane: HordeProcessInfo) -> None:
         """Return the device share of ``lane``'s cached components to the card, as the child's cache release does.
@@ -3346,6 +3365,9 @@ class _DispatchWorld:
         """
         self._unload_due_at.pop(lane.process_id, None)
         self.unload_releases.append((self.tick, lane.process_id))
+        # One release lands every unload the child has read, and the child reports each of them served.
+        for _ in range(self._unloads_awaiting_release.pop(lane.process_id, 0)):
+            lane.note_vram_unload_served()
         name = lane.loaded_horde_model_name
         if self._leak_unloaded_lane(lane):
             return

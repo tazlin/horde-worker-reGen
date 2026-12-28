@@ -2079,3 +2079,113 @@ def test_the_manager_passes_the_stage_admission_only_under_two_phase(two_phase: 
         assert stage_admit_fn == manager._inference_scheduler.clearance_stage_admit_process
     else:
         assert stage_admit_fn is None
+
+
+async def test_unload_send_revokes_resident_credit_before_ack() -> None:
+    """A staged job is not credited with its slot's report while an unload sent to the slot is unserved.
+
+    The slot retained another model, and its last report still shows that model's reservation. The eviction
+    sent ahead of the job frees that memory, so crediting the report to the job would price an upload of its
+    whole need as almost nothing. The report still counts as occupancy. The credit returns when the child
+    reports the unload served, by which point its post-unload report has replaced the old one.
+    """
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
+    job_id = str(job.id_)
+    peak_mb = staged_sampling_peak_mb(scheduler.snapshot(), job_id, 0)
+    assert peak_mb is not None
+    waiter.retained_resident_model = _OTHER_MODEL
+    waiter.process_reserved_mb = int(peak_mb)
+
+    assert scheduler.evict_retained_resident_for_model_change(waiter, _JOB_MODEL)
+
+    snapshot = scheduler.snapshot()
+    assert staged_held_mb(snapshot, job_id, 0) == 0.0
+    assert staged_materialization_delta_mb(snapshot, job_id, 0) == peak_mb
+    assert snapshot.slots[0].reserved_mb == int(peak_mb), "the departing memory is still occupancy"
+    assert _staged_request(scheduler, waiter).candidate_held_mb == 0.0
+
+    waiter.process_reserved_mb = 900
+    waiter.note_vram_unload_served()
+    assert staged_held_mb(scheduler.snapshot(), job_id, 0) == 900.0
+
+
+async def test_unload_send_revokes_the_resident_bypass_before_ack() -> None:
+    """A model the map still shows in VRAM is not treated as resident while an unload sent to its slot is unserved.
+
+    The map changes only on the child's report, so between the send and that report it would credit the weights
+    and let the arbiter admit the dispatch as one that uploads nothing.
+    """
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
+    waiter.retained_resident_model = _JOB_MODEL
+    assert pricing.candidate_weights_resident(scheduler.snapshot(), _JOB_MODEL, 0)
+    credited_mb = scheduler._measured_admission_candidate_delta_mb(  # type: ignore[attr-defined]
+        job, _JOB_BASELINE, process_id=0, disaggregated=False
+    )
+
+    waiter.note_vram_unload_sent()
+
+    snapshot = scheduler.snapshot()
+    assert _JOB_MODEL in snapshot.slots[0].resident_weight_models, "occupancy readers still count the copy"
+    assert not pricing.candidate_weights_resident(snapshot, _JOB_MODEL, 0)
+    uncredited_mb = scheduler._measured_admission_candidate_delta_mb(  # type: ignore[attr-defined]
+        job, _JOB_BASELINE, process_id=0, disaggregated=False
+    )
+    assert credited_mb is not None and uncredited_mb is not None and uncredited_mb > credited_mb
+    assert _staged_request(scheduler, waiter).candidate_already_resident is False
+
+    waiter.note_vram_unload_served()
+    assert pricing.candidate_weights_resident(scheduler.snapshot(), _JOB_MODEL, 0)
+
+
+async def test_a_failed_unload_send_leaves_the_credit_standing() -> None:
+    """An unload that did not reach the pipe frees nothing, so the slot's report keeps its credit."""
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
+    waiter.retained_resident_model = _OTHER_MODEL
+    waiter.process_reserved_mb = 20000
+    waiter.pipe_connection.send.side_effect = Exception("mock send failure")
+
+    assert not scheduler.evict_retained_resident_for_model_change(waiter, _JOB_MODEL)
+
+    assert waiter.device_copy_departing is False
+    assert staged_held_mb(scheduler.snapshot(), str(job.id_), 0) > 0.0
+
+
+async def test_each_unload_sent_needs_its_served_report() -> None:
+    """Two unloads queued on one pipe keep the credit revoked until the child has served both."""
+    _scheduler, _job, waiter = await _staged_waiter(device_free_mb=24000.0)
+    waiter.note_vram_unload_sent()
+    waiter.note_vram_unload_sent()
+
+    waiter.note_vram_unload_served()
+    assert waiter.device_copy_departing is True
+    waiter.note_vram_unload_served()
+    assert waiter.device_copy_departing is False
+    waiter.note_vram_unload_served()
+    assert waiter.vram_unloads_outstanding == 0
+
+
+async def test_an_early_grant_books_the_whole_need_while_an_unload_is_unserved() -> None:
+    """A grant issued before the encode boundary does not net its booking against a report an unload is freeing.
+
+    The lane retained another model, so its lowest report since dispatch is that model's reservation. Netted
+    against it the sampling charge would be zero, and a competing admission would be offered the room the
+    sample is about to take.
+    """
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
+    job_id = str(job.id_)
+    staging_mb = pricing.staging_charge_mb(_JOB_BASELINE)
+    peak_mb = staged_sampling_peak_mb(scheduler.snapshot(), job_id, 0)
+    assert peak_mb is not None
+    retained_mb = int(peak_mb) + 5000
+    waiter.retained_resident_model = _OTHER_MODEL
+    waiter.process_reserved_mb = retained_mb
+    assert scheduler.evict_retained_resident_for_model_change(waiter, _JOB_MODEL)
+    scheduler._record_dispatch_reservation(job, waiter, baseline=None, staging_only=True)  # type: ignore[attr-defined]
+    _observe(scheduler, float(retained_mb))
+    encode_charge_mb = _dispatch_charge_mb(scheduler, job_id, {0: float(retained_mb)})
+
+    assert scheduler.clearance_admit_process(0) is True
+
+    assert _dispatch_charge_mb(scheduler, job_id, {0: float(retained_mb)}) == pytest.approx(
+        encode_charge_mb + peak_mb
+    ), f"the sampling charge must be held whole beside the {staging_mb:.0f} MB encode charge"

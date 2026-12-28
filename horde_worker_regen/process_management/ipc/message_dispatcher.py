@@ -1633,6 +1633,12 @@ class MessageDispatcher:
 
     def _handle_process_state_change(self, message: HordeProcessStateChangeMessage) -> None:
         """Handle a process state change message."""
+        reporting = self._process_map[message.process_id]
+        if message.vram_unload_served and message.process_launch_identifier == reporting.process_launch_identifier:
+            # Retired before the same-state return below: an idle lane serves an unload without changing state.
+            # A report from an earlier launch is ignored, because the count belongs to the launch it was sent to.
+            reporting.note_vram_unload_served()
+
         if self._process_map[message.process_id].last_process_state == message.process_state:
             # No transition to apply, but the report is still evidence the child is alive. A child that
             # re-sends its current state (a boot progress beat, where no heartbeat is legal yet) must not be

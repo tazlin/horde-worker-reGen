@@ -1739,11 +1739,13 @@ class HordeInferenceProcess(HordeProcess):
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info=("Models remain in VRAM after an unload" if unload_refused else "Unloaded models from VRAM"),
+                vram_unload_served=True,
             )
         else:
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info="No models to unload from VRAM",
+                vram_unload_served=True,
             )
 
     def report_retained_weights_evicted(self) -> None:

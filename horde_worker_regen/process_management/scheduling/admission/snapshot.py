@@ -121,6 +121,9 @@ class SlotSnapshot:
     remaining_sampling_seconds: float | None = None
     """Seconds left in the slot's denoise loop, extrapolated from its step heartbeat, or None while the slot
     is not sampling or its rate cannot yet be trusted (before its second step and a minimum share of its steps)."""
+    device_copy_departing: bool = False
+    """Whether a VRAM unload sent to the slot is still unserved. ``resident_weight_models`` and ``reserved_mb``
+    then describe memory that is leaving: they still count as occupancy, and they do not credit a candidate."""
 
 
 @dataclass(frozen=True)
@@ -506,6 +509,7 @@ def snapshot_slot(
         staged_short_of_sampling=process_info.is_staged_short_of_sampling(),
         clearance_wait_entered=process_info.is_waiting_on_clearance(),
         remaining_sampling_seconds=remaining_sampling_seconds,
+        device_copy_departing=process_info.device_copy_departing,
     )
 
 

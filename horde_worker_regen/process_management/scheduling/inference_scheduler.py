@@ -6199,7 +6199,9 @@ class InferenceScheduler:
             device_index=target.device_index if target is not None else None,
         )
         resident_credit_mb = 0.0
-        if self._candidate_weights_resident_on_process(job.model, process_id):
+        # An unserved unload is taking the target's copy off the card, so the dispatch uploads the weights again.
+        copy_departing = target is not None and target.device_copy_departing
+        if not copy_departing and self._candidate_weights_resident_on_process(job.model, process_id):
             resident_credit_mb = predict_job_weight_mb(job, baseline) or 0.0
         return max(0.0, gross_mb - resident_credit_mb)
 
@@ -9925,6 +9927,10 @@ class InferenceScheduler:
         encode charge does not consume it, and neither does the encoder's release. A second grant for the job
         before the boundary (a sample grant after a stage grant) replaces the first grant's charge and keeps the
         same pre-encode report. A job without a dispatch booking is booked the grant's whole need.
+
+        While an unload sent to the lane is unserved, the lowest report since dispatch still shows the memory
+        the unload frees. The window's charge is then the grant's whole need and stays so until the boundary
+        report, which the child samples after the unload.
         """
         assert job.id_ is not None
         job_id = str(job.id_)
@@ -9935,7 +9941,11 @@ class InferenceScheduler:
             pre_encode_reserved_mb = previous.pre_encode_reserved_mb
         else:
             encode_outstanding_mb = outstanding_mb
-            pre_encode_reserved_mb = self._reserve_ledger.planned_growth_baseline_mb(DISPATCH_ADMISSION_FLOW, job_id)
+            pre_encode_reserved_mb = (
+                None
+                if process_info.device_copy_departing
+                else self._reserve_ledger.planned_growth_baseline_mb(DISPATCH_ADMISSION_FLOW, job_id)
+            )
         floor_mb = booking.booking_mb_at(pre_encode_reserved_mb)
         self._book_dispatch_reservation(
             job,
@@ -10730,6 +10740,7 @@ class InferenceScheduler:
         )
         if not process_info.safe_send_message(message):
             return False
+        process_info.note_vram_unload_sent()
         process_info.clear_job_references()
         self._retention.note_evicted_unused(process_info)
         process_info.clear_retained_resident()
@@ -13700,6 +13711,7 @@ class InferenceScheduler:
             ),
         ):
             return False
+        process_info.note_vram_unload_sent()
         self._retention.note_evicted_unused(process_info)
         process_info.clear_retained_resident()
         self._record_churn("vram_eviction")
@@ -15886,6 +15898,7 @@ class InferenceScheduler:
             model_entry is not None
             and model_entry.horde_model_load_state is ModelLoadState.LOADED_IN_VRAM
             and model_entry.process_id == process_with_model.process_id
+            and not process_with_model.device_copy_departing
         )
 
         if bridge_data.unload_models_from_vram_often:
@@ -16258,14 +16271,14 @@ class InferenceScheduler:
             else:
                 if process_info.last_control_flag != HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
                     logger.debug(f"Unloading all models from VRAM on process {process_info.process_id}")
-                    if (
-                        not process_info.safe_send_message(
-                            HordeControlMessage(
-                                control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_VRAM,
-                            ),
-                        )
-                        and not self._state.shutting_down
-                    ):
+                    unload_sent = process_info.safe_send_message(
+                        HordeControlMessage(
+                            control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_VRAM,
+                        ),
+                    )
+                    if unload_sent:
+                        process_info.note_vram_unload_sent()
+                    elif not self._state.shutting_down:
                         logger.warning(
                             f"Failed to send UNLOAD_MODELS_FROM_VRAM to process {process_info.process_id}. ",
                             "This may indicate the process is unresponsive or has already exited. "
@@ -16285,12 +16298,13 @@ class InferenceScheduler:
         if model is None:
             return
         logger.info(f"Unloading model {model} from VRAM on process {process_info.process_id}")
-        process_info.safe_send_message(
+        if process_info.safe_send_message(
             HordeControlModelMessage(
                 control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_VRAM,
                 horde_model_name=model,
             ),
-        )
+        ):
+            process_info.note_vram_unload_sent()
         process_info.clear_job_references()
         self._retention.note_evicted_unused(process_info)
         process_info.clear_retained_resident()

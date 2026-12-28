@@ -454,6 +454,8 @@ class HordeProcess(abc.ABC):
         process_state: HordeProcessState,
         info: str,
         time_elapsed: float | None = None,
+        *,
+        vram_unload_served: bool = False,
     ) -> None:
         """Send a process state change message to the main process.
 
@@ -462,6 +464,7 @@ class HordeProcess(abc.ABC):
             info (str): Information about the process.
             time_elapsed (float | None, optional): The time elapsed during the last operation, if applicable. \
                 Defaults to None.
+            vram_unload_served (bool, optional): Whether this report ends one served VRAM unload command.
 
         """
         message = HordeProcessStateChangeMessage(
@@ -471,6 +474,7 @@ class HordeProcess(abc.ABC):
             reported_os_pid=os.getpid(),
             info=info,
             time_elapsed=time_elapsed,
+            vram_unload_served=vram_unload_served,
         )
         self.process_message_queue.put(message)
         self._last_sent_process_state = process_state

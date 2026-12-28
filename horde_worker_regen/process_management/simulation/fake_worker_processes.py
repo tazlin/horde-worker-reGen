@@ -842,9 +842,13 @@ class FakeInferenceProcess(HordeProcess):
                     horde_model_name=self._active_model_name,
                     horde_model_state=ModelLoadState.LOADED_IN_RAM,
                 )
+            else:
+                # The real child reports memory after every unload, model or not, ahead of the served report.
+                self.send_memory_report_message(include_vram=True)
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info="Unloaded models from VRAM",
+                vram_unload_served=True,
             )
         elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM:
             if self._sim_vram_ledger is not None:
