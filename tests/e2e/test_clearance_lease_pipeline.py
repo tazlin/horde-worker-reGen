@@ -4,13 +4,15 @@ The real process manager, scheduler and clearance controller run against fake ch
 same lease handshake the real child does: stage, report primed, wait for the parent's grant, release when
 the sampling window closes. That makes the parent's grant accounting observable end to end, which is what
 this pins: every sample stage a pinned sampler runs is a window the parent granted, none is entered
-unpriced, and the tail-overlap handoff fires at least once so the pipeline's next window opens before the
-current one closes.
+unpriced, and the successor's weights reach the card before the current window closes. Two mechanisms can
+provide that overlap. Two-phase clearance stages the successor's weights beside the running sampler, and
+without it the tail-overlap handoff opens the successor's window inside the outgoing sampler's tail. The
+stage pass replaces the handoff, so each row asserts the one its configuration selects.
 
 The workload alternates two models across two pinned samplers. Each sampler then serves a same-model streak
-of its own (the retention and resident-credit path), while the other sampler supplies the staged waiter the
-handoff needs: a single-model queue pins every job to one sampler, so no second child is ever staged and the
-handoff has nothing to hand to.
+of its own (the retention and resident-credit path), while the other sampler supplies the waiter either
+overlap needs: a single-model queue pins every job to one sampler, so no second child is ever waiting and
+there is nobody to stage or hand off to.
 """
 
 from __future__ import annotations
@@ -70,8 +72,12 @@ def _sample_stage_count(result: HarnessResult) -> int:
 
 
 @pytest.mark.e2e
-async def test_disaggregated_streak_grants_every_sampling_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every sample stage runs inside a granted window, none unpriced, with the handoff firing and no stall."""
+@pytest.mark.parametrize("two_phase", [True, False], ids=["staged_ahead", "tail_overlap_handoff"])
+async def test_disaggregated_streak_grants_every_sampling_window(
+    monkeypatch: pytest.MonkeyPatch,
+    two_phase: bool,
+) -> None:
+    """Every sample stage runs inside a granted window, none unpriced, with the overlap firing and no stall."""
     managers: list[HordeWorkerProcessManager] = []
     build_manager = harness_module.build_harness_process_manager
 
@@ -106,6 +112,7 @@ async def test_disaggregated_streak_grants_every_sampling_window(monkeypatch: py
                 "gpu_sampling_lease_enabled": True,
                 "gpu_sampling_lease_slots": 1,
                 "gpu_sampling_lease_tail_overlap": True,
+                "gpu_sampling_lease_two_phase": two_phase,
                 "enable_vram_budget": True,
                 "vram_reserve_mb": 2048,
                 "ram_reserve_mb": 4096,
@@ -133,15 +140,21 @@ async def test_disaggregated_streak_grants_every_sampling_window(monkeypatch: py
     unpriced = sum(controller.unpriced_sampling_windows for controller in controllers.values())
     grants = sum(controller.grants_issued for controller in controllers.values())
     handoffs = sum(controller.tail_overlap_grant_count for controller in controllers.values())
+    stage_grants = sum(controller.stage_grants_issued for controller in controllers.values())
 
     # Grants track sampling windows: a sampler that entered a denoise loop the parent had not granted is
     # exactly the unpriced window the controller flags, and a stage-per-grant shortfall is the same failure
     # seen from the other side.
     assert unpriced == 0, f"{unpriced} sampling window(s) ran unpriced"
     assert grants >= sample_stages, f"{grants} grant(s) for {sample_stages} sample stage(s)"
-    # The handoff is the pipeline's overlap: without it the next window opens only after the current one
-    # closes, which is the inter-job GPU stall the lease exists to remove.
-    assert handoffs >= 1, "the tail-overlap handoff never fired across the streak"
+    # Without an overlap the successor's weights start loading only after the current window closes, which is
+    # the inter-job GPU stall the lease exists to remove.
+    if two_phase:
+        assert stage_grants >= 1, "no successor was staged beside a running sampler across the streak"
+        assert handoffs == 0, f"the stage pass replaces the handoff, yet {handoffs} handoff(s) fired"
+    else:
+        assert handoffs >= 1, "the tail-overlap handoff never fired across the streak"
+        assert stage_grants == 0, f"{stage_grants} stage grant(s) issued with two-phase clearance off"
 
 
 @pytest.mark.e2e

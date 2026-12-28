@@ -3,6 +3,7 @@
 import contextlib
 import mmap
 import multiprocessing
+import os
 import sys
 import tempfile
 import time
@@ -331,6 +332,10 @@ def _write_checkpoint_file(path: Path, size_bytes: int) -> None:
     with path.open("wb") as checkpoint_file:
         for _ in range(size_bytes // len(chunk)):
             checkpoint_file.write(chunk)
+        # Linux reports a mapped page that still awaits writeback as private dirty, which a checkpoint on disk
+        # never is.
+        checkpoint_file.flush()
+        os.fsync(checkpoint_file.fileno())
 
 
 @contextlib.contextmanager

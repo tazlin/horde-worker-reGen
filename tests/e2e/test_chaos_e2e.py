@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from horde_worker_regen.harness import HarnessConfig, run_harness_async
+from horde_worker_regen.process_management.lifecycle.recovery_supervisor import RecoverySupervisor
 from horde_worker_regen.process_management.simulation._canned_scenarios import make_simple_scenario
 from horde_worker_regen.process_management.simulation.fault_injection import FaultProfile
 
@@ -40,9 +41,11 @@ _HANG_DETECT_TIMEOUT_SECONDS = 45.0 * _SPAWN_SLOWDOWN
 
 # A deterministic crash-on-start is only recoverable by the save-our-ship escalation: the crash-loop
 # breaker must quarantine the pool (several process re-spawns), the supervisor attempts a soft reset,
-# then gives up and reaches its terminal rung. Each step is bounded by real process-spawn cost (notably
-# slow on Windows), so this allows generous headroom rather than a tight wedge bound.
-_SAVE_OUR_SHIP_TIMEOUT_SECONDS = 60.0 * _SPAWN_SLOWDOWN
+# then gives up and reaches its terminal rung. A quarantined pool never becomes ready, so the escalation
+# waits out every timer on the supervisor's never-ready path, and the supervisor states that total. The
+# re-spawns after a soft reset run inside those timers. The spawn term covers what runs before the wedge
+# opens: the pool start and the crashed boots that earn the first quarantine.
+_SAVE_OUR_SHIP_TIMEOUT_SECONDS = RecoverySupervisor().unready_pool_terminal_seconds + 30.0 * _SPAWN_SLOWDOWN
 
 
 # Every scenario spawns real OS child processes through the harness, so the module is opt-in via -m slow.

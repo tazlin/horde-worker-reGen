@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from loguru import logger
 
 from horde_worker_regen.process_management.lifecycle.recovery_supervisor import RecoveryAction, RecoverySupervisor
@@ -245,6 +246,37 @@ def test_pool_never_ready_bounded_escalation() -> None:
     assert RecoveryAction.SOFT_RESET in actions
     assert actions.count(RecoveryAction.GIVE_UP) == 2  # one job-faulting give-up, then the terminal one
     assert terminal_seen_at is not None  # a defined terminal outcome, not an infinite silent spin
+
+
+@pytest.mark.parametrize(
+    ("max_soft_resets", "max_give_up_cycles"),
+    [(1, 2), (2, 3), (0, 2)],
+)
+def test_unready_pool_terminal_seconds_is_when_the_terminal_give_up_lands(
+    max_soft_resets: int,
+    max_give_up_cycles: int,
+) -> None:
+    """The stated duration of the never-ready path is the time at which ``evaluate`` turns terminal.
+
+    The default timers are used, since a budget derived from the property is derived from those.
+    """
+    clock = _FakeClock()
+    supervisor = RecoverySupervisor(
+        clock=clock,
+        max_soft_resets=max_soft_resets,
+        max_give_up_cycles=max_give_up_cycles,
+    )
+
+    terminal_seen_at: float | None = None
+    # Half-second ticks divide every default timer exactly, so the comparison below involves no rounding.
+    while clock.now <= 2 * supervisor.unready_pool_terminal_seconds:
+        action = supervisor.evaluate(is_wedged=True, pool_ready=False)
+        if action is RecoveryAction.GIVE_UP and supervisor.give_up_is_terminal:
+            terminal_seen_at = clock.now
+            break
+        clock.advance(0.5)
+
+    assert terminal_seen_at == supervisor.unready_pool_terminal_seconds
 
 
 def test_continuation_then_terminal_over_ready_pool() -> None:

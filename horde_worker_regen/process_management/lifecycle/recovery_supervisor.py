@@ -256,6 +256,26 @@ class RecoverySupervisor:
         """
         return self._give_up_is_terminal
 
+    @property
+    def unready_pool_terminal_seconds(self) -> float:
+        """Seconds from a wedge opening to the terminal give-up when the pool never becomes ready.
+
+        The sum of the timers :meth:`evaluate` waits out on that path, with no live boot holding a rung. Each
+        cycle spends its soft resets, then waits the boot allowance and the ready grace before its give-up. The
+        second give-up is the terminal one, and its cycle begins with the give-up cool-down. A live boot, a
+        constructive remedy or a deferral can only lengthen the path, so this is its floor. It is infinite when
+        no continuation cycle is permitted, since a single give-up is never terminal.
+        """
+        if self._max_give_up_cycles < 2:
+            return math.inf
+        ready_wait = self._boot_allowance_seconds + self._pool_ready_grace_seconds
+        later_resets = max(0, self._max_soft_resets - 1) * self._reset_interval_seconds
+        first_cycle = (self._wedge_grace_seconds if self._max_soft_resets else 0.0) + later_resets + ready_wait
+        continuation = (
+            self._give_up_cooldown_seconds + self._max_soft_resets * self._reset_interval_seconds + ready_wait
+        )
+        return first_cycle + continuation
+
     def _close_episode(self) -> None:
         """Reset all episode state after a sustained recovery."""
         self._episode_start = None
