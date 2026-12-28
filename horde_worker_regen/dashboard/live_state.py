@@ -500,6 +500,8 @@ def contribution_summary(
     snapshot: WorkerStateSnapshot | None,
     report: health.HealthReport,
     can_open: Callable[[Page], bool],
+    *,
+    pause_reason: str = "",
 ) -> dict[str, object]:
     """Project the volunteer-facing totals, downloads and next step from the snapshot and the health report.
 
@@ -508,8 +510,9 @@ def contribution_summary(
         report: The health report derived from that state.
         can_open: Whether this dashboard may open a page for the attached host. The next step is left out
             when its page cannot be opened.
+        pause_reason: The host's reasons for an automatic local pause it owns.
     """
-    status = health.home_status(report, snapshot)
+    status = health.home_status(report, snapshot, pause_reason=pause_reason)
     step = _HOME_LINKS[status.help_topic] if status.help_topic else None
     result: dict[str, object] = {
         "headline": status.headline,

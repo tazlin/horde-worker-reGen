@@ -901,8 +901,8 @@ def test_the_feed_says_who_held_the_requests_back_and_when_they_returned() -> No
     assert list(home._ticker) == [
         "The horde is holding requests back (maintenance)",
         "Requests are flowing again",
-        "Paused on this computer, so no new requests are being taken",
-        "Resumed on this computer, and requests are flowing again",
+        "Worker paused, so no new requests are being taken",
+        "Worker resumed and can take new requests",
         "Backing off from the horde after errors",
         "Back to normal polling",
     ]

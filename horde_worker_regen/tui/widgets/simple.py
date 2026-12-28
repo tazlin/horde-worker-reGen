@@ -72,7 +72,7 @@ _WORKING_FRAMES_ASCII = ("|", "/", "-", "\\")
 
 _DOWNLOAD_PHASE_DETAIL: dict[DownloadPhase, str] = {
     DownloadPhase.INITIALIZING: "Looking up which models are available.",
-    DownloadPhase.SCANNING: "Checking which models are already on this computer.",
+    DownloadPhase.SCANNING: "Checking which models are already on the worker computer.",
     DownloadPhase.DOWNLOADING: "Downloading the models needed to contribute.",
     DownloadPhase.PAUSED: "Model downloads are paused.",
     DownloadPhase.ERROR: "A model download could not be completed.",
@@ -266,11 +266,11 @@ def event_sentence(event: WorkerEvent) -> str | None:
             # A horde-side hold is refused per flow and carries that flow; the operator's own pause is
             # worker-wide and carries none, and must not be reported as the horde's doing.
             if event.workload is None:
-                return "Paused on this computer, so no new requests are being taken"
+                return "Worker paused, so no new requests are being taken"
             return "The horde is holding requests back (maintenance)"
         case WorkerEventKind.MAINTENANCE_OFF:
             if event.workload is None:
-                return "Resumed on this computer, and requests are flowing again"
+                return "Worker resumed and can take new requests"
             return "Requests are flowing again"
         case WorkerEventKind.POP_BACKOFF_ENTERED:
             return "Backing off from the horde after errors"
@@ -833,7 +833,7 @@ class SimpleHomeView(VerticalScroll):
                 Text.assemble(
                     ("Set this worker up\n", "bold"),
                     (
-                        "This computer needs an AI Horde API key, a worker name, and models on disk "
+                        "The worker needs an AI Horde API key, a worker name, and models on disk "
                         "before it can take requests. The Getting started guide explains what is needed "
                         "and sets it up.",
                         "grey70",
@@ -986,7 +986,7 @@ class SimpleHomeView(VerticalScroll):
             is_alive=is_alive,
             concerning=concerning,
         )
-        status = home_status(report, snapshot)
+        status = home_status(report, snapshot, pause_reason=pause_reason)
         style = {
             HealthStatus.OK: "bold green",
             HealthStatus.INFO: "bold grey70",
@@ -1000,7 +1000,7 @@ class SimpleHomeView(VerticalScroll):
             style = "bold yellow"
         body = Text.assemble(marker, ("  ", ""), (f"{status.headline}\n", style), (status.detail, "grey70"))
         if connected and pause_reason and snapshot and snapshot.supervisor_paused:
-            body.append(f"\n{pause_reason} F2 skips current pauses.", "grey70")
+            body.append("\nF2 skips your current rules. Other limits still apply.", "grey70")
         else:
             body.append(f"\n{_posture_words(snapshot, connected=connected)}", "grey70")
         if snapshot is not None:
@@ -1328,7 +1328,7 @@ class SimpleModelStatusView(VerticalScroll):
             body.add_row(line)
         body.add_row(
             Text(
-                "\nThe worker keeps retrying. If this does not clear, check that this computer can reach "
+                "\nThe worker keeps retrying. If this does not clear, check that the worker can reach "
                 "the internet and has free disk space, then restart the worker.",
                 "grey70",
             ),

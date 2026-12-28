@@ -14,6 +14,7 @@ import os
 import shutil
 from pathlib import Path
 
+from horde_worker_regen.process_management.config.worker_state import PopGate
 from horde_worker_regen.process_management.ipc.supervisor_channel import (
     DownloadPhase,
     TextBackendDetail,
@@ -168,7 +169,7 @@ class HomeStatus:
     help_topic: HomeHelp | None = None
 
 
-def home_status(report: HealthReport, snapshot: WorkerStateSnapshot | None) -> HomeStatus:
+def home_status(report: HealthReport, snapshot: WorkerStateSnapshot | None, *, pause_reason: str = "") -> HomeStatus:
     """Explain the existing health verdict without imposing new timeouts or inferring a cause from silence."""
     phase = report.phase
     if phase is WorkerPhase.STOPPED:
@@ -183,7 +184,7 @@ def home_status(report: HealthReport, snapshot: WorkerStateSnapshot | None) -> H
     if phase is WorkerPhase.SHUTTING_DOWN:
         if snapshot and snapshot.jobs_in_hand:
             return HomeStatus("Finishing before stopping", _finishing_detail(snapshot))
-        return HomeStatus("Stopping worker", "Releasing this computer's resources can take a few minutes.")
+        return HomeStatus("Stopping worker", "Releasing the worker's resources can take a few minutes.")
     if phase is WorkerPhase.UNRESPONSIVE:
         return HomeStatus("Waiting for a worker update", report.detail, HomeHelp.DIAGNOSTICS)
     if phase is WorkerPhase.DISCONNECTED:
@@ -200,21 +201,28 @@ def home_status(report: HealthReport, snapshot: WorkerStateSnapshot | None) -> H
         )
     if snapshot is None:
         return HomeStatus(report.headline, report.detail)
+    local = ""
+    if snapshot.supervisor_paused:
+        local = pause_reason or "Choose Resume to lift your local pause."
     if phase is WorkerPhase.MAINTENANCE or (snapshot.worker_details_paused and phase is WorkerPhase.PAUSED):
         if phase is WorkerPhase.MAINTENANCE and not _server_maintenance_active(snapshot):
             return HomeStatus("Requesting maintenance", report.detail, HomeHelp.CONTROLS)
         held = held_workers_phrase(snapshot) if phase is WorkerPhase.MAINTENANCE else ""
         title = "Paused for maintenance" if phase is WorkerPhase.MAINTENANCE else "Paused by AI Horde"
-        return HomeStatus(
-            title,
-            f"AI Horde is holding new requests for {held or 'this worker'}. Check the reason before resuming.",
-            HomeHelp.CONTROLS,
-        )
+        detail = f"AI Horde is holding new requests for {held or 'this worker'}. Check the reason before resuming."
+        return HomeStatus(title, f"{detail} {local}".strip(), HomeHelp.CONTROLS)
     if phase is WorkerPhase.PAUSED:
         if snapshot.self_throttle_paused:
-            return HomeStatus("Paused after repeated failures", report.detail, HomeHelp.DIAGNOSTICS)
-        detail = _finishing_detail(snapshot) if snapshot.jobs_in_hand else "No new requests until the worker resumes."
-        return HomeStatus("Contributions paused", detail)
+            return HomeStatus(
+                "Paused after repeated failures", f"{report.detail} {local}".strip(), HomeHelp.DIAGNOSTICS
+            )
+        if local:
+            title = "Paused by your rules" if pause_reason else "Contributions paused"
+            detail = f"{_finishing_detail(snapshot)} {local}" if snapshot.jobs_in_hand else local
+            return HomeStatus(title, detail)
+        return HomeStatus(
+            "Contributions paused", "Check Controls to see what is holding new requests.", HomeHelp.CONTROLS
+        )
     if phase is WorkerPhase.DEGRADED:
         return _degraded_home_status(report, snapshot)
     return _active_home_status(report, snapshot)
@@ -271,21 +279,40 @@ def _active_home_status(report: HealthReport, snapshot: WorkerStateSnapshot) -> 
             detail = "Each completed request counts when its result is delivered."
     elif phase is WorkerPhase.WARMING_UP:
         title = "Getting ready"
-        detail = "Preparing this computer to take requests. This can take a few minutes."
+        detail = "Preparing the worker to take requests. This can take a few minutes."
     else:
         title = "Waiting for requests"
-        detail = "The worker will start automatically when a matching request arrives."
+        detail = "No action needed. Work starts automatically when a matching request arrives."
 
     downloads = snapshot.downloads
     if downloads and (downloads.failures or downloads.error_message or downloads.phase is DownloadPhase.ERROR):
-        return HomeStatus(title, "Some files couldn't download. See Downloads for details.", HomeHelp.DOWNLOADS)
+        return HomeStatus(
+            title if working else "Download interrupted",
+            "Some files couldn't download. See Downloads for details.",
+            HomeHelp.DOWNLOADS,
+        )
     if downloads and (downloads.paused or downloads.phase is DownloadPhase.PAUSED):
-        return HomeStatus(title, "Downloads are paused. Resume them in Downloads.", HomeHelp.DOWNLOADS)
+        return HomeStatus(
+            title if working else "Downloads paused",
+            "Resume paused transfers in Downloads when you're ready.",
+            HomeHelp.DOWNLOADS,
+        )
     if any(check.status is HealthStatus.ERROR for check in report.checks):
         return HomeStatus(
             title if working else "Part of the worker needs attention",
             "Some features may be unavailable. Check the details to see what's affected.",
             HomeHelp.DIAGNOSTICS,
+        )
+    if not working and snapshot.pop_gate == PopGate.INTAKE_PAUSED:
+        return HomeStatus(
+            "New requests on hold",
+            "The worker isn't asking for new requests. Check whether it's set to download only.",
+            HomeHelp.CONTROLS,
+        )
+    if not working and snapshot.pop_gate == PopGate.RAM_PRESSURE:
+        return HomeStatus(
+            "Waiting for memory",
+            "The worker will check for image requests again automatically. Closing unused apps can free up memory.",
         )
     if (
         downloads
@@ -294,15 +321,38 @@ def _active_home_status(report: HealthReport, snapshot: WorkerStateSnapshot) -> 
     ):
         if phase is WorkerPhase.WARMING_UP:
             return HomeStatus("Downloading models", "Large files can take a while. You can check back later.")
-        return HomeStatus(title, "Models are downloading in the background.")
+        return HomeStatus("Downloading models", "Files are downloading in the background. No action needed.")
+    if not working and downloads and downloads.phase is DownloadPhase.SCANNING:
+        return HomeStatus("Checking model files", "The first check can take several minutes. No action needed.")
     if working or phase is WorkerPhase.WARMING_UP:
         return HomeStatus(title, detail)
+    if snapshot.pop_gate in (PopGate.NO_ELIGIBLE_MODELS, PopGate.EMPTY_OFFER, PopGate.NO_MODELS_CONFIGURED):
+        return HomeStatus(
+            "Waiting for an image model",
+            "No model is available to offer AI Horde. Check your image model selection and downloads.",
+            HomeHelp.INSIGHTS,
+        )
+    if snapshot.pop_gate in (PopGate.LARGE_MODEL_LIMITS, PopGate.WHOLE_CARD_POP_CLAIM):
+        return HomeStatus(
+            "Limiting image requests",
+            "The worker is limiting image requests for a large model. It will check again automatically.",
+        )
+    if snapshot.pop_gate in (PopGate.NO_INFERENCE_PROCESS, PopGate.NO_SAFETY_PROCESS):
+        return HomeStatus(
+            "Waiting for image processing",
+            "The worker will check again automatically. If this continues, check the worker processes.",
+        )
     if snapshot.last_pop_no_jobs_available:
         return HomeStatus(
-            title, "AI Horde found no matching image requests on the last check. Quiet spells are normal."
+            title,
+            "AI Horde found no matching image requests on the last check. Quiet spells are normal. No action needed.",
         )
     if phase is WorkerPhase.IDLE:
-        return HomeStatus(title, "The worker hasn't checked for work recently.", HomeHelp.INSIGHTS)
+        return HomeStatus(
+            "No recent check for work",
+            "Check Insights on the worker's computer for possible causes.",
+            HomeHelp.INSIGHTS,
+        )
     return HomeStatus(title, detail)
 
 
@@ -415,7 +465,7 @@ def _derive_phase(
 
     checks = _build_checks(snapshot, snapshot_age, optimistic_server_maintenance=optimistic_server_maintenance)
 
-    stale = snapshot_age is not None and snapshot_age > _stale_threshold(snapshot)
+    stale = snapshot_age is not None and snapshot_is_stale(snapshot, snapshot_age)
     # A worker that announced it is shutting down and then goes quiet is finishing its teardown, not
     # wedged: ending its inference/safety children and unwinding the control loop legitimately stops it
     # stamping liveness for a stretch, so shutdown is checked *before* staleness. This covers the shutdowns
@@ -437,7 +487,7 @@ def _derive_phase(
             checks,
             True,
         )
-    if snapshot_age is not None and snapshot_age > _stale_threshold(snapshot):
+    if snapshot_age is not None and snapshot_is_stale(snapshot, snapshot_age):
         return HealthReport(
             WorkerPhase.UNRESPONSIVE,
             HealthStatus.ERROR,
@@ -650,6 +700,11 @@ def _pop_intake_check(snapshot: WorkerStateSnapshot) -> HealthCheck | None:
     if held is None:
         return None
     return HealthCheck(POP_INTAKE_CHECK_NAME, held.status, held.detail)
+
+
+def snapshot_is_stale(snapshot: WorkerStateSnapshot, age: float) -> bool:
+    """Return whether a reading is too old to present as current, allowing for active downloads."""
+    return age > _stale_threshold(snapshot)
 
 
 def _stale_threshold(snapshot: WorkerStateSnapshot) -> float:

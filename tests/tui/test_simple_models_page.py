@@ -119,7 +119,7 @@ class TestTransferProgress:
 
         rendered = _render(SimpleModelStatusView._render_downloads(snapshot))
 
-        assert "already on this computer" in rendered
+        assert "already on the worker computer" in rendered
         assert "Nothing is downloading right now." not in rendered
 
 
