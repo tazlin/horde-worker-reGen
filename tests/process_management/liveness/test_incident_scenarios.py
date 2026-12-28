@@ -8891,7 +8891,7 @@ def _large_card_flux_store() -> LearnedFootprintStore:
             FootprintKey(
                 model_baseline=baseline,
                 resolution_bucket=None,
-                platform="win32",
+                platform=sys.platform,
                 card_total_gb=large_card_gb,
                 stage=FootprintStage.RESIDENT,
                 checkpoint=_FLUX.name,
@@ -8903,7 +8903,7 @@ def _large_card_flux_store() -> LearnedFootprintStore:
         pooled = FootprintKey(
             model_baseline=baseline,
             resolution_bucket=ResolutionBucket.LE_1024,
-            platform="win32",
+            platform=sys.platform,
             card_total_gb=large_card_gb,
             stage=stage,
         )
@@ -10212,7 +10212,7 @@ def _rung_two_residency_store() -> LearnedFootprintStore:
         resident_key = FootprintKey(
             model_baseline=baseline,
             resolution_bucket=None,
-            platform="win32",
+            platform=sys.platform,
             card_total_gb=large_card_gb,
             stage=FootprintStage.RESIDENT,
             checkpoint=model.name,
@@ -10223,7 +10223,7 @@ def _rung_two_residency_store() -> LearnedFootprintStore:
             pooled = FootprintKey(
                 model_baseline=baseline,
                 resolution_bucket=ResolutionBucket.LE_1024,
-                platform="win32",
+                platform=sys.platform,
                 card_total_gb=large_card_gb,
                 stage=stage,
             )
