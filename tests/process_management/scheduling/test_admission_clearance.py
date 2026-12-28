@@ -2189,3 +2189,28 @@ async def test_an_early_grant_books_the_whole_need_while_an_unload_is_unserved()
     assert _dispatch_charge_mb(scheduler, job_id, {0: float(retained_mb)}) == pytest.approx(
         encode_charge_mb + peak_mb
     ), f"the sampling charge must be held whole beside the {staging_mb:.0f} MB encode charge"
+
+
+async def test_a_ram_unload_send_revokes_the_holdings_credit_before_ack() -> None:
+    """A RAM unload takes the lane's device copy too, so the report from before it credits nothing.
+
+    A lane told to drop its model from RAM and then given a job for another model still shows the old model's
+    reservation until the child reports. Credited, that reservation prices the new job's upload at zero.
+    """
+    scheduler, job, waiter = await _staged_waiter(device_free_mb=24000.0, model_metadata=_two_model_metadata())
+    job_id = str(job.id_)
+    peak_mb = staged_sampling_peak_mb(scheduler.snapshot(), job_id, 0)
+    assert peak_mb is not None
+    waiter.process_reserved_mb = int(peak_mb) + 4000
+    assert staged_held_mb(scheduler.snapshot(), job_id, 0) == peak_mb
+
+    scheduler.unload_from_ram(0)
+
+    assert waiter.device_copy_departing is True
+    snapshot = scheduler.snapshot()
+    assert staged_held_mb(snapshot, job_id, 0) == 0.0
+    assert staged_materialization_delta_mb(snapshot, job_id, 0) == peak_mb
+
+    waiter.process_reserved_mb = 900
+    waiter.note_vram_unload_served()
+    assert staged_held_mb(scheduler.snapshot(), job_id, 0) == 900.0

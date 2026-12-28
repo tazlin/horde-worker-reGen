@@ -1843,6 +1843,7 @@ class HordeInferenceProcess(HordeProcess):
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info="Unloaded models from RAM",
+                vram_unload_served=True,
             )
         else:
             self.send_process_state_change_message(
@@ -1853,6 +1854,7 @@ class HordeInferenceProcess(HordeProcess):
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info="Waiting for job",
+                vram_unload_served=True,
             )
         logger.info("Unloaded all models from RAM")
         self._active_model_name = None

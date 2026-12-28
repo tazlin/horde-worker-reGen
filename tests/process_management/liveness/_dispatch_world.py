@@ -3284,6 +3284,15 @@ class _DispatchWorld:
                 self._release_component_device_weights(lane)
             elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
                 self._serve_or_queue_unload(lane, unload_flagged=unload_flagged)
+            elif message.control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM:
+                # The child reports a RAM unload served too. The world models its release only with a host-RAM
+                # ledger, on the pass that reads the flag, so without one the report is immediate.
+                if self.host_ram is not None and lane.last_control_flag == HordeControlFlag.UNLOAD_MODELS_FROM_RAM:
+                    self._unloads_awaiting_release[lane.process_id] = (
+                        self._unloads_awaiting_release.get(lane.process_id, 0) + 1
+                    )
+                else:
+                    lane.note_vram_unload_served()
 
     def _serve_or_queue_unload(self, lane: HordeProcessInfo, *, unload_flagged: bool) -> None:
         """Report one read VRAM unload served, now or when the flagged release lands.

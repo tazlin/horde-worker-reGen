@@ -400,7 +400,9 @@ class HordeProcessStateChangeMessage(HordeProcessMessage):
     process_state: HordeProcessState
     """The state of the process."""
     vram_unload_served: bool = False
-    """Set on the report that ends one served ``UNLOAD_MODELS_FROM_VRAM`` command, whatever the unload freed.
+    """Set on the report that ends one served ``UNLOAD_MODELS_FROM_VRAM`` or ``UNLOAD_MODELS_FROM_RAM`` command.
+
+    Both take the lane's copy off the device, and the report is sent whatever the unload freed.
 
     The parent counts the unloads it has sent to a lane and stops crediting the lane's device copy until each
     one is reported served. The child sends its post-unload memory report before this message, so the

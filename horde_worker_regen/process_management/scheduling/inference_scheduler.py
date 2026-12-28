@@ -16367,12 +16367,14 @@ class InferenceScheduler:
             process_info.loaded_horde_model_name,
         ):
             logger.debug(f"Unloading model {process_info.loaded_horde_model_name} from RAM on process {process_id}")
-            process_info.safe_send_message(
+            # A RAM unload takes the device copy with it, so the lane's last report stops crediting a candidate.
+            if process_info.safe_send_message(
                 HordeControlModelMessage(
                     control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_RAM,
                     horde_model_name=process_info.loaded_horde_model_name,
                 ),
-            )
+            ):
+                process_info.note_vram_unload_sent()
 
             self._horde_model_map.update_entry(
                 horde_model_name=process_info.loaded_horde_model_name,
@@ -16394,11 +16396,12 @@ class InferenceScheduler:
                 return
 
             logger.debug(f"Unloading all models from RAM on process {process_id}")
-            process_info.safe_send_message(
+            if process_info.safe_send_message(
                 HordeControlMessage(
                     control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_RAM,
                 ),
-            )
+            ):
+                process_info.note_vram_unload_sent()
         logger.debug(f"Clearing process {process_id} of model {process_info.loaded_horde_model_name}")
         self._process_map.on_model_ram_clear(process_id=process_id)
 

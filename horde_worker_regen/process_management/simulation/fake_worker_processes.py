@@ -861,10 +861,13 @@ class FakeInferenceProcess(HordeProcess):
                     horde_model_name=self._active_model_name,
                     horde_model_state=ModelLoadState.ON_DISK,
                 )
+            else:
+                self.send_memory_report_message(include_vram=True)
             self._active_model_name = None
             self.send_process_state_change_message(
                 process_state=HordeProcessState.WAITING_FOR_JOB,
                 info="Unloaded models from RAM",
+                vram_unload_served=True,
             )
         elif message.control_flag == HordeControlFlag.RELEASE_ALLOCATOR_CACHE:
             # Mirror the real child: releasing the allocator cache keeps every model resident and only

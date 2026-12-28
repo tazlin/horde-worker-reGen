@@ -397,7 +397,7 @@ class HordeProcessInfo:
     release_cache_refusal_logged: bool
     """Whether the refusal of the outstanding release has been logged, so the line fires once per request."""
     vram_unloads_outstanding: int
-    """VRAM unloads sent to this launch that its child has not yet reported served.
+    """VRAM and RAM unloads sent to this launch that its child has not yet reported served.
 
     While the count is above zero the lane's device copy is leaving and the last allocator report predates
     the unload, so neither is credited to a candidate. The memory stays charged as occupancy until a report
@@ -831,7 +831,7 @@ class HordeProcessInfo:
         self.retention_granted_component_only = False
 
     def note_vram_unload_sent(self) -> None:
-        """Count one VRAM unload delivered to this inference lane's pipe.
+        """Count one VRAM or RAM unload delivered to this inference lane's pipe. Both take its device copy.
 
         Only an inference child reports an unload served, so the other process types are not counted.
         """
