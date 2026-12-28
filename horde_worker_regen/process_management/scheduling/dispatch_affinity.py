@@ -138,9 +138,9 @@ def utilities_lane_hold_expired(
     left after the wait is unknown, and the share is the bound the module already applies to a head whose
     remaining work it cannot price.
 
-    A job with no ttl is measured against :func:`fallback_ttl_seconds`. A job with no pop time is reported
-    expired, so every hold has a bound. The caller faults an expired hold with the reason it uses for any
-    extended-ControlNet job the worker cannot serve.
+    A job with no ttl is measured against :func:`fallback_ttl_seconds`. A job with no pop time or with a ttl
+    that is not positive is reported expired, so every hold has a bound. The caller faults an expired hold with
+    the reason it uses for any extended-ControlNet job the worker cannot serve.
 
     Args:
         now: The current wall-clock time.
@@ -152,6 +152,8 @@ def utilities_lane_hold_expired(
     if popped_at is None:
         return True
     effective_ttl = ttl if ttl is not None else fallback_ttl_seconds(recent_job_ttl)
+    if effective_ttl <= 0:
+        return True
     if expected_sampling_seconds is None:
         return head_aged_past_anti_starvation(now=now, popped_at=popped_at, ttl=effective_ttl, fallback_ttl=None)
     deadline = popped_at + effective_ttl - expected_sampling_seconds - affinity_budget_seconds(recent_job_ttl)

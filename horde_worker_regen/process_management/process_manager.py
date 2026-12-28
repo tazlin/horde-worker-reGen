@@ -1844,6 +1844,9 @@ class HordeWorkerProcessManager:
         # id, learned from the lane's availability snapshots. The pre-annotation scan keys on the union of
         # these; an entry is pruned when its process leaves the map so a dead lane never appears servable.
         self._annotator_servable_types: dict[int, frozenset[str]] = {}
+        # The control types each lane process reported as still priming in its latest snapshot. A lane accepts
+        # requests before its detectors are primed, so an early snapshot's servable set is a subset of the final one.
+        self._annotator_warming_types: dict[int, frozenset[str]] = {}
         # The servable set the lane reported on its last run, kept after the lane leaves the map so the alchemy
         # annotation offer can stand while the lane is down by policy. None until a lane reports this session, and
         # dropped back to None by a crash replacement or a disabled lane. The replacement count is the lifecycle's
@@ -5196,6 +5199,7 @@ class HordeWorkerProcessManager:
         }
         for stale_id in [pid for pid in self._annotator_servable_types if pid not in live_ids]:
             del self._annotator_servable_types[stale_id]
+            self._annotator_warming_types.pop(stale_id, None)
         servable: set[str] = set()
         for types in self._annotator_servable_types.values():
             servable |= types
@@ -5476,9 +5480,14 @@ class HordeWorkerProcessManager:
         )
 
     def _on_annotator_availability(self, message: HordeAnnotatorAvailabilityMessage) -> None:
-        """Cache which control types the reporting image-utilities lane can annotate right now, and keep the set."""
+        """Cache the control types the reporting image-utilities lane can annotate or is priming, and keep the set."""
         self._annotator_servable_types[message.process_id] = frozenset(message.servable_control_types)
-        self._kept_servable_control_types = self._servable_control_types()
+        self._annotator_warming_types[message.process_id] = frozenset(message.warming_control_types)
+        # A report sent while the lane primes its detectors lists a subset as servable. The types still priming
+        # are kept too, so a lane taken down before priming ends does not leave the kept set short.
+        self._kept_servable_control_types = self._servable_control_types().union(
+            *self._annotator_warming_types.values(),
+        )
         self._kept_servable_replacement_count = self._process_lifecycle.utilities_unintended_replacements
 
     def _on_alchemy_result(self, message: HordeAlchemyResultMessage) -> None:
@@ -5542,7 +5551,7 @@ class HordeWorkerProcessManager:
 
         A job whose control type the image-utilities lane serves, or that already includes its derived control
         map, passes to pre-annotation or inference. A job that needs pre-annotation of a type the lane cannot serve
-        yet is held at dispatch while the lane is up or coming up
+        yet is held at dispatch while the lane is coming up or is still priming that type's detector
         (:meth:`ProcessLifecycleManager.utilities_lane_will_serve`), or while its start waits for VRAM headroom
         (:meth:`ProcessLifecycleManager.utilities_lane_start_deferred`), and the type's annotator weights are on disk.
         The job is the lane's demand, so a lane that is down starts on the next tick, and the hold lasts until the
@@ -5569,9 +5578,10 @@ class HordeWorkerProcessManager:
                 unready = [job for job, _control_type in extended_jobs]
         elif extended_jobs:
             servable = self._servable_control_types()
-            # A live lane that has reported its servable set has listed everything it can annotate, so a type
-            # missing from that set is not held for. The pruning in _servable_control_types leaves only live lanes.
+            # A live lane that has reported has listed everything it can annotate or is still priming, so a type
+            # missing from both sets is not held for. The pruning in _servable_control_types leaves only live lanes.
             lane_reported = bool(self._annotator_servable_types)
+            warming = frozenset().union(*self._annotator_warming_types.values())
             lane_will_serve = (
                 self._process_lifecycle.utilities_lane_will_serve()
                 or self._process_lifecycle.utilities_lane_start_deferred()
@@ -5587,7 +5597,7 @@ class HordeWorkerProcessManager:
                     continue
                 if (
                     lane_will_serve
-                    and not lane_reported
+                    and (not lane_reported or control_type in warming)
                     and tracked is not None
                     and not tracked.annotation_attempted
                     and self._extended_annotators_on_disk((control_type,))

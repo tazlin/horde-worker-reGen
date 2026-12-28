@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from horde_worker_regen.process_management.scheduling.dispatch_affinity import (
     _AFFINITY_BUDGET_MAX_SECONDS,
     _AFFINITY_BUDGET_MIN_SECONDS,
@@ -153,6 +155,17 @@ class TestUtilitiesLaneHoldClock:
         hold = {"popped_at": 0.0, "ttl": 300.0, "recent_job_ttl": 300.0, "expected_sampling_seconds": None}
         assert not utilities_lane_hold_expired(now=80.0, **hold)  # type: ignore[arg-type]
         assert utilities_lane_hold_expired(now=91.0, **hold)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("ttl", [0.0, -5.0], ids=["zero", "negative"])
+    def test_a_ttl_that_is_not_positive_expires_without_a_sampling_figure(self, ttl: float) -> None:
+        """A ttl of zero or less does not leave any time to wait, so the hold is expired from the pop."""
+        assert utilities_lane_hold_expired(
+            now=1.0,
+            popped_at=0.0,
+            ttl=ttl,
+            recent_job_ttl=300.0,
+            expected_sampling_seconds=None,
+        )
 
     def test_no_ttl_reads_the_fallback_and_no_pop_time_expires(self) -> None:
         """A job with no ttl and none seen is measured against the default ttl, and an unknown pop time expires."""

@@ -626,6 +626,28 @@ class UtilitiesProcessAdapter:
                 servable.add(name)
         return frozenset(servable)
 
+    @staticmethod
+    def _warming_from_annotators(annotators: list[dict[str, object]]) -> frozenset[str]:
+        """Reduce the ``GET /annotators`` payload to the control types the service is still priming.
+
+        A type is warming when only its cold start keeps it out of :meth:`_servable_from_annotators`. Its backend
+        is importable, its weights are not reported missing, and the service reports ``warmed`` false. A type
+        that priming cannot make servable is left out.
+        """
+        warming: set[str] = set()
+        for entry in annotators:
+            name = entry.get("name")
+            available = entry.get("available")
+            weights_present = entry.get("weights_present")
+            if (
+                isinstance(name, str)
+                and available is True
+                and weights_present != "missing"
+                and entry.get("warmed", True) is False
+            ):
+                warming.add(name)
+        return frozenset(warming)
+
     def _refresh_servable_control_types(self) -> None:
         """Re-probe servable annotators and emit the availability snapshot (best-effort).
 
@@ -648,6 +670,7 @@ class UtilitiesProcessAdapter:
                 info="Annotator availability",
                 time_elapsed=None,
                 servable_control_types=sorted(servable),
+                warming_control_types=sorted(self._warming_from_annotators(annotators)),
             ),
         )
 

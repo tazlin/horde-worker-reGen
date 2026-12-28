@@ -1126,6 +1126,13 @@ class HordeAnnotatorAvailabilityMessage(HordeProcessMessage):
 
     servable_control_types: list[str] = Field(default_factory=list)
     """The control types the lane can annotate right now (dependency importable and weights not missing)."""
+    warming_control_types: list[str] = Field(default_factory=list)
+    """The control types the lane is still priming: servable in every respect except that the detector is cold.
+
+    The service primes its detectors after it starts accepting requests, so a snapshot taken during priming lists
+    a subset of the final servable set. A type listed here joins ``servable_control_types`` in a later snapshot
+    once its detector is primed. The service skips a detector whose priming raises, and that type stays listed
+    here."""
 
 
 class HordeStartStripControlMessage(HordeControlMessage):

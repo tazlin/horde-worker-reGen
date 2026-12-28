@@ -431,6 +431,29 @@ def test_servable_control_types_probe_excludes_unavailable_and_missing_weights(
         parent_conn.close()
 
 
+def test_the_availability_snapshot_lists_the_detectors_still_priming(
+    http_service: tuple[_ServiceState, str],
+) -> None:
+    """A detector the service reports cold is emitted as warming and is left out of the servable set."""
+    state, base_url = http_service
+    state.annotators_payload.append(
+        {"name": "lineart", "runtime": "torch", "available": True, "weights_present": "present", "warmed": False},
+    )
+    q: queue.Queue[object] = queue.Queue()
+    parent_conn, child_conn = multiprocessing.Pipe(duplex=True)
+    adapter, _ = _build_adapter(base_url, q, child_conn)
+
+    adapter.start()
+    try:
+        assert _wait_for(lambda: any(isinstance(m, HordeAnnotatorAvailabilityMessage) for m in list(q.queue)))
+        message = next(m for m in _drain(q) if isinstance(m, HordeAnnotatorAvailabilityMessage))
+        assert message.servable_control_types == ["canny"]
+        assert message.warming_control_types == ["lineart"]
+    finally:
+        adapter.stop()
+        parent_conn.close()
+
+
 def test_strip_background_form_routes_to_utilities_and_matches_pp_shape(
     http_service: tuple[_ServiceState, str],
 ) -> None:
@@ -744,6 +767,23 @@ def test_servable_excludes_cold_detectors_and_trusts_payloads_without_the_flag()
     ]
 
     assert UtilitiesProcessAdapter._servable_from_annotators(payload) == frozenset({"canny", "depth"})
+
+
+def test_warming_lists_only_the_detectors_that_priming_will_make_servable() -> None:
+    """A cold detector is warming when its backend imports and its weights are not missing.
+
+    A detector that priming cannot make servable (backend not importable, or weights missing) is left out, and so
+    is a detector that is already warm.
+    """
+    payload: list[dict[str, object]] = [
+        {"name": "canny", "available": True, "weights_present": "present", "warmed": True},
+        {"name": "normal", "available": True, "weights_present": "unknown", "warmed": False},
+        {"name": "seg", "available": False, "weights_present": "present", "warmed": False},
+        {"name": "lineart", "available": True, "weights_present": "missing", "warmed": False},
+        {"name": "depth", "available": True, "weights_present": "present"},
+    ]
+
+    assert UtilitiesProcessAdapter._warming_from_annotators(payload) == frozenset({"normal"})
 
 
 class _ShutdownHookClient(HordeImageUtilitiesClient):

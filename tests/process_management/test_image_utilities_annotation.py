@@ -1744,7 +1744,7 @@ class _ExtendedLaneRig:
         self.pm._process_lifecycle._replace_all_utilities_process()
         self.pm._reconcile_utilities_demand()
 
-    def report_servable(self, control_types: list[str]) -> None:
+    def report_servable(self, control_types: list[str], *, warming: list[str] | None = None) -> None:
         lane = self.lane()
         assert lane is not None
         self.pm._on_annotator_availability(
@@ -1753,6 +1753,7 @@ class _ExtendedLaneRig:
                 process_launch_identifier=0,
                 info="availability",
                 servable_control_types=control_types,
+                warming_control_types=warming or [],
             ),
         )
 
@@ -1940,6 +1941,93 @@ class TestExtendedControlnetWaitsForTheLane:
         assert job not in rig.pm._job_tracker.jobs_pending_inference
         assert rig.faults == ["extended_controlnet_not_offered"]
         assert not rig.pm._inference_scheduler.job_awaits_utilities_lane(job)
+
+    async def test_a_type_the_live_lane_reports_as_warming_keeps_the_job_held(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A report sent while the lane primes its detectors does not fault a job whose type is still priming."""
+        rig = _ExtendedLaneRig(monkeypatch)
+        job = _make_controlnet_job(control_type="lineart", ttl=600)
+        assert job.id_ is not None
+        await rig.pm._job_tracker.record_popped_job(job, time_popped=time.time())
+        rig.tick()
+        lane = rig.lane()
+        assert lane is not None
+        lane.last_process_state = HordeProcessState.WAITING_FOR_JOB
+
+        rig.report_servable(["canny"], warming=["lineart"])
+        for _ in range(3):
+            rig.tick()
+
+        assert rig.faults == []
+        assert rig.pm._job_tracker.get_stage(job.id_) == JobStage.PENDING_INFERENCE
+        assert rig.pm._inference_scheduler.job_awaits_utilities_lane(job)
+
+        rig.report_servable(["canny", "lineart"])
+        rig.tick()
+
+        assert rig.faults == []
+        assert not rig.pm._inference_scheduler.job_awaits_utilities_lane(job)
+        assert rig.pm._job_tracker.get_stage(job.id_) == JobStage.PENDING_ANNOTATION
+
+    async def test_a_type_the_lane_stops_reporting_as_warming_faults_the_job(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A later report that lists the type as neither servable nor warming ends the hold with a fault."""
+        rig = _ExtendedLaneRig(monkeypatch)
+        job = _make_controlnet_job(control_type="lineart", ttl=600)
+        assert job.id_ is not None
+        await rig.pm._job_tracker.record_popped_job(job, time_popped=time.time())
+        rig.tick()
+        lane = rig.lane()
+        assert lane is not None
+        lane.last_process_state = HordeProcessState.WAITING_FOR_JOB
+        rig.report_servable(["canny"], warming=["lineart"])
+        rig.tick()
+        assert rig.faults == []
+
+        rig.report_servable(["canny"])
+        rig.tick()
+
+        assert job not in rig.pm._job_tracker.jobs_pending_inference
+        assert rig.faults == ["extended_controlnet_not_offered"]
+
+    def test_the_kept_set_includes_the_types_still_priming(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A lane taken down before priming ends leaves a kept set with the types it was priming."""
+        rig = _ExtendedLaneRig(monkeypatch)
+        _add_utilities_process(rig.pm)
+
+        rig.report_servable(["canny"], warming=["lineart"])
+
+        assert rig.pm._kept_servable_set() == frozenset({"canny", "lineart"})
+        assert rig.pm._servable_control_types() == frozenset({"canny"})
+
+    async def test_a_type_that_stays_warming_past_the_jobs_deadline_faults_the_job(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The hold on a warming type has the same bound as the hold on a lane that is starting."""
+        rig = _ExtendedLaneRig(monkeypatch)
+        job = _make_controlnet_job(control_type="lineart", ttl=600)
+        assert job.id_ is not None
+        await rig.pm._job_tracker.record_popped_job(job, time_popped=time.time())
+        rig.tick()
+        lane = rig.lane()
+        assert lane is not None
+        lane.last_process_state = HordeProcessState.WAITING_FOR_JOB
+        rig.report_servable(["canny"], warming=["lineart"])
+        rig.tick()
+        assert rig.faults == []
+
+        tracked = rig.pm._job_tracker.get_tracked_job(job.id_)
+        assert tracked is not None and tracked.time_popped is not None
+        tracked.time_popped -= ANTI_STARVATION_TTL_FRACTION * 600 + 1
+        rig.tick()
+
+        assert job not in rig.pm._job_tracker.jobs_pending_inference
+        assert rig.faults == ["extended_controlnet_not_offered"]
 
     @pytest.mark.parametrize(
         ("age_seconds", "held"),

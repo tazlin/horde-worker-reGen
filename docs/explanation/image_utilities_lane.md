@@ -194,8 +194,10 @@ Each control-loop tick, before the annotation pass and the scheduling cycle,
   and no annotator, since hordelib runs the preprocessor as `none`. It passes on to inference whatever the lane's
   state, because a lane state does not withdraw the offer the job was popped under. Only the feature being off
   faults it.
-- A job that needs pre-annotation of a type the lane cannot serve yet is held while the lane will serve, no live
-  lane has reported its servable set yet, and the type's weights are on disk. `InferenceScheduler.reconcile_utilities_lane_holds` records the hold in the
+- A job that needs pre-annotation of a type the lane cannot serve yet is held while the lane will serve, the
+  type's weights are on disk, and either no live lane has reported yet or the live lane's report lists the type
+  as still priming (`warming_control_types`). The lane accepts requests before its detectors are primed, so an
+  early report lists a subset of the final servable set. `InferenceScheduler.reconcile_utilities_lane_holds` records the hold in the
   `DispatchHoldLedger`, logs `Holding extended-ControlNet job <id> for the image-utilities lane, which cannot
   serve control type <type> yet.` and records an `INFERENCE_DISPATCH` decision (`withhold`,
   `awaiting_utilities_lane`) once per hold, resolved when the hold is released. Selection skips a held job, as it
@@ -207,8 +209,8 @@ Each control-loop tick, before the annotation pass and the scheduling cycle,
   the skip budget (`affinity_budget_seconds`), which stands in for the tail after sampling. This is longer than
   the anti-starvation share, since a held job has not been offered a lane and there is no head to step aside.
   With no sampling figure the hold ends at the anti-starvation share. A job with no ttl is measured against
-  `dispatch_affinity.fallback_ttl_seconds`, the most recent ttl the worker received or the skip budget's default. A live lane that has reported a set without the job's
-  type is not waited for.
+  `dispatch_affinity.fallback_ttl_seconds`, the most recent ttl the worker received or the skip budget's default. A live lane whose report lists the job's
+  type as neither servable nor priming is not waited for.
 
 The weights check (`_extended_annotators_on_disk`) probes each extended type once and caches the result until the
 download process reports a change in ControlNet or post-processor presence, so the pop offer and the per-tick
