@@ -360,7 +360,8 @@ class PostProcessOrchestrator:
         after the arbiter first refused the chain. The bound keeps the move available to a chain that stays
         unadmitted while samplers follow one another. The move also does not wait once the chain's remaining
         admission patience is within two settles, which is the wait plus the time the move needs to be
-        verified, so the wait cannot last into the chain's fault.
+        verified, so the wait does not use up the end of the chain's patience. A move the ladder then refuses,
+        such as one inside the safety cooldown, is not made available again by this bound.
         """
         settle = teardown_verification_settle_seconds()
         if record.first_refused_at is not None and now - record.first_refused_at >= settle:
@@ -530,27 +531,36 @@ class PostProcessOrchestrator:
 
         issued_reclaim = False
         reclaim_action_available = False
+        safety_move_held = False
         untried_rung_exists = any(command not in record.applied_actuations for command in verdict.required_actuations)
         if untried_rung_exists and self._vram_actuator is not None:
             settled = record.last_step_at is None or (now - record.last_step_at) >= verification_settle_seconds()
             if settled:
+                withheld_kinds = (
+                    frozenset({ActuatorCommandKind.CYCLE_SAFETY_OFF_GPU})
+                    if self._safety_cycle_withheld(record, post_process_process.device_index, now)
+                    else frozenset()
+                )
                 acted = self._execute_next_actuation(
                     verdict=verdict,
                     applied=record.applied_actuations,
                     post_process_process=post_process_process,
                     now=now,
                     job_id=str(job_id),
-                    withheld_kinds=(
-                        frozenset({ActuatorCommandKind.CYCLE_SAFETY_OFF_GPU})
-                        if self._safety_cycle_withheld(record, post_process_process.device_index, now)
-                        else frozenset()
-                    ),
+                    withheld_kinds=withheld_kinds,
                 )
                 if acted is not None:
                     record.last_step_at = now
-                record.reclaim_requested = True
-                reclaim_action_available = acted is not None
-                issued_reclaim = True
+                # A tick on which the held safety move was the only rung left has attempted nothing. It is not
+                # recorded as an attempt, since an attempt is what lets the next evaluation borrow a service lane.
+                safety_move_held = acted is None and any(
+                    command.kind in withheld_kinds and command not in record.applied_actuations
+                    for command in verdict.required_actuations
+                )
+                if not safety_move_held:
+                    record.reclaim_requested = True
+                    reclaim_action_available = acted is not None
+                    issued_reclaim = True
         elif not record.reclaim_requested:
             reclaim_action_available = self._request_vram_reclaim(
                 post_process_process,
@@ -558,11 +568,14 @@ class PostProcessOrchestrator:
             )
             record.reclaim_requested = True
             issued_reclaim = True
-        record.admission_reclaim_attempted = True
+        if not safety_move_held:
+            record.admission_reclaim_attempted = True
 
         if first_seen or (now - record.last_logged_at) >= _DEFER_LOG_INTERVAL_SECONDS:
             record.last_logged_at = now
-            if issued_reclaim:
+            if safety_move_held:
+                reclaim_note = "The move of safety off the card is held while a sampling job on the card can finish."
+            elif issued_reclaim:
                 reclaim_note = (
                     "Issued the available VRAM reclaim actions."
                     if reclaim_action_available

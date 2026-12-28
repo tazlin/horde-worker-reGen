@@ -816,7 +816,7 @@ def _post_process_ram_unloads_sent(world: _DispatchWorld) -> int:
 
 
 async def test_a_ram_unload_and_a_vram_unload_of_the_post_processing_lane_do_not_alternate() -> None:
-    """Host RAM pressure and a card reclaim that both want the idle lane empty send it one unload of each kind.
+    """An idle lane under host RAM pressure and a card reclaim is sent one unload, and is then not reclaimable.
 
     A RAM unload also frees the lane's device copy. Each sender skips a lane whose last command was its own
     unload, so a VRAM sender that did not count the RAM unload would replace the flag and both would send again
@@ -840,6 +840,13 @@ async def test_a_ram_unload_and_a_vram_unload_of_the_post_processing_lane_do_not
 
     assert _post_process_ram_unloads_sent(world) == 1
     assert _post_process_unloads_sent(world) == 0, "the RAM unload already freed the lane's device copy"
+    lane = scheduler._process_map[_POST_PROCESS_LANE_ID]
+    assert not pricing.has_reclaimable_idle_model(
+        scheduler.snapshot(),
+        0,
+        for_head_of_queue=True,
+        device_index=lane.device_index,
+    ), "a lane skipped by the VRAM unload senders must not be counted as reclaimable by admission"
 
     scheduler._process_map[_POST_PROCESS_LANE_ID].last_control_flag = None
     for _ in range(6):

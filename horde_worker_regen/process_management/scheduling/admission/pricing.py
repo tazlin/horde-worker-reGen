@@ -19,6 +19,7 @@ from hordelib.metrics import JobPhaseMetrics
 from horde_worker_regen.bridge_data.data_model import reGenBridgeData
 from horde_worker_regen.process_management.ipc.messages import HordeControlFlag, HordeProcessState
 from horde_worker_regen.process_management.lifecycle.horde_process import HordeProcessType
+from horde_worker_regen.process_management.lifecycle.process_info import DEVICE_COPY_UNLOAD_FLAGS
 from horde_worker_regen.process_management.models.model_sizing import ModelSizeTier, model_size_tier
 from horde_worker_regen.process_management.resources.admission_identity import admission_margin_mb
 from horde_worker_regen.process_management.resources.resource_budget import (
@@ -1441,7 +1442,7 @@ def has_reclaimable_idle_model(
         ):
             continue
         if slot.process_type is HordeProcessType.POST_PROCESS:
-            if slot.is_busy or slot.last_control_flag is HordeControlFlag.UNLOAD_MODELS_FROM_VRAM:
+            if slot.is_busy or slot.last_control_flag in DEVICE_COPY_UNLOAD_FLAGS:
                 continue
             return True
         if slot.process_type is not HordeProcessType.INFERENCE or slot.model is None:

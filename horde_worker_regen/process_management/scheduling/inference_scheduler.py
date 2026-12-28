@@ -16327,12 +16327,15 @@ class InferenceScheduler:
                 return
 
             logger.debug(f"Unloading {process_info.process_type.name} models from RAM on process {process_id}")
-            process_info.safe_send_message(
+            sent = process_info.safe_send_message(
                 HordeControlMessage(
                     control_flag=HordeControlFlag.UNLOAD_MODELS_FROM_RAM,
                 ),
             )
-            process_info.last_control_flag = HordeControlFlag.UNLOAD_MODELS_FROM_RAM
+            if sent:
+                # The VRAM unload senders skip a lane whose last command was this one. A command that was not
+                # delivered freed nothing, so it is not recorded and the VRAM unload stays available.
+                process_info.last_control_flag = HordeControlFlag.UNLOAD_MODELS_FROM_RAM
             self._process_map.on_model_ram_clear(process_id=process_id)
             return
 

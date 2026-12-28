@@ -151,6 +151,13 @@ class ClearanceBoundaryReport:
     """Wall-clock time the child sampled the report."""
 
 
+DEVICE_COPY_UNLOAD_FLAGS: frozenset[HordeControlFlag] = frozenset(
+    {HordeControlFlag.UNLOAD_MODELS_FROM_VRAM, HordeControlFlag.UNLOAD_MODELS_FROM_RAM},
+)
+"""The unload commands after which a process does not hold a device copy. The unload senders and the admission
+mirror of their targeting read this one set, so a lane skipped by the senders is not counted as reclaimable."""
+
+
 class HordeProcessInfo:
     """Contains information about a horde child process."""
 
@@ -616,10 +623,7 @@ class HordeProcessInfo:
         its own flag would send again after a RAM unload and replace the flag, and the RAM sender would then send
         again too, once per control cycle for as long as both wanted the process empty.
         """
-        return self.last_control_flag in (
-            HordeControlFlag.UNLOAD_MODELS_FROM_VRAM,
-            HordeControlFlag.UNLOAD_MODELS_FROM_RAM,
-        )
+        return self.last_control_flag in DEVICE_COPY_UNLOAD_FLAGS
 
     def record_preload_intent(self, job: ImageGenerateJobPopResponse) -> None:
         """Attribute model preparation to ``job`` without granting it execution ownership."""

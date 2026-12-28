@@ -380,3 +380,25 @@ async def test_a_held_safety_move_does_not_start_the_idle_reclaim_sweep(
     assert job_info in process_manager._job_tracker.jobs_pending_post_processing  # type: ignore[attr-defined]
     assert process_manager._process_lifecycle.is_safety_gpu_paused is False  # type: ignore[attr-defined]
     assert sweeps == []
+
+
+async def test_a_tick_that_only_holds_the_safety_move_is_not_recorded_as_a_reclaim_attempt(
+    monkeypatch: object,
+) -> None:
+    """A recorded attempt enables the service-lane borrow, so a tick that ran no rung does not record one."""
+    process_manager, job_info, clock = await _deferred_chain_beside_on_card_safety(
+        monkeypatch, sampler_in_denoise=True
+    )
+    process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+    await process_manager.start_post_processing()  # type: ignore[attr-defined]
+    record = process_manager._post_process_orchestrator._deferrals[str(job_info.sdk_api_job_info.id_)]  # type: ignore[attr-defined]
+    record.admission_reclaim_attempted = False
+    record.reclaim_requested = False
+
+    clock[0] += verification_settle_seconds() + 1.0
+    process_manager._begin_vram_arbiter_cycle()  # type: ignore[attr-defined]
+    await process_manager.start_post_processing()  # type: ignore[attr-defined]
+
+    assert process_manager._process_lifecycle.is_safety_gpu_paused is False  # type: ignore[attr-defined]
+    assert record.admission_reclaim_attempted is False
+    assert record.reclaim_requested is False
